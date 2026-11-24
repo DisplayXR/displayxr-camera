@@ -1,0 +1,563 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  The 3D viewfinder renderer, see preview_renderer.h.
+ */
+
+#include "preview_renderer.h"
+
+#include "log.h"
+
+// SPIR-V headers generated at build time (android/src/main/cpp/CMakeLists.txt).
+#include "fullscreen.vert.h"
+#include "preview.frag.h"
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+namespace dxrcam {
+
+namespace {
+
+struct EyePush
+{
+	float rowS[4];
+	float rowT[4];
+	float rect[4];
+	int32_t flags[4];
+};
+
+VkFormat
+unorm_of(VkFormat f)
+{
+	switch (f) {
+	case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+	case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+	default: return f;
+	}
+}
+
+} // namespace
+
+VkRenderPass
+PreviewRenderer::make_pass(VkFormat format, bool clear)
+{
+	VkAttachmentDescription att = {};
+	att.format = format;
+	att.samples = VK_SAMPLE_COUNT_1_BIT;
+	att.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+	att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+	att.initialLayout = clear ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL; // what the runtime expects back
+	VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+	VkSubpassDescription sub = {};
+	sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+	sub.colorAttachmentCount = 1;
+	sub.pColorAttachments = &ref;
+	VkSubpassDependency dep = {};
+	dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+	dep.dstSubpass = 0;
+	dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+	VkRenderPassCreateInfo rpi = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+	rpi.attachmentCount = 1;
+	rpi.pAttachments = &att;
+	rpi.subpassCount = 1;
+	rpi.pSubpasses = &sub;
+	rpi.dependencyCount = 1;
+	rpi.pDependencies = &dep;
+	VkRenderPass rp = VK_NULL_HANDLE;
+	vkCreateRenderPass(ctx_.device, &rpi, nullptr, &rp);
+	return rp;
+}
+
+bool
+PreviewRenderer::init(const VkCtx &ctx, VkFormat target_format, bool mutable_format, uint32_t frames_in_flight)
+{
+	ctx_ = ctx;
+	format_ = target_format;
+	unorm_format_ = unorm_of(target_format);
+	srgb_ = unorm_format_ != format_;
+	frames_ = std::min(std::max(frames_in_flight, 1u), kMaxFrames);
+
+	VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+	pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	pci.queueFamilyIndex = ctx.queue_family;
+	if (vkCreateCommandPool(ctx.device, &pci, nullptr, &pool_) != VK_SUCCESS) {
+		return false;
+	}
+	VkCommandBufferAllocateInfo cai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+	cai.commandPool = pool_;
+	cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	cai.commandBufferCount = frames_;
+	if (vkAllocateCommandBuffers(ctx.device, &cai, cmds_) != VK_SUCCESS) {
+		return false;
+	}
+	for (uint32_t i = 0; i < frames_; i++) {
+		VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		fci.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+		vkCreateFence(ctx.device, &fci, nullptr, &fences_[i]);
+	}
+
+	render_pass_ = make_pass(format_, true);
+	if (render_pass_ == VK_NULL_HANDLE) {
+		return false;
+	}
+	overlay_target_.swapchain_format = format_;
+	overlay_target_.swapchain_srgb = srgb_;
+	overlay_target_.frames_in_flight = frames_;
+	overlay_target_.subpass = 0;
+	if (srgb_ && mutable_format) {
+		overlay_pass_ = make_pass(unorm_format_, false);
+	}
+	if (overlay_pass_ != VK_NULL_HANDLE) {
+		overlay_target_.unorm_view = true;
+		overlay_target_.pass_format = unorm_format_;
+		overlay_target_.render_pass = overlay_pass_;
+	} else {
+		overlay_target_.unorm_view = false;
+		overlay_target_.pass_format = format_;
+		overlay_target_.render_pass = render_pass_; // drawn inside the picture pass
+	}
+
+	VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+	si.magFilter = VK_FILTER_LINEAR;
+	si.minFilter = VK_FILTER_LINEAR;
+	si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+	si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+	if (vkCreateSampler(ctx.device, &si, nullptr, &sampler_) != VK_SUCCESS) {
+		return false;
+	}
+	if (!create_pipelines()) {
+		return false;
+	}
+	LOGW("preview: renderer ready (swapchain format %d %s; overlay pass %s; %u frames in flight)", (int)format_,
+	     srgb_ ? "_SRGB" : "UNORM",
+	     overlay_target_.unorm_view ? "through a UNORM view (MUTABLE_FORMAT)" : "inside the picture pass", frames_);
+	return true;
+}
+
+bool
+PreviewRenderer::create_pipelines()
+{
+	VkDevice d = ctx_.device;
+	// 0, 1: the pair's planes; 2: the rectification map of a RAW pair.
+	VkDescriptorSetLayoutBinding eb[3] = {};
+	for (uint32_t i = 0; i < 3; i++) {
+		eb[i].binding = i;
+		eb[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+		eb[i].descriptorCount = 1;
+		eb[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+	}
+	VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+	dl.bindingCount = 3;
+	dl.pBindings = eb;
+	vkCreateDescriptorSetLayout(d, &dl, nullptr, &eye_layout_);
+
+	VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(EyePush)};
+	VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	pli.setLayoutCount = 1;
+	pli.pSetLayouts = &eye_layout_;
+	pli.pushConstantRangeCount = 1;
+	pli.pPushConstantRanges = &pr;
+	vkCreatePipelineLayout(d, &pli, nullptr, &eye_pl_);
+
+	VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFrames * 4},
+	                              {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxFrames * 2}};
+	VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+	dpi.maxSets = kMaxFrames * 2;
+	dpi.poolSizeCount = 2;
+	dpi.pPoolSizes = ps;
+	vkCreateDescriptorPool(d, &dpi, nullptr, &desc_pool_);
+	for (uint32_t f = 0; f < frames_; f++) {
+		VkDescriptorSetLayout layouts[2] = {eye_layout_, eye_layout_};
+		VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+		ai.descriptorPool = desc_pool_;
+		ai.descriptorSetCount = 2;
+		ai.pSetLayouts = layouts;
+		if (vkAllocateDescriptorSets(d, &ai, eye_sets_[f]) != VK_SUCCESS) {
+			return false;
+		}
+		if (!vk_create_host_buffer(ctx_, sizeof(RectifyUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &rect_ubo_[f])) {
+			return false;
+		}
+	}
+
+	VkShaderModule vs = vk_shader(d, fullscreen_vert_data, sizeof(fullscreen_vert_data));
+	VkShaderModule fs = vk_shader(d, preview_frag_data, sizeof(preview_frag_data));
+	VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+	                                         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+	st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	st[0].module = vs;
+	st[0].pName = "main";
+	st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	st[1].module = fs;
+	st[1].pName = "main";
+	VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+	VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+	VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+	vp.viewportCount = 1;
+	vp.scissorCount = 1;
+	VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = VK_CULL_MODE_NONE;
+	rs.lineWidth = 1.0f;
+	VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+	VkPipelineColorBlendAttachmentState cba = {};
+	cba.colorWriteMask = 0xF;
+	VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+	cb.attachmentCount = 1;
+	cb.pAttachments = &cba;
+	VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+	VkPipelineDynamicStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+	ds.dynamicStateCount = 2;
+	ds.pDynamicStates = dyn;
+	VkGraphicsPipelineCreateInfo gp = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+	gp.stageCount = 2;
+	gp.pStages = st;
+	gp.pVertexInputState = &vi;
+	gp.pInputAssemblyState = &ia;
+	gp.pViewportState = &vp;
+	gp.pRasterizationState = &rs;
+	gp.pMultisampleState = &ms;
+	gp.pColorBlendState = &cb;
+	gp.pDynamicState = &ds;
+	gp.layout = eye_pl_;
+	gp.renderPass = render_pass_;
+	const VkResult r = vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gp, nullptr, &eye_pipe_);
+	vkDestroyShaderModule(d, vs, nullptr);
+	vkDestroyShaderModule(d, fs, nullptr);
+	if (r != VK_SUCCESS) {
+		LOGE("preview: pipeline creation failed (%d)", (int)r);
+		return false;
+	}
+	return true;
+}
+
+void
+PreviewRenderer::wait_idle()
+{
+	if (ctx_.device != VK_NULL_HANDLE) {
+		vkDeviceWaitIdle(ctx_.device);
+	}
+}
+
+void
+PreviewRenderer::destroy()
+{
+	if (ctx_.device == VK_NULL_HANDLE) {
+		return;
+	}
+	VkDevice d = ctx_.device;
+	vkDeviceWaitIdle(d);
+	for (int i = 0; i < 500 && dump_workers_.load() > 0; i++) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(10)); // a PNG still being written
+	}
+	for (auto &kv : targets_) {
+		vkDestroyFramebuffer(d, kv.second.fb, nullptr);
+		vkDestroyImageView(d, kv.second.view, nullptr);
+		if (kv.second.unorm_fb != VK_NULL_HANDLE) {
+			vkDestroyFramebuffer(d, kv.second.unorm_fb, nullptr);
+			vkDestroyImageView(d, kv.second.unorm_view, nullptr);
+		}
+	}
+	targets_.clear();
+	vk_destroy_buffer(ctx_, &dump_buf_);
+	for (auto &b : rect_ubo_) {
+		vk_destroy_buffer(ctx_, &b);
+	}
+	vkDestroyPipeline(d, eye_pipe_, nullptr);
+	vkDestroyPipelineLayout(d, eye_pl_, nullptr);
+	vkDestroyDescriptorPool(d, desc_pool_, nullptr);
+	vkDestroyDescriptorSetLayout(d, eye_layout_, nullptr);
+	vkDestroySampler(d, sampler_, nullptr);
+	vkDestroyRenderPass(d, render_pass_, nullptr);
+	if (overlay_pass_ != VK_NULL_HANDLE) {
+		vkDestroyRenderPass(d, overlay_pass_, nullptr);
+	}
+	for (uint32_t i = 0; i < frames_; i++) {
+		vkDestroyFence(d, fences_[i], nullptr);
+	}
+	vkDestroyCommandPool(d, pool_, nullptr);
+	// Back to the constructed state: a rebuilt session calls init() again.
+	pool_ = VK_NULL_HANDLE;
+	render_pass_ = overlay_pass_ = VK_NULL_HANDLE;
+	eye_pipe_ = VK_NULL_HANDLE;
+	eye_pl_ = VK_NULL_HANDLE;
+	eye_layout_ = VK_NULL_HANDLE;
+	desc_pool_ = VK_NULL_HANDLE;
+	sampler_ = VK_NULL_HANDLE;
+	overlays_.clear();
+	overlay_target_ = OverlayTarget();
+	dump_slot_ = -1;
+	next_ = 0;
+	ctx_ = VkCtx();
+}
+
+void
+PreviewRenderer::collect_dump()
+{
+	// The slot's fence has signalled: the read-back is complete. The worker
+	// copies and encodes straight from the mapped buffer (no 18 MB copy on the
+	// render thread); a new dump waits until it is done (dump_workers_).
+	const uint8_t *src = (const uint8_t *)dump_buf_.mapped;
+	const bool bgra = format_ == VK_FORMAT_B8G8R8A8_SRGB || format_ == VK_FORMAT_B8G8R8A8_UNORM;
+	const uint32_t w = dump_w_, h = dump_h_;
+	const std::string path = dump_path_;
+	dump_slot_ = -1;
+	dump_workers_++;
+	std::thread([this, src, w, h, path, bgra]() {
+		std::vector<uint8_t> px((size_t)w * h * 4);
+		std::memcpy(px.data(), src, px.size());
+		for (size_t i = 0; i < px.size(); i += 4) {
+			if (bgra) {
+				std::swap(px[i], px[i + 2]);
+			}
+			px[i + 3] = 255;
+		}
+		const int ok = stbi_write_png(path.c_str(), (int)w, (int)h, 4, px.data(), (int)w * 4);
+		LOGW("preview: debug dump %ux%u -> %s (%s)", w, h, path.c_str(), ok ? "written" : "FAILED");
+		dump_workers_--;
+	}).detach();
+}
+
+uint32_t
+PreviewRenderer::begin_frame(VkCommandBuffer *out_cmd)
+{
+	const uint32_t slot = next_;
+	next_ = (next_ + 1) % frames_;
+	vkWaitForFences(ctx_.device, 1, &fences_[slot], VK_TRUE, UINT64_MAX);
+	if (dump_slot_ == (int)slot) {
+		collect_dump();
+	}
+	vkResetCommandBuffer(cmds_[slot], 0);
+	VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	vkBeginCommandBuffer(cmds_[slot], &bi);
+	*out_cmd = cmds_[slot];
+	return slot;
+}
+
+const PreviewRenderer::Target *
+PreviewRenderer::target_for(VkImage image, uint32_t w, uint32_t h)
+{
+	auto it = targets_.find(image);
+	if (it != targets_.end() && it->second.w == w && it->second.h == h) {
+		return &it->second;
+	}
+	auto make = [&](VkFormat f, VkRenderPass rp, VkImageView *view, VkFramebuffer *fb) -> bool {
+		VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+		vi.image = image;
+		vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		vi.format = f;
+		vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+		if (vkCreateImageView(ctx_.device, &vi, nullptr, view) != VK_SUCCESS) {
+			return false;
+		}
+		VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+		fi.renderPass = rp;
+		fi.attachmentCount = 1;
+		fi.pAttachments = view;
+		fi.width = w;
+		fi.height = h;
+		fi.layers = 1;
+		return vkCreateFramebuffer(ctx_.device, &fi, nullptr, fb) == VK_SUCCESS;
+	};
+	Target t;
+	if (!make(format_, render_pass_, &t.view, &t.fb)) {
+		return nullptr;
+	}
+	if (overlay_pass_ != VK_NULL_HANDLE && !make(unorm_format_, overlay_pass_, &t.unorm_view, &t.unorm_fb)) {
+		// The overlay's pipelines are built for the UNORM pass; without the view
+		// it is skipped on this image rather than drawn through a mismatched pass.
+		LOGW("preview: no UNORM view of a swapchain image: no overlay on it");
+		t.unorm_view = VK_NULL_HANDLE;
+		t.unorm_fb = VK_NULL_HANDLE;
+	}
+	t.w = w;
+	t.h = h;
+	targets_[image] = t;
+	return &targets_[image];
+}
+
+bool
+PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
+                                   uint32_t slot,
+                                   VkImage image,
+                                   uint32_t image_w,
+                                   uint32_t image_h,
+                                   const TileLayout &tiles,
+                                   const RectifiedStereoPair *pair,
+                                   const ViewMapping &mapping,
+                                   const char *dump_path)
+{
+	VkDevice d = ctx_.device;
+	for (EyeOverlay *o : overlays_) {
+		o->prepare(cmd, slot); // uploads: outside any render pass
+	}
+	const Target *t = target_for(image, image_w, image_h);
+	if (t == nullptr) {
+		vkEndCommandBuffer(cmd);
+		return false;
+	}
+
+	// Eye descriptor sets of this slot (its previous use finished: begin_frame waited).
+	if (pair != nullptr) {
+		// The RAW pair's map (ignored by the shader for the other kinds, but bound).
+		std::memcpy(rect_ubo_[slot].mapped, &pair->rect, sizeof(RectifyUniforms));
+		VkDescriptorBufferInfo ubo = {rect_ubo_[slot].buffer, 0, sizeof(RectifyUniforms)};
+		VkDescriptorImageInfo infos[4] = {};
+		VkWriteDescriptorSet w[6] = {};
+		uint32_t nw = 0;
+		for (uint32_t e = 0; e < 2; e++) {
+			w[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+			w[nw].dstSet = eye_sets_[slot][e];
+			w[nw].dstBinding = 2;
+			w[nw].descriptorCount = 1;
+			w[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+			w[nw].pBufferInfo = &ubo;
+			nw++;
+		}
+		uint32_t ni = 0;
+		for (uint32_t e = 0; e < 2; e++) {
+			for (uint32_t b = 0; b < 2; b++) {
+				VkImageView v = b == 0 ? pair->eye[e].plane0 : pair->eye[e].plane1;
+				if (v == VK_NULL_HANDLE) {
+					v = pair->eye[e].plane0; // RGBA: binding 1 unused but must be valid
+				}
+				infos[ni] = {sampler_, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+				w[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+				w[nw].dstSet = eye_sets_[slot][e];
+				w[nw].dstBinding = b;
+				w[nw].descriptorCount = 1;
+				w[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+				w[nw].pImageInfo = &infos[ni];
+				nw++;
+				ni++;
+			}
+		}
+		vkUpdateDescriptorSets(d, nw, w, 0, nullptr);
+	}
+
+	const uint32_t views = std::min(tiles.view_count, 2u);
+	VkRect2D eye_rect[2];
+	for (uint32_t v = 0; v < views; v++) {
+		const uint32_t tx = tiles.cols ? v % tiles.cols : 0;
+		const uint32_t ty = tiles.cols ? v / tiles.cols : 0;
+		eye_rect[v] = {{(int32_t)(tx * tiles.tile_w), (int32_t)(ty * tiles.tile_h)}, {tiles.tile_w, tiles.tile_h}};
+	}
+
+	// Pass 1: the stereo picture.
+	VkClearValue clear = {};
+	clear.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+	VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+	rb.renderPass = render_pass_;
+	rb.framebuffer = t->fb;
+	rb.renderArea = {{0, 0}, {image_w, image_h}};
+	rb.clearValueCount = 1;
+	rb.pClearValues = &clear;
+	vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+	for (uint32_t v = 0; v < views && pair != nullptr; v++) {
+		VkViewport vpt = {(float)eye_rect[v].offset.x, (float)eye_rect[v].offset.y, (float)tiles.tile_w,
+		                  (float)tiles.tile_h, 0.0f, 1.0f};
+		vkCmdSetViewport(cmd, 0, 1, &vpt);
+		vkCmdSetScissor(cmd, 0, 1, &eye_rect[v]);
+		const EyeSampling &es = mapping.eye[v];
+		const SampledEye &src = pair->eye[es.source_half];
+		EyePush p = {};
+		p.rowS[0] = es.a[0];
+		p.rowS[1] = es.a[1];
+		p.rowS[2] = es.a[2];
+		p.rowT[0] = es.a[3];
+		p.rowT[1] = es.a[4];
+		p.rowT[2] = es.a[5];
+		p.rect[0] = src.uv_offset[0];
+		p.rect[1] = src.uv_offset[1];
+		p.rect[2] = src.uv_scale[0];
+		p.rect[3] = src.uv_scale[1];
+		p.flags[0] = pair->kind == PixelKind::Rgba ? 1 : (pair->kind == PixelKind::Nv12Raw ? 2 : 0);
+		p.flags[1] = srgb_ ? 1 : 0;
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eye_pipe_);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eye_pl_, 0, 1, &eye_sets_[slot][es.source_half],
+		                        0, nullptr);
+		vkCmdPushConstants(cmd, eye_pl_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(p), &p);
+		vkCmdDraw(cmd, 3, 1, 0, 0);
+	}
+	const bool overlay_in_own_pass = overlay_pass_ != VK_NULL_HANDLE && t->unorm_fb != VK_NULL_HANDLE;
+	if (overlay_pass_ == VK_NULL_HANDLE) {
+		for (EyeOverlay *o : overlays_) {
+			for (uint32_t v = 0; v < views; v++) {
+				o->draw_eye(cmd, slot, v, eye_rect[v]);
+			}
+		}
+	}
+	vkCmdEndRenderPass(cmd);
+
+	// Pass 2: the overlay through the UNORM view (blends in the encoded space).
+	if (!overlays_.empty() && overlay_in_own_pass) {
+		rb.renderPass = overlay_pass_;
+		rb.framebuffer = t->unorm_fb;
+		rb.clearValueCount = 0;
+		rb.pClearValues = nullptr;
+		vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+		for (EyeOverlay *o : overlays_) {
+			for (uint32_t v = 0; v < views; v++) {
+				o->draw_eye(cmd, slot, v, eye_rect[v]);
+			}
+		}
+		vkCmdEndRenderPass(cmd);
+	}
+
+	// Debug dump: read the composed tiles back; collected when this slot comes round.
+	if (dump_path != nullptr && dump_slot_ < 0 && dump_workers_.load() == 0) {
+		const uint32_t w = std::min(image_w, tiles.tile_w * std::max(1u, std::min(views, tiles.cols)));
+		const uint32_t h = std::min(image_h, tiles.tile_h * std::max(1u, tiles.rows));
+		const VkDeviceSize need = (VkDeviceSize)w * h * 4;
+		if (dump_buf_.size < need) {
+			vk_destroy_buffer(ctx_, &dump_buf_);
+			vk_create_host_buffer(ctx_, need, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &dump_buf_);
+		}
+		if (dump_buf_.mapped != nullptr) {
+			vk_image_barrier(cmd, image, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+			                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+			VkBufferImageCopy r = {};
+			r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+			r.imageExtent = {w, h, 1};
+			vkCmdCopyImageToBuffer(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dump_buf_.buffer, 1, &r);
+			vk_image_barrier(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+			                 VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+			                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+			dump_slot_ = (int)slot;
+			dump_w_ = w;
+			dump_h_ = h;
+			dump_path_ = dump_path;
+		}
+	}
+
+	vkEndCommandBuffer(cmd);
+	vkResetFences(d, 1, &fences_[slot]);
+	VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &cmd;
+	const VkResult r = vkQueueSubmit(ctx_.queue, 1, &si, fences_[slot]);
+	if (r != VK_SUCCESS) {
+		LOGE("preview: vkQueueSubmit -> %d", (int)r);
+		return false;
+	}
+	return true;
+}
+
+} // namespace dxrcam

@@ -1,0 +1,79 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+// UiInputs + host choices -> camui::State.
+#include "camui_state.h"
+#include "check.h"
+
+using namespace dxrcam;
+
+int
+main()
+{
+	UiInputs in;
+	in.camera_name = "Rear camera";
+	in.capture_text = "1280 \xC3\x97 720 per eye";
+	in.viewer_tracked = true;
+	in.camera_status = UiCameraStatus::WaitingForPermission;
+	in.reticle.visible = true;
+	in.reticle.x = 0.4f;
+	in.reticle.y = 0.5f;
+	in.reticle.distance_m = 1.2f;
+	in.reticle.serial = 7;
+	in.meter.visible = true;
+	in.meter.screen = 0.55f;
+	in.warning.kind = UiWarning::TooNear;
+	in.warning.suggest_m = 0.6f;
+	in.warning.offer_front_camera = true;
+	HostUiState host;
+	host.grid = true;
+	PictureRect pic{0.0f, 0.0f, 0.8f, 1.0f}; // the rail takes the right fifth
+
+	camui::State s = to_camui_state(in, host, pic);
+	CHECK(s.camera_status == camui::CameraStatus::WaitingForPermission);
+	CHECK(s.camera_name == "Rear camera" && s.viewer_tracked);
+	CHECK(s.reticle.visible);
+	CHECK_NEAR(s.reticle.x, 0.5, 1e-6); // 0.4 of the canvas = half of the picture
+	CHECK(s.reticle.serial == 7);
+	CHECK(s.meter.visible && s.meter.screen == 0.55f);
+	CHECK(s.warning.kind == camui::Warning::TooNear && s.warning.offer_front_camera);
+	CHECK(s.pro.grid && !s.pro.open);
+	CHECK(!s.thumbnail_available);
+
+	in.reticle.x = 0.9f; // under the rail: not drawn
+	CHECK(!to_camui_state(in, host, pic).reticle.visible);
+
+	host.pro_open = true; // the approved Pro mock-up: no meter, no reticle
+	in.reticle.x = 0.4f;
+	s = to_camui_state(in, host, pic);
+	CHECK(s.pro.open && !s.meter.visible && !s.reticle.visible);
+
+	host.pro_open = false;
+	host.depth_guide = false; // depth guide off: no meter, no warning
+	s = to_camui_state(in, host, pic);
+	CHECK(!s.meter.visible && s.warning.kind == camui::Warning::None);
+
+	// v8: focus mode / distance, exposure compensation, the exposure chip.
+	host.depth_guide = true;
+	in.can_focus = true;
+	in.focus_mode = FocusMode::Manual;
+	in.has_focus_distance = true;
+	in.focus_m = 0.8f;
+	in.exposure_text = "1/30 s \xC2\xB7 ISO 725";
+	in.has_ev = true;
+	in.ev_min = -2;
+	in.ev_max = 2;
+	host.ev = 3; // clamped to the camera's range
+	s = to_camui_state(in, host, pic);
+	CHECK(s.can_focus && s.pro.focus_mode == camui::FocusMode::Manual && s.pro.focus_m == 0.8f);
+	CHECK(s.pro.ev == 2 && s.pro.ev_min == -2);
+	CHECK(s.capture_text == "1280 \xC3\x97 720 per eye"); // panel closed: the size chip
+	host.pro_open = true;
+	s = to_camui_state(in, host, pic);
+	CHECK(s.capture_text == "1/30 s \xC2\xB7 ISO 725"); // the Pro mock-up's chip
+	host.focus_dragging = true; // a drag shows the slider's value before the lens reports
+	host.focus_drag_m = 2.5f;
+	CHECK(to_camui_state(in, host, pic).pro.focus_m == 2.5f);
+	in.focus_relative = true;
+	CHECK(to_camui_state(in, host, pic).pro.focus_relative);
+	return CHECK_DONE();
+}

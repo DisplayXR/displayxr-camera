@@ -1,0 +1,1535 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  XR_DXR_stereo_camera consumer, see camera_stream.h. Follows the
+ *         runtime's test_apps/camera/camera_probe_android (re-typed).
+ *
+ * WHY ONE INSTANCE (and so one IPC connection) for session and camera. The
+ * clean arrangement would be a second, CAMERA_CONSUMER-only XrInstance for the
+ * camera (spec §2a: its own IPC connection, so a consent wait could never stall
+ * the session). The runtime would allow it: a declared consumer always goes to
+ * the service (runtime src/xrt/targets/openxr/target.c, the
+ * XRT_CLIENT_CLASS_CAMERA_CONSUMER branch), the Android consent subject is the
+ * peer uid's package + certificate (§7.1.2), and the front-camera rule looks at
+ * EVERY connection of the same uid (uid_presenting() in
+ * ipc_server_stereo_camera.c), so the session connection would satisfy it. What
+ * forbids it is the Khronos loader: OpenXR-SDK release-1.1.63
+ * src/loader/loader_core.cpp:240-246 returns XR_ERROR_LIMIT_REACHED ("Loader
+ * does not support simultaneous XrInstances") for a second live instance in
+ * the process. Hence ConnectionGate (connection_gate.h).
+ */
+
+#include <time.h>
+#define XR_USE_TIMESPEC
+#include "camera_stream.h"
+
+#include <openxr/openxr_platform.h>
+
+#include "frame_layout.h"
+#include "log.h"
+
+#include <poll.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+
+namespace dxrcam {
+
+namespace {
+
+template <typename T>
+bool
+get_fn(XrInstance inst, const char *name, T *out)
+{
+	return XR_SUCCEEDED(xrGetInstanceProcAddr(inst, name, reinterpret_cast<PFN_xrVoidFunction *>(out))) &&
+	       *out != nullptr;
+}
+
+int64_t
+mono_ns()
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+double
+mono_s()
+{
+	return (double)mono_ns() / 1e9;
+}
+
+//! A debug switch: `adb shell setprop <name> <value>` (Android only).
+bool
+sysprop_is(const char *name, const char *value)
+{
+#ifdef __ANDROID__
+	char v[PROP_VALUE_MAX] = {0};
+	__system_property_get(name, v);
+	return std::strcmp(v, value) == 0;
+#else
+	(void)name;
+	(void)value;
+	return false;
+#endif
+}
+
+const char *
+result_name(XrResult r)
+{
+	switch (r) {
+	case XR_ERROR_STEREO_CAMERA_CONSENT_REFUSED_DXR: return "consent refused";
+	case XR_ERROR_STEREO_CAMERA_DISABLED_DXR: return "camera sharing is off";
+	case XR_ERROR_STEREO_CAMERA_BUSY_DXR: return "camera busy";
+	case XR_ERROR_STEREO_CAMERA_STREAM_ENDED_DXR: return "stream ended";
+	case XR_ERROR_PERMISSION_INSUFFICIENT: return "permission insufficient";
+	case XR_ERROR_VALIDATION_FAILURE: return "validation failure";
+	case XR_ERROR_FEATURE_UNSUPPORTED: return "unsupported";
+	case XR_ERROR_LIMIT_REACHED: return "limit reached";
+	case XR_ERROR_RUNTIME_FAILURE: return "runtime failure";
+	case XR_ERROR_INSTANCE_LOST: return "instance lost";
+	case XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR: return "controls held by another app";
+	case XR_SUCCESS: return "ok";
+	case XR_ERROR_CALL_ORDER_INVALID: return "call order invalid";
+	default: return "error";
+	}
+}
+
+OpenResult
+open_result_of(XrResult r)
+{
+	switch (r) {
+	case XR_ERROR_STEREO_CAMERA_CONSENT_REFUSED_DXR: return OpenResult::ConsentRefused;
+	case XR_ERROR_PERMISSION_INSUFFICIENT: return OpenResult::PermissionInsufficient;
+	case XR_ERROR_STEREO_CAMERA_DISABLED_DXR: return OpenResult::Disabled;
+	case XR_ERROR_STEREO_CAMERA_BUSY_DXR: return OpenResult::Busy;
+	default: return OpenResult::Error;
+	}
+}
+
+EndReason
+end_reason_of(int32_t r)
+{
+	switch (r) {
+	case XR_STEREO_CAMERA_STREAM_END_REASON_USER_STOPPED_DXR: return EndReason::UserStopped;
+	case XR_STEREO_CAMERA_STREAM_END_REASON_DISABLED_DXR: return EndReason::Disabled;
+	case XR_STEREO_CAMERA_STREAM_END_REASON_SOURCE_LOST_DXR: return EndReason::SourceLost;
+	case XR_STEREO_CAMERA_STREAM_END_REASON_SOURCE_BUSY_DXR: return EndReason::SourceBusy;
+	default: return EndReason::Other;
+	}
+}
+
+const char *
+phase_name(CameraPhase p)
+{
+	switch (p) {
+	case CameraPhase::Starting: return "starting";
+	case CameraPhase::WaitingForPermission: return "waiting for the CAMERA permission";
+	case CameraPhase::WaitingForRuntime: return "waiting for the runtime (consent dialog)";
+	case CameraPhase::Streaming: return "streaming";
+	case CameraPhase::Suspended: return "open, no frames";
+	case CameraPhase::Unavailable: return "unavailable (retrying)";
+	case CameraPhase::Stopped: return "stopped by the user";
+	case CameraPhase::Refused: return "refused (waits for the user)";
+	case CameraPhase::NoSource: return "no 3D camera source";
+	}
+	return "?";
+}
+
+} // namespace
+
+CameraStream::~CameraStream()
+{
+	stop(2000);
+}
+
+bool
+CameraStream::init(XrInstance instance, XrSystemId system, uint32_t spec_version)
+{
+	instance_ = instance;
+	system_ = system;
+	spec_ = spec_version;
+	bool ok = instance != XR_NULL_HANDLE && get_fn(instance, "xrEnumerateStereoCamerasDXR", &enumerate_) &&
+	          get_fn(instance, "xrGetStereoCameraCalibrationDXR", &calib_) &&
+	          get_fn(instance, "xrCreateStereoCameraStreamDXR", &create_) &&
+	          get_fn(instance, "xrDestroyStereoCameraStreamDXR", &destroy_) &&
+	          get_fn(instance, "xrStartStereoCameraStreamDXR", &start_) &&
+	          get_fn(instance, "xrStopStereoCameraStreamDXR", &stop_) &&
+	          get_fn(instance, "xrGetStereoCameraStreamInfoDXR", &info_) &&
+	          get_fn(instance, "xrAcquireStereoCameraFrameDXR", &acquire_) &&
+	          get_fn(instance, "xrGetStereoCameraStreamStatsDXR", &stream_stats_);
+	if (ok) {
+		get_fn(instance, "xrConvertTimeToTimespecTimeKHR", &time_to_timespec_);
+		// Spec v8: modes + controls (+ stills, the capture stage's). A v7 runtime
+		// has none of them: today's runtime-rectified path then.
+		v8_ = spec_version >= 8 && get_fn(instance, "xrEnumerateStereoCameraModesDXR", &modes_) &&
+		      get_fn(instance, "xrSetStereoCameraControlsDXR", &set_controls_) &&
+		      get_fn(instance, "xrReleaseStereoCameraControlsDXR", &release_controls_);
+		LOGW("camera: XR_DXR_stereo_camera spec %u: %s", spec_version,
+		     v8_ ? "v8 (modes, controls, capture results): RAW frames rectified by the app"
+		         : "before v8: the runtime's rectified stream");
+	} else {
+		LOGW("camera: no XR_DXR_stereo_camera on this runtime: no 3D camera source");
+	}
+	std::lock_guard<std::mutex> lk(mutex_);
+	ctl_.set_extension_available(ok);
+	publish_card_locked();
+	return ok;
+}
+
+void
+CameraStream::start(Facing facing)
+{
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		ctl_.set_wanted(facing, mono_s());
+		publish_card_locked();
+	}
+	if (thread_.joinable() || enumerate_ == nullptr) {
+		return;
+	}
+	quit_ = false;
+	finished_ = false;
+	thread_ = std::thread([this] { run(); });
+}
+
+bool
+CameraStream::stop(int max_wait_ms)
+{
+	quit_ = true;
+	wake_cv_.notify_all();
+	if (!thread_.joinable()) {
+		return true;
+	}
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_wait_ms);
+	while (!finished_ && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	if (finished_) {
+		thread_.join();
+		return true;
+	}
+	LOGW("camera: the worker is inside a runtime call that blocks (consent dialog): detached");
+	thread_.detach();
+	return false;
+}
+
+void
+CameraStream::flip()
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	ctl_.flip(mono_s());
+	LOGW("camera: the user wants the %s camera", ctl_.wanted() == Facing::Front ? "front" : "rear");
+	publish_card_locked();
+	wake_cv_.notify_all();
+}
+
+void
+CameraStream::set_wanted(Facing facing)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (ctl_.wanted() != facing) {
+		ctl_.set_wanted(facing, mono_s());
+		LOGW("camera: the user wants the %s camera", facing == Facing::Front ? "front" : "rear");
+		publish_card_locked();
+		wake_cv_.notify_all();
+	}
+}
+
+CardAction
+CameraStream::card_action()
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	const CardAction a = ctl_.card_action(mono_s());
+	publish_card_locked();
+	wake_cv_.notify_all();
+	return a;
+}
+
+void
+CameraStream::set_gate(bool permission_granted, bool permission_permanently_denied, bool session_visible)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	ctl_.set_gates(permission_granted, permission_permanently_denied, session_visible);
+	publish_card_locked();
+	wake_cv_.notify_all();
+}
+
+void
+CameraStream::on_event(const XrEventDataBuffer &ev)
+{
+	// Any thread: queue it. The worker owns the stream handles and decides.
+	PendingEvent pe = {};
+	if (ev.type == XR_TYPE_EVENT_DATA_STEREO_CAMERA_STREAM_ENDED_DXR) {
+		const auto *e = reinterpret_cast<const XrEventDataStereoCameraStreamEndedDXR *>(&ev);
+		pe.kind = PendingEvent::Ended;
+		pe.stream = e->stream;
+		pe.value = (int32_t)e->reason;
+	} else if (ev.type == XR_TYPE_EVENT_DATA_STEREO_CAMERA_STATE_CHANGED_DXR) {
+		const auto *e = reinterpret_cast<const XrEventDataStereoCameraStateChangedDXR *>(&ev);
+		pe.kind = PendingEvent::State;
+		pe.camera_id = e->cameraId;
+		pe.value = (int32_t)e->state;
+	} else {
+		return;
+	}
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (events_.size() < 64) {
+		events_.push_back(pe);
+	}
+	wake_cv_.notify_all();
+}
+
+std::shared_ptr<const CpuStereoFrame>
+CameraStream::latest() const
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	return latest_;
+}
+
+CameraStats
+CameraStream::stats() const
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	return stats_;
+}
+
+void
+CameraStream::publish_card_locked()
+{
+	const CameraCard c = ctl_.card();
+	stats_.phase = c.phase;
+	stats_.facing = ctl_.wanted();
+	stats_.streaming_facing = ctl_.streaming_facing();
+	stats_.open = ctl_.open();
+	stats_.streaming = ctl_.streaming();
+	stats_.card_message = c.visible ? c.message : std::string();
+	stats_.card_action = c.visible ? c.action : std::string();
+	stats_.card_on_action = (uint32_t)c.on_action;
+	stats_.stream_generation = ctl_.stream_generation();
+	if (c.phase != CameraPhase::Streaming) {
+		latest_.reset(); // never a frozen picture under a card
+	}
+	// One WARN per state change, never per retry.
+	const std::string line = std::string(phase_name(c.phase)) + (c.visible ? " | " + c.message : "");
+	if (line != last_logged_) {
+		last_logged_ = line;
+		LOGW("camera: %s", line.c_str());
+	}
+	stats_.status = phase_name(c.phase);
+}
+
+void
+CameraStream::set_status(const std::string &s)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	stats_.status = s;
+}
+
+void
+CameraStream::wait_ms(int ms)
+{
+	std::unique_lock<std::mutex> lk(wake_mutex_);
+	wake_cv_.wait_for(lk, std::chrono::milliseconds(ms));
+}
+
+bool
+CameraStream::blocking_call_begin(bool show_card_first)
+{
+	// Before the call that may raise the consent dialog, let the render loop
+	// present the "Waiting for camera permission" card: nothing can be drawn
+	// once the gate is taken (connection_gate.h). Measured on the tablet: 2
+	// frames (~100 ms) left the screen black under the dialog; the card fades
+	// in over 160 ms and the compositor adds its own latency, so wait for 24
+	// presented frames (~0.4 s at 60 Hz), at most 0.6 s.
+	if (show_card_first && frame_counter_ != nullptr) {
+		const uint64_t f0 = frame_counter_->load();
+		for (int i = 0; i < 60 && frame_counter_->load() < f0 + 24 && !quit_; i++) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+	}
+	if (conn_gate_ != nullptr) {
+		conn_gate_->begin_blocking_call();
+	}
+	return true;
+}
+
+void
+CameraStream::blocking_call_end()
+{
+	if (conn_gate_ != nullptr) {
+		conn_gate_->end_blocking_call();
+	}
+}
+
+bool
+CameraStream::query_calibration(uint64_t camera_id, RectifiedCalibration *rc)
+{
+	XrStereoCameraCalibrationDXR cal = {XR_TYPE_STEREO_CAMERA_CALIBRATION_DXR};
+	cal.output = XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
+	blocking_call_begin(false); // a consent point too (§7.1), decided by the start before it
+	const XrResult r = calib_(instance_, camera_id, &cal);
+	blocking_call_end();
+	if (XR_FAILED(r)) {
+		LOGW("camera: rectified calibration -> %s (%d)", result_name(r), (int)r);
+		return false;
+	}
+	rc->valid = true;
+	rc->eye_w = (uint32_t)cal.eye[0].imageExtent.width;
+	rc->eye_h = (uint32_t)cal.eye[0].imageExtent.height;
+	rc->fx = cal.eye[0].fx;
+	rc->fy = cal.eye[0].fy;
+	rc->cx_left = cal.eye[0].cx;
+	rc->cx_right = cal.eye[1].cx;
+	rc->cy = cal.eye[0].cy;
+	rc->baseline_mm = cal.baselineMm;
+	LOGW("camera: rectified calibration %ux%u f=%.1f/%.1f cx=%.1f/%.1f cy=%.1f baseline %.2f mm", rc->eye_w,
+	     rc->eye_h, rc->fx, rc->fy, rc->cx_left, rc->cx_right, rc->cy, rc->baseline_mm);
+	return true;
+}
+
+bool
+CameraStream::query_raw_calibration(uint64_t camera_id, const ModeDesc *mode, RawCalibration *out)
+{
+	XrStereoCameraStreamModeInfoDXR mi = {XR_TYPE_STEREO_CAMERA_STREAM_MODE_INFO_DXR};
+	XrStereoCameraCalibrationDXR cal = {XR_TYPE_STEREO_CAMERA_CALIBRATION_DXR};
+	cal.output = XR_STEREO_CAMERA_OUTPUT_RAW_DXR;
+	if (mode != nullptr && mode->w > 0) {
+		// The numbers of frames of exactly this mode (spec §5.5).
+		mi.eyeExtent = {(int32_t)mode->w, (int32_t)mode->h};
+		cal.next = &mi;
+	}
+	// The service's online vertical refinement (spec §5.9), read with it. A
+	// runtime before it leaves the struct untouched: flags 0 = none.
+	XrStereoCameraVerticalRefinementDXR ref = {XR_TYPE_STEREO_CAMERA_VERTICAL_REFINEMENT_DXR};
+	if (refinement_chain_ok_) {
+		ref.next = const_cast<void *>(cal.next);
+		cal.next = &ref;
+	}
+	bool consent_known;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		consent_known = ctl_.consent_known();
+	}
+	blocking_call_begin(!consent_known); // a consent point (§7.1): the dialog may come here
+	last_calib_result_ = calib_(instance_, camera_id, &cal);
+	if (last_calib_result_ == XR_ERROR_VALIDATION_FAILURE && refinement_chain_ok_) {
+		// A runtime that refuses the unknown chained struct: ask without it.
+		LOGW("camera: the runtime refused the chained vertical refinement: reading the calibration without it");
+		refinement_chain_ok_ = false;
+		cal.next = ref.next;
+		ref.flags = 0;
+		last_calib_result_ = calib_(instance_, camera_id, &cal);
+	}
+	blocking_call_end();
+	if (XR_FAILED(last_calib_result_)) {
+		LOGW("camera: RAW calibration -> %s (%d)", result_name(last_calib_result_), (int)last_calib_result_);
+		return false;
+	}
+	RawCalibration &c = *out;
+	c = RawCalibration();
+	c.valid = true;
+	c.width = (uint32_t)cal.eye[0].imageExtent.width;
+	c.height = (uint32_t)cal.eye[0].imageExtent.height;
+	for (int e = 0; e < 2; e++) {
+		const XrStereoCameraIntrinsicsDXR &k = cal.eye[e];
+		c.eye[e].fx = k.fx;
+		c.eye[e].fy = k.fy;
+		c.eye[e].cx = k.cx;
+		c.eye[e].cy = k.cy;
+		c.eye[e].model = (LensModel)(uint32_t)k.model;
+		for (int i = 0; i < 8; i++) {
+			c.eye[e].k[i] = k.coefficients[i];
+		}
+		if ((uint32_t)k.imageExtent.width != c.width || (uint32_t)k.imageExtent.height != c.height) {
+			// Both eyes are given at one size by contract; carry the right one over if not.
+			c.eye[e] = lens_rescaled(c.eye[e], (uint32_t)k.imageExtent.width, (uint32_t)k.imageExtent.height,
+			                         c.width, c.height);
+		}
+	}
+	const float q[4] = {cal.rightFromLeft.orientation.x, cal.rightFromLeft.orientation.y,
+	                    cal.rightFromLeft.orientation.z, cal.rightFromLeft.orientation.w};
+	const float p[3] = {cal.rightFromLeft.position.x, cal.rightFromLeft.position.y, cal.rightFromLeft.position.z};
+	extrinsics_from_right_pose(q, p, c.R, c.T_mm);
+	// The refinement, and whether to apply it (refinement.h).
+	RefinementReport &rr = refinement_;
+	rr = RefinementReport();
+	rr.present = refinement_chain_ok_ && (ref.flags != 0 || ref.windowCount != 0 || ref.matchCount != 0 ||
+	                                      ref.rectifyingRotation[0].w != 0.0f);
+	rr.valid = (ref.flags & XR_STEREO_CAMERA_VERTICAL_REFINEMENT_VALID_BIT_DXR) != 0;
+	rr.A = ref.verticalOffset;
+	rr.B = ref.verticalSlope;
+	for (int e = 0; e < 2; e++) {
+		rr.rot[e][0] = ref.rectifyingRotation[e].x;
+		rr.rot[e][1] = ref.rectifyingRotation[e].y;
+		rr.rot[e][2] = ref.rectifyingRotation[e].z;
+		rr.rot[e][3] = ref.rectifyingRotation[e].w;
+	}
+	rr.measured_w = (uint32_t)ref.measuredEyeExtent.width;
+	rr.measured_h = (uint32_t)ref.measuredEyeExtent.height;
+	rr.measured_f = ref.measuredFocalLength;
+	rr.residual_px = ref.residualPx;
+	rr.matches = ref.matchCount;
+	rr.windows = ref.windowCount;
+	rr.updates = ref.updateCount;
+	std::string rwhy;
+	RefinementPolicy policy;
+#ifdef __ANDROID__
+	{
+		// Debug: `setprop debug.dxrcam.refine_min_matches N` (device checks in a dark room).
+		char v[PROP_VALUE_MAX] = {0};
+		__system_property_get("debug.dxrcam.refine_min_matches", v);
+		if (v[0] != 0) {
+			policy.min_matches = (uint32_t)std::atoi(v);
+		}
+	}
+#endif
+	if (refinement_accepted(rr, policy, &rwhy)) {
+		c.vc.valid = true;
+		c.vc.A = rr.A;
+		c.vc.B = rr.B;
+		for (int e = 0; e < 2; e++) {
+			rotation_from_quat(rr.rot[e], c.vc.rot[e]);
+		}
+	}
+	const std::string rl = describe(rr) + " -> " + rwhy;
+	if (rl != last_refinement_log_) { // once per change
+		last_refinement_log_ = rl;
+		LOGW("camera: vertical refinement: %s", rl.c_str());
+	}
+	LOGW("camera: RAW calibration %ux%u model %d/%d; L f=%.2f/%.2f c=%.2f/%.2f k=[%.5f %.5f %.5f %.5f %.5f %.5f %.5f "
+	     "%.5f]; R f=%.2f/%.2f c=%.2f/%.2f k=[%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f]; right camera in the left frame "
+	     "q=(%.6f %.6f %.6f %.6f) p=(%.3f %.3f %.3f) mm; baseline %.3f mm",
+	     c.width, c.height, (int)cal.eye[0].model, (int)cal.eye[1].model, c.eye[0].fx, c.eye[0].fy, c.eye[0].cx,
+	     c.eye[0].cy, c.eye[0].k[0], c.eye[0].k[1], c.eye[0].k[2], c.eye[0].k[3], c.eye[0].k[4], c.eye[0].k[5],
+	     c.eye[0].k[6], c.eye[0].k[7], c.eye[1].fx, c.eye[1].fy, c.eye[1].cx, c.eye[1].cy, c.eye[1].k[0],
+	     c.eye[1].k[1], c.eye[1].k[2], c.eye[1].k[3], c.eye[1].k[4], c.eye[1].k[5], c.eye[1].k[6], c.eye[1].k[7], q[0],
+	     q[1], q[2], q[3], p[0] * 1000, p[1] * 1000, p[2] * 1000, cal.baselineMm);
+	return true;
+}
+
+namespace {
+
+RectifiedCalibration
+rectified_from(const Rectification &r)
+{
+	RectifiedCalibration c;
+	c.valid = r.valid;
+	c.eye_w = r.width;
+	c.eye_h = r.height;
+	c.fx = c.fy = (float)r.f;
+	c.cx_left = c.cx_right = (float)r.cx;
+	c.cy = (float)r.cy;
+	c.baseline_mm = (float)r.baseline_mm;
+	c.generation = r.generation;
+	return c;
+}
+
+} // namespace
+
+namespace {
+
+bool
+same_raw_geometry(const RawCalibration &a, const RawCalibration &b)
+{
+	if (a.width != b.width || a.height != b.height) {
+		return false;
+	}
+	for (int e = 0; e < 2; e++) {
+		const Lens &x = a.eye[e], &y = b.eye[e];
+		if (x.fx != y.fx || x.fy != y.fy || x.cx != y.cx || x.cy != y.cy || x.model != y.model) {
+			return false;
+		}
+		for (int i = 0; i < 8; i++) {
+			if (x.k[i] != y.k[i]) {
+				return false;
+			}
+		}
+	}
+	for (int i = 0; i < 9; i++) {
+		if (a.R[i] != b.R[i]) {
+			return false;
+		}
+	}
+	return a.T_mm[0] == b.T_mm[0] && a.T_mm[1] == b.T_mm[1] && a.T_mm[2] == b.T_mm[2];
+}
+
+} // namespace
+
+void
+CameraStream::apply_new_calibration(const RawCalibration &rcal, uint32_t generation)
+{
+	// Only the vertical correction moved: keep the pinhole (no zoom) and ease
+	// the rows from where they are to the new estimate. Anything else (new
+	// intrinsics or extrinsics, or a border the kept pinhole would break):
+	// rebuild the rectification and switch at once.
+	if (rect_ && rect_->valid && same_raw_geometry(rcal, raw_cal_) && !rcal.vc.valid && !rect_->corrected) {
+		// Nothing the app applies changed (e.g. an estimate it does not trust yet).
+		raw_cal_ = rcal;
+		std::lock_guard<std::mutex> lk(mutex_);
+		stats_.refinement = refinement_;
+		stats_.refinement_applied = false;
+		return;
+	}
+	if (rect_ && rect_->valid && same_raw_geometry(rcal, raw_cal_)) {
+		Rectification base = *rect_;
+		if (rcal.vc.valid) {
+			if (!rect_->corrected) {
+				base.rot_deviation_rad = std::max(rotation_angle_between(rcal.vc.rot[0], base.rot[0]),
+				                                  rotation_angle_between(rcal.vc.rot[1], base.rot[1]));
+			}
+			std::memcpy(base.rot, rcal.vc.rot, sizeof(base.rot)); // the correction's own frame
+		}
+		const float ta = rcal.vc.valid ? (float)rcal.vc.A : 0.0f, tb = rcal.vc.valid ? (float)rcal.vc.B : 0.0f;
+		const float fa = (float)rect_->v_offset, fb = (float)rect_->v_slope;
+		Rectification end, mid;
+		if (rectification_with_correction(base, ta, tb, &end) &&
+		    rectification_with_correction(base, 0.5f * (fa + ta), 0.5f * (fb + tb), &mid)) {
+			base.generation = generation;
+			ramp_base_ = base;
+			ramp_.start(fa, fb, ta, tb);
+			raw_cal_ = rcal;
+			LOGW("camera: calibration generation %u: vertical refinement %+.2f px -> %+.2f px (eased in)", generation,
+			     fa * base.f, ta * base.f);
+			std::lock_guard<std::mutex> lk(mutex_);
+			stats_.raw_calib = rcal;
+			stats_.refinement = refinement_;
+			stats_.refinement_applied = rcal.vc.valid;
+			return;
+		}
+	}
+	Rectification rect;
+	std::string why;
+	if (!compute_rectification(rcal, mode_.w, mode_.h, RectifyOptions(), &rect, &why)) {
+		LOGW("camera: calibration generation %u: cannot rebuild the rectification (%s); keeping the previous one",
+		     generation, why.c_str());
+		return;
+	}
+	rect.generation = generation;
+	ramp_ = CorrectionRamp();
+	rect_ = std::make_shared<const Rectification>(rect);
+	raw_cal_ = rcal;
+	LOGW("camera: calibration generation %u: %s", generation, describe(rect).c_str());
+	std::lock_guard<std::mutex> lk(mutex_);
+	stats_.raw_calib = rcal;
+	stats_.rect = rect;
+	stats_.calib = rectified_from(rect);
+	stats_.refinement = refinement_;
+	stats_.refinement_applied = rcal.vc.valid;
+}
+
+OpenResult
+CameraStream::open_stream(Facing want, double now)
+{
+	(void)now;
+	uint32_t n = 0;
+	XrResult r = enumerate_(instance_, system_, 0, &n, nullptr);
+	if (XR_FAILED(r)) {
+		return r == XR_ERROR_STEREO_CAMERA_DISABLED_DXR ? OpenResult::Disabled : OpenResult::Error;
+	}
+	if (n == 0) {
+		return OpenResult::NoSource; // §2: also what "sharing off" looks like
+	}
+	std::vector<XrStereoCameraPropertiesDXR> props(n);
+	std::vector<XrStereoCameraOrientationDXR> orient(n);
+	std::vector<XrStereoCameraControlCapabilitiesDXR> caps(n);
+	for (uint32_t i = 0; i < n; i++) {
+		props[i] = {XR_TYPE_STEREO_CAMERA_PROPERTIES_DXR};
+		orient[i] = {XR_TYPE_STEREO_CAMERA_ORIENTATION_DXR};
+		caps[i] = {XR_TYPE_STEREO_CAMERA_CONTROL_CAPABILITIES_DXR};
+		// Pre-set UNKNOWN: an older runtime leaves the chained struct untouched (§3).
+		orient[i].frameOrientationDegrees = XR_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN_DXR;
+		// 0 would read "fixed at infinity" (§5.6).
+		caps[i].defaultFocusDistanceDiopters = XR_STEREO_CAMERA_FOCUS_DISTANCE_UNKNOWN_DXR;
+		props[i].next = &orient[i];
+		orient[i].next = v8_ ? &caps[i] : nullptr;
+	}
+	r = enumerate_(instance_, system_, n, &n, props.data());
+	if (XR_FAILED(r)) {
+		return OpenResult::Error;
+	}
+	const bool force_rectified = sysprop_is("debug.dxrcam.path", "rectified");
+	if (want != last_facing_) {
+		// The user chose a camera: modes refused before may be fine now.
+		refused_modes_.clear();
+		last_facing_ = want;
+	}
+	std::vector<int> cands;
+	std::vector<PathFacts> cand_facts(n);
+	std::string list;
+	for (uint32_t i = 0; i < n; i++) {
+		const auto &p = props[i];
+		const int32_t o = orient[i].frameOrientationDegrees == XR_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN_DXR
+		                      ? -1
+		                      : (int32_t)orient[i].frameOrientationDegrees;
+		char line[768];
+		int len = std::snprintf(line, sizeof(line),
+		                        "camera [%u] id=%llu \"%s\" flags=0x%llx eye=%dx%d rate=%.2f baseline=%.1f mm hfov=%.1f "
+		                        "orientation=%d fmts=0x%llx transports=0x%llx",
+		                        i, (unsigned long long)p.cameraId, p.displayName, (unsigned long long)p.flags,
+		                        p.eyeExtent.width, p.eyeExtent.height, p.maxFrameRate, p.baselineMm,
+		                        p.horizontalFovDeg, (int)o, (unsigned long long)p.supportedFormats,
+		                        (unsigned long long)p.supportedTransports);
+		if (v8_ && len > 0 && len < (int)sizeof(line)) {
+			const auto &k = caps[i];
+			len += std::snprintf(line + len, sizeof(line) - len,
+			                     " controls=0x%llx focus-modes=0x%llx nearest=%.2f D calibration=%d EV %+.2f..%+.2f "
+			                     "step %.3f default-focus=%.3f D",
+			                     (unsigned long long)k.supportedControls, (unsigned long long)k.supportedFocusModes,
+			                     k.minFocusDistanceDiopters, (int)k.focusDistanceCalibration,
+			                     k.exposureCompensationMinEv, k.exposureCompensationMaxEv,
+			                     k.exposureCompensationStepEv, k.defaultFocusDistanceDiopters);
+		}
+		list += line;
+		list += '\n';
+		const bool front = (p.flags & XR_STEREO_CAMERA_USER_FACING_BIT_DXR) != 0;
+		// A rectified-only consumer lists only cameras the runtime can rectify
+		// (v7 RECTIFIABLE); before v7, natively rectified or calibrated.
+		const bool rectifiable = spec_ >= 7 ? (p.flags & XR_STEREO_CAMERA_RECTIFIABLE_BIT_DXR) != 0
+		                                    : (p.flags & (XR_STEREO_CAMERA_NATIVELY_RECTIFIED_BIT_DXR |
+		                                                  XR_STEREO_CAMERA_CALIBRATED_BIT_DXR)) != 0;
+		// v8: a calibrated camera the app may rectify itself, from its RAW frames
+		// (usable only if the app's rectifier accepts its calibration: below).
+		PathFacts &pf = cand_facts[i];
+		pf.v8 = v8_;
+		pf.force_rectified = force_rectified;
+		pf.calibrated = (p.flags & XR_STEREO_CAMERA_CALIBRATED_BIT_DXR) != 0;
+		pf.natively_rectified = (p.flags & XR_STEREO_CAMERA_NATIVELY_RECTIFIED_BIT_DXR) != 0;
+		pf.rectifiable = rectifiable;
+		const bool nv12 = (p.supportedFormats & XR_STEREO_CAMERA_FORMAT_NV12_BIT_DXR) != 0;
+		const bool known_unusable =
+		    std::find(unusable_ids_.begin(), unusable_ids_.end(), p.cameraId) != unusable_ids_.end();
+		if (front == (want == Facing::Front) && (rectifiable || raw_path_possible(pf)) && nv12 && !known_unusable &&
+		    p.state != XR_STEREO_CAMERA_STATE_UNAVAILABLE_DXR) {
+			cands.push_back((int)i);
+		}
+	}
+	if (list != last_camera_list_) { // the list, once per change
+		last_camera_list_ = list;
+		LOGW("camera: the runtime lists %u camera(s):\n%s", n, list.c_str());
+	}
+	if (cands.empty()) {
+		return OpenResult::NoCameraOfFacing;
+	}
+	for (int pick : cands) {
+		const auto &cam = props[pick];
+		CameraInfo info;
+		info.id = cam.cameraId;
+		info.name = cam.displayName;
+		info.flags = cam.flags;
+		info.state = (int32_t)cam.state;
+		info.eye_w = (uint32_t)cam.eyeExtent.width;
+		info.eye_h = (uint32_t)cam.eyeExtent.height;
+		info.max_rate = cam.maxFrameRate;
+		info.baseline_mm = cam.baselineMm;
+		info.hfov_deg = cam.horizontalFovDeg;
+		info.orientation_deg = orient[pick].frameOrientationDegrees == XR_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN_DXR
+		                           ? -1
+		                           : (int32_t)orient[pick].frameOrientationDegrees;
+		ControlCaps cc;
+		if (v8_) {
+			const auto &k = caps[pick];
+			cc.controls = k.supportedControls;
+			cc.focus_modes = k.supportedFocusModes;
+			cc.nearest_d = k.minFocusDistanceDiopters;
+			cc.focus_calibration = (uint32_t)k.focusDistanceCalibration;
+			cc.ev_min = k.exposureCompensationMinEv;
+			cc.ev_max = k.exposureCompensationMaxEv;
+			cc.ev_step = k.exposureCompensationStepEv;
+			cc.default_d = k.defaultFocusDistanceDiopters;
+		}
+
+		// The stream's mode (spec v8 §5.5): the largest STREAM mode the frame path
+		// carries (camera_modes.h). The default is what a v7 runtime streams.
+		ModeDesc def;
+		def.w = info.eye_w;
+		def.h = info.eye_h;
+		def.max_rate = cam.maxFrameRate;
+		def.is_default = def.stream = true;
+		std::vector<ModeDesc> ms;
+		if (v8_) {
+			uint32_t mc = 0;
+			if (XR_SUCCEEDED(modes_(instance_, cam.cameraId, 0, &mc, nullptr)) && mc > 0) {
+				std::vector<XrStereoCameraModeDXR> xm(mc, {XR_TYPE_STEREO_CAMERA_MODE_DXR});
+				if (XR_SUCCEEDED(modes_(instance_, cam.cameraId, mc, &mc, xm.data()))) {
+					for (uint32_t i = 0; i < mc; i++) {
+						ModeDesc m;
+						m.w = (uint32_t)xm[i].eyeExtent.width;
+						m.h = (uint32_t)xm[i].eyeExtent.height;
+						m.max_rate = xm[i].maxFrameRate; // 0 = not known yet
+						m.is_default = (xm[i].flags & XR_STEREO_CAMERA_MODE_DEFAULT_BIT_DXR) != 0;
+						m.stream = (xm[i].flags & XR_STEREO_CAMERA_MODE_STREAM_BIT_DXR) != 0;
+						m.still = (xm[i].flags & XR_STEREO_CAMERA_MODE_STILL_BIT_DXR) != 0;
+						ms.push_back(m);
+					}
+				}
+			}
+			std::string ml;
+			for (const ModeDesc &m : ms) {
+				ml += "  " + describe(m) + "\n";
+			}
+			if (ml != last_mode_list_) {
+				last_mode_list_ = ml;
+				LOGW("camera: \"%s\" lists %zu mode(s):\n%s-> %s", cam.displayName, ms.size(), ml.c_str(),
+				     choose_stream_mode(ms).why.c_str());
+			}
+		}
+		// Modes to try, best first, ending with the default; minus what this
+		// camera refused (BUSY / SOURCE_BUSY, spec §5.5) since the user last
+		// chose a camera.
+		std::vector<ModeDesc> refused;
+		for (const auto &rm : refused_modes_) {
+			if (rm.first == cam.cameraId) {
+				refused.push_back(rm.second);
+			}
+		}
+		const std::vector<ModeDesc> ranked = rank_stream_modes(ms, refused, def);
+		const PathFacts &facts = cand_facts[pick];
+
+		size_t mode_i = 0;
+		bool raw = false, chain = false, skip_camera = false;
+		ModeDesc mode = def;
+		RawCalibration rcal;
+		Rectification rect;
+		std::string why;
+		XrStereoCameraStreamDXR stream = XR_NULL_HANDLE;
+		int64_t t0 = 0;
+		for (;;) {
+			// RAW + the app's rectification, when the runtime and the camera allow
+			// it and the app's rectifier accepts the RAW calibration of the mode
+			// (read first, the probe's order).
+			raw = false;
+			if (raw_path_possible(facts)) {
+				{
+					std::lock_guard<std::mutex> lk(mutex_);
+					ctl_.on_opening(mono_s());
+					publish_card_locked();
+				}
+				for (; mode_i < ranked.size() && !raw; mode_i += raw ? 0 : 1) {
+					const ModeDesc &mm = ranked[mode_i];
+					if (query_raw_calibration(cam.cameraId, &mm, &rcal)) {
+						if (quit_) {
+							return OpenResult::Error;
+						}
+						std::string rwhy;
+						const int64_t c0 = mono_ns();
+						if (compute_rectification(rcal, mm.w, mm.h, RectifyOptions(), &rect, &rwhy)) {
+							raw = true;
+							mode = mm;
+							chain = !mm.is_default;
+							why = "RAW + the app's GPU rectification";
+							LOGW("camera: rectification (%.1f ms): %s", (mono_ns() - c0) / 1e6, describe(rect).c_str());
+							break;
+						}
+						why = "the app's rectifier refused the RAW calibration of " + describe(mm) + " (" + rwhy + ")";
+					} else {
+						if (quit_) {
+							return OpenResult::Error;
+						}
+						const XrResult cr = last_calib_result_;
+						if (cr == XR_ERROR_STEREO_CAMERA_CONSENT_REFUSED_DXR || cr == XR_ERROR_PERMISSION_INSUFFICIENT ||
+						    cr == XR_ERROR_STEREO_CAMERA_DISABLED_DXR) {
+							return open_result_of(cr);
+						}
+						why = std::string("no RAW calibration (") + result_name(cr) + ")";
+					}
+				}
+			} else {
+				why = !v8_ ? "runtime older than spec v8"
+				           : facts.force_rectified ? "debug.dxrcam.path=rectified"
+				                                   : "not calibrated for RAW, or natively rectified";
+			}
+			const CameraPath path = choose_camera_path(facts, raw);
+			if (path == CameraPath::Unusable) {
+				// Neither the app nor the runtime can rectify it: never shown (its
+				// frames would be RAW).
+				LOGW("camera: \"%s\" is not usable: %s, and the runtime cannot rectify it (not RECTIFIABLE)",
+				     cam.displayName, why.c_str());
+				skip_camera = true;
+				break;
+			}
+			if (path == CameraPath::Rectified) {
+				// The runtime's rectified stream: exactly the pre-v8 path (default mode).
+				why += ": the runtime's RECTIFIED stream";
+				mode = def;
+				chain = false;
+				mode_i = ranked.size();
+			}
+			LOGW("camera: \"%s\": %s, %ux%u per eye%s", cam.displayName, why.c_str(), mode.w, mode.h,
+			     chain ? " (mode asked for)" : " (default mode)");
+
+			XrStereoCameraStreamModeInfoDXR mi = {XR_TYPE_STEREO_CAMERA_STREAM_MODE_INFO_DXR};
+			mi.eyeExtent = {(int32_t)mode.w, (int32_t)mode.h};
+			XrStereoCameraStreamCreateInfoDXR ci = {XR_TYPE_STEREO_CAMERA_STREAM_CREATE_INFO_DXR};
+			ci.next = chain ? &mi : nullptr; // absent = the default mode
+			ci.cameraId = cam.cameraId;
+			ci.output = raw ? XR_STEREO_CAMERA_OUTPUT_RAW_DXR : XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
+			ci.format = XR_STEREO_CAMERA_FORMAT_NV12_DXR;
+			ci.transport = XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR;
+			ci.maxFrameRate = 30.0f;
+			stream = XR_NULL_HANDLE;
+			r = create_(instance_, &ci, &stream);
+			if (XR_SUCCEEDED(r)) {
+				{
+					std::lock_guard<std::mutex> lk(mutex_);
+					ctl_.on_opening(mono_s());
+					publish_card_locked();
+				}
+				t0 = mono_ns();
+				// May block for the consent dialog: the render thread stays off the
+				// shared connection meanwhile (connection_gate.h).
+				bool consent_known;
+				{
+					std::lock_guard<std::mutex> lk(mutex_);
+					consent_known = ctl_.consent_known() || raw; // the RAW calibration call already asked
+				}
+				blocking_call_begin(!consent_known); // the waiting card first only when a dialog may come
+				r = start_(stream);
+				blocking_call_end();
+				if (quit_) {
+					return OpenResult::Error; // shutting down: no further OpenXR call (stop() may have detached us)
+				}
+				if (XR_FAILED(r)) {
+					destroy_(stream);
+					stream = XR_NULL_HANDLE;
+				}
+			}
+			if (XR_SUCCEEDED(r)) {
+				break;
+			}
+			if (r == XR_ERROR_STEREO_CAMERA_BUSY_DXR && chain) {
+				// The source cannot run this mode now (another client's aspect, a
+				// tracking-shared source): remember it and go down the list.
+				LOGW("camera: \"%s\" refused %s (busy): trying the next mode", cam.displayName, describe(mode).c_str());
+				refused_modes_.push_back({cam.cameraId, mode});
+				mode_i++;
+				continue;
+			}
+			// Once per distinct failure, not per retry (the card's state change is logged too).
+			const std::string fwhy = std::string(cam.displayName) + ": " + result_name(r);
+			if (fwhy != last_start_failure_) {
+				last_start_failure_ = fwhy;
+				LOGW("camera: open (%s %ux%u) on \"%s\" -> %s (%d)", raw ? "RAW" : "RECTIFIED", mode.w, mode.h,
+				     cam.displayName, result_name(r), (int)r);
+			}
+			return open_result_of(r);
+		}
+		if (skip_camera) {
+			unusable_ids_.push_back(cam.cameraId);
+			continue;
+		}
+		last_start_failure_.clear();
+		start_ns_ = mono_ns();
+		LOGW("camera: stream started on \"%s\" (%s, %s %ux%u per eye) in %.0f ms", cam.displayName,
+		     want == Facing::Front ? "front" : "rear", raw ? "RAW" : "RECTIFIED", mode.w, mode.h, (start_ns_ - t0) / 1e6);
+
+		RectifiedCalibration rc;
+		if (raw) {
+			rc = rectified_from(rect);
+		} else {
+			query_calibration(cam.cameraId, &rc);
+		}
+
+		XrStereoCameraStreamTransportDXR tr = {XR_TYPE_STEREO_CAMERA_STREAM_TRANSPORT_DXR};
+		XrStereoCameraStreamInfoDXR si = {XR_TYPE_STEREO_CAMERA_STREAM_INFO_DXR};
+		si.next = &tr;
+		r = info_(stream, &si);
+		if (XR_FAILED(r) || (int)tr.sectionHandle < 0 || tr.sectionSize == 0 || tr.slotCount == 0) {
+			LOGW("camera: stream info -> %s", result_name(r));
+			if (XR_SUCCEEDED(r)) {
+				if ((int)tr.sectionHandle >= 0) {
+					close((int)tr.sectionHandle);
+				}
+				if ((int)tr.wakeHandle >= 0) {
+					close((int)tr.wakeHandle);
+				}
+			}
+			stop_(stream);
+			destroy_(stream);
+			return OpenResult::Error;
+		}
+		void *map = mmap(nullptr, tr.sectionSize, PROT_READ, MAP_SHARED, (int)tr.sectionHandle, 0);
+		if (map == MAP_FAILED) {
+			LOGW("camera: cannot map the frame ring");
+			close((int)tr.sectionHandle);
+			if ((int)tr.wakeHandle >= 0) {
+				close((int)tr.wakeHandle);
+			}
+			stop_(stream);
+			destroy_(stream);
+			return OpenResult::Error;
+		}
+		stream_ = stream;
+		ended_stream_ = XR_NULL_HANDLE;
+		camera_id_ = cam.cameraId;
+		map_ = map;
+		map_size_ = tr.sectionSize;
+		slot_stride_ = tr.slotStride;
+		slot_count_ = tr.slotCount;
+		section_fd_ = (int)tr.sectionHandle;
+		wake_fd_ = (int)tr.wakeHandle;
+		calib_generation_ = 0;
+		calib_gen_seen_ = false;
+		raw_drops_ = 0;
+		raw_ = raw;
+		mode_ = mode;
+		mode_chained_ = chain;
+		rect_ = raw ? std::make_shared<const Rectification>(rect) : nullptr;
+		raw_cal_ = rcal;
+		ramp_ = CorrectionRamp();
+		cam_state_ = (int32_t)cam.state;
+		sent_ = ControlWish();
+		sent_any_ = false;
+		controls_blocked_ = false;
+		ring_copy_sum_ms_ = 0;
+		ring_copy_n_ = 0;
+		summary_logged_ = false;
+		LOGW("camera: stream %dx%d fmt=%d output=%d rate cap %.1f; ring %u x %llu B", si.extent.width, si.extent.height,
+		     (int)si.format, (int)si.output, si.maxFrameRate, tr.slotCount, (unsigned long long)tr.slotStride);
+		std::lock_guard<std::mutex> lk(mutex_);
+		stats_.camera = info;
+		stats_.calib = rc;
+		stats_.extent_w = (uint32_t)si.extent.width;
+		stats_.extent_h = (uint32_t)si.extent.height;
+		stats_.frames = 0;
+		stats_.index_gaps = 0;
+		stats_.v8 = v8_;
+		stats_.raw_path = raw;
+		stats_.path_why = why;
+		stats_.mode = mode;
+		stats_.mode_chained = chain;
+		stats_.raw_calib = raw ? rcal : RawCalibration();
+		stats_.rect = raw ? rect : Rectification();
+		stats_.refinement = raw ? refinement_ : RefinementReport();
+		stats_.refinement_applied = raw && rcal.vc.valid;
+		stats_.caps = cc;
+		stats_.controls = ControlState::None;
+		stats_.result = CaptureResult();
+		stats_.first_frame_ms = 0;
+		stats_.ring_copy_ms = 0;
+		// A new stream starts from the camera's defaults: the app says again what
+		// it wants (main.cpp focus_step on the new stream generation); an older
+		// wish (the last camera's focus distance) is not replayed on its own.
+		wish_applied_seq_ = wish_seq_;
+		return OpenResult::Ok;
+	}
+	return OpenResult::NoCameraOfFacing;
+}
+
+void
+CameraStream::close_stream(double now)
+{
+	if (map_ != nullptr) {
+		munmap(map_, map_size_);
+		map_ = nullptr;
+	}
+	if (section_fd_ >= 0) {
+		close(section_fd_);
+		section_fd_ = -1;
+	}
+	if (wake_fd_ >= 0) {
+		close(wake_fd_);
+		wake_fd_ = -1;
+	}
+	if (stream_ != XR_NULL_HANDLE) {
+		stop_(stream_);
+		destroy_(stream_);
+		stream_ = XR_NULL_HANDLE;
+		LOGW("camera: stream closed");
+	}
+	camera_id_ = 0;
+	raw_ = false;
+	rect_.reset();
+	std::lock_guard<std::mutex> lk(mutex_);
+	stats_.fps = 0;
+	stats_.source_fps = stats_.service_delivered_fps = 0;
+	ctl_.on_closed(now);
+	latest_.reset();
+	publish_card_locked();
+}
+
+void
+CameraStream::handle_events(double now)
+{
+	std::deque<PendingEvent> evs;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		evs.swap(events_);
+	}
+	for (const PendingEvent &e : evs) {
+		if (e.kind == PendingEvent::Ended) {
+			const bool current = stream_ != XR_NULL_HANDLE && e.stream == stream_;
+			const bool just_ended = stream_ == XR_NULL_HANDLE && ended_stream_ != XR_NULL_HANDLE &&
+			                        e.stream == ended_stream_;
+			if (!current && !just_ended) {
+				continue; // a late event for an older stream: not this one's
+			}
+			LOGW("camera: the runtime ended the stream (reason %d)", (int)e.value);
+			if (current && e.value == (int32_t)XR_STEREO_CAMERA_STREAM_END_REASON_SOURCE_BUSY_DXR && mode_chained_) {
+				// The source cannot keep this mode (spec §5.5 rule 4): the next
+				// open goes down the list instead of asking for it again.
+				LOGW("camera: %s refused mid-stream (SOURCE_BUSY): not asked for again", describe(mode_).c_str());
+				refused_modes_.push_back({camera_id_, mode_});
+			}
+			ended_stream_ = XR_NULL_HANDLE;
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				ctl_.on_stream_ended(end_reason_of(e.value), now);
+			}
+			if (current) {
+				close_stream(now);
+			} else {
+				std::lock_guard<std::mutex> lk(mutex_);
+				publish_card_locked();
+			}
+		} else if (e.kind == PendingEvent::State) {
+			if (stream_ == XR_NULL_HANDLE || e.camera_id != camera_id_) {
+				continue;
+			}
+			const int32_t prev = cam_state_;
+			cam_state_ = e.value;
+			if (e.value == XR_STEREO_CAMERA_STATE_AVAILABLE_DXR && prev != e.value) {
+				// Frames resume: a SUSPENDED holder lost its controls (spec §5.6),
+				// so what THIS stream set goes out again; someone else's hold may
+				// have ended too. A stream that has set nothing yet replays nothing
+				// (a new stream starts from the camera's defaults; the app says
+				// what it wants for it).
+				reapply_controls_ = sent_any_;
+				controls_blocked_ = false;
+			}
+			if (prev != e.value) {
+				LOGW("camera: state %d -> %d%s", (int)prev, (int)e.value,
+				     reapply_controls_ ? " (controls will be re-applied)" : "");
+			}
+			std::lock_guard<std::mutex> lk(mutex_);
+			stats_.camera.state = e.value;
+			ctl_.on_camera_state(e.value);
+			publish_card_locked();
+		}
+	}
+}
+
+void
+CameraStream::set_controls(const ControlWish &w)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	wish_ = w;
+	wish_seq_++;
+	wake_cv_.notify_all();
+}
+
+void
+CameraStream::retry_controls()
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	retry_controls_ = true;
+	wake_cv_.notify_all();
+}
+
+void
+CameraStream::apply_controls(bool reapply_all)
+{
+	if (!v8_ || stream_ == XR_NULL_HANDLE || set_controls_ == nullptr) {
+		return;
+	}
+	ControlWish w;
+	uint64_t seq;
+	ControlCaps caps;
+	bool streaming;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		if (retry_controls_) {
+			retry_controls_ = false;
+			if (controls_blocked_) {
+				controls_blocked_ = false;
+				reapply_all = true;
+			}
+		}
+		w = wish_;
+		seq = wish_seq_;
+		caps = stats_.caps;
+		streaming = ctl_.streaming();
+	}
+	if (!streaming || controls_blocked_ || caps.controls == 0 || (seq == wish_applied_seq_ && !reapply_all)) {
+		return;
+	}
+	XrStereoCameraControlsDXR c = {XR_TYPE_STEREO_CAMERA_CONTROLS_DXR};
+	if (w.focus && caps.can_focus() && (reapply_all || !sent_.focus || sent_.focus_d != w.focus_d)) {
+		c.validControls |= XR_STEREO_CAMERA_CONTROL_FOCUS_MODE_BIT_DXR | XR_STEREO_CAMERA_CONTROL_FOCUS_DISTANCE_BIT_DXR;
+		c.focusMode = XR_STEREO_CAMERA_FOCUS_MODE_MANUAL_DXR;
+		c.focusDistanceDiopters = std::min(caps.nearest_d, std::max(0.0f, w.focus_d));
+	}
+	if (w.ev && caps.has_ev() && (reapply_all || !sent_.ev || sent_.ev_value != w.ev_value)) {
+		c.validControls |= XR_STEREO_CAMERA_CONTROL_EXPOSURE_COMPENSATION_BIT_DXR;
+		c.exposureCompensationEv = std::min(caps.ev_max, std::max(caps.ev_min, w.ev_value));
+	}
+	if (w.metering && caps.has_metering() && (reapply_all || !sent_.metering || sent_.mx != w.mx || sent_.my != w.my)) {
+		c.validControls |= XR_STEREO_CAMERA_CONTROL_METERING_POINT_BIT_DXR;
+		c.meteringPoint = {std::min(1.0f, std::max(0.0f, w.mx)), std::min(1.0f, std::max(0.0f, w.my))};
+	}
+	wish_applied_seq_ = seq;
+	if (c.validControls == 0) {
+		return;
+	}
+	const int64_t t0 = mono_ns();
+	const XrResult r = set_controls_(stream_, &c);
+	ControlState state;
+	if (XR_SUCCEEDED(r)) {
+		state = ControlState::Applied;
+		sent_any_ = true;
+		if (c.validControls & XR_STEREO_CAMERA_CONTROL_FOCUS_DISTANCE_BIT_DXR) {
+			sent_.focus = true;
+			sent_.focus_d = w.focus_d;
+		}
+		if (c.validControls & XR_STEREO_CAMERA_CONTROL_EXPOSURE_COMPENSATION_BIT_DXR) {
+			sent_.ev = true;
+			sent_.ev_value = w.ev_value;
+		}
+		if (c.validControls & XR_STEREO_CAMERA_CONTROL_METERING_POINT_BIT_DXR) {
+			sent_.metering = true;
+			sent_.mx = w.mx;
+			sent_.my = w.my;
+		}
+	} else if (r == XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR) {
+		// Another app in front holds them: no retry loop. A state change of the
+		// camera, a new stream or the user's next action tries again.
+		state = ControlState::Held;
+		controls_blocked_ = true;
+	} else if (r == XR_ERROR_PERMISSION_INSUFFICIENT) {
+		state = ControlState::Withheld; // re-applied when the frames resume (AVAILABLE)
+		sent_ = ControlWish();
+	} else {
+		state = ControlState::Unsupported;
+		controls_blocked_ = true; // the same fields would fail again
+	}
+	char line[200];
+	std::snprintf(line, sizeof(line), "controls 0x%llx%s -> %s (%d)", (unsigned long long)c.validControls,
+	              reapply_all ? " (re-applied)" : "", result_name(r), (int)r);
+	if (state != ControlState::Applied || reapply_all) {
+		LOGW("camera: %s", line); // failures and re-applies are rare: WARN
+	} else {
+		LOGI("camera: %s: focus %.3f D, EV %+.2f, point %.2f,%.2f in %.2f ms", line, c.focusDistanceDiopters,
+		     c.exposureCompensationEv, c.meteringPoint.x, c.meteringPoint.y, (mono_ns() - t0) / 1e6);
+	}
+	std::lock_guard<std::mutex> lk(mutex_);
+	stats_.controls = state;
+}
+
+void
+CameraStream::run()
+{
+	uint64_t last_index = 0;
+	int64_t window_t0 = 0;
+	uint64_t window_frames = 0;
+	double window_lat = 0;
+	while (!quit_) {
+		const double now = mono_s();
+		handle_events(now);
+
+		bool close_now = false, open_now = false;
+		Facing want;
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			close_now = stream_ != XR_NULL_HANDLE && ctl_.should_close();
+			open_now = stream_ == XR_NULL_HANDLE && ctl_.should_open(now);
+			want = ctl_.wanted();
+		}
+		if (close_now) {
+			close_stream(now);
+			continue;
+		}
+		if (stream_ == XR_NULL_HANDLE) {
+			if (open_now) {
+				const OpenResult res = open_stream(want, now);
+				if (quit_) {
+					break;
+				}
+				std::lock_guard<std::mutex> lk(mutex_);
+				ctl_.on_open_result(res, want, mono_s());
+				publish_card_locked();
+				last_index = 0;
+				window_t0 = mono_ns();
+				window_frames = 0;
+				window_lat = 0;
+			} else {
+				wait_ms(100);
+			}
+			continue;
+		}
+
+		if (wake_fd_ >= 0) {
+			struct pollfd pfd = {wake_fd_, POLLIN, 0};
+			if (poll(&pfd, 1, 100) > 0) {
+				// POSIX wake = the read end of a non-blocking pipe, one byte per
+				// published frame: drain it all, then acquire the newest.
+				uint8_t buf[64];
+				while (read(wake_fd_, buf, sizeof(buf)) > 0) {
+				}
+			}
+		} else {
+			wait_ms(5);
+		}
+
+		apply_controls(reapply_controls_);
+		reapply_controls_ = false;
+
+		XrStereoCameraFrameDXR fr = {XR_TYPE_STEREO_CAMERA_FRAME_DXR};
+		XrStereoCameraCaptureResultDXR cres = {XR_TYPE_STEREO_CAMERA_CAPTURE_RESULT_DXR}; // v8; zeroed = nothing known
+		if (v8_) {
+			fr.next = &cres;
+		}
+		const XrResult r = acquire_(stream_, &fr);
+		if (r == XR_ERROR_STEREO_CAMERA_STREAM_ENDED_DXR) {
+			// The ENDED event carrying the reason (the user's Stop, ...) reaches us
+			// through xrPollEvent on the render thread, often AFTER this. Do not
+			// decide here: remember the handle and wait for its reason.
+			ended_stream_ = stream_;
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				ctl_.on_stream_ended_reason_pending(mono_s());
+			}
+			close_stream(mono_s());
+			continue;
+		}
+		if (XR_FAILED(r)) {
+			LOGW("camera: acquire -> %s", result_name(r));
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				ctl_.on_stream_ended(EndReason::Other, mono_s());
+			}
+			close_stream(mono_s());
+			continue;
+		}
+		const int64_t tnow = mono_ns();
+		if (r == XR_SUCCESS && fr.format == XR_STEREO_CAMERA_FORMAT_NV12_DXR) {
+			FrameLayout lay;
+			lay.section_size = map_size_;
+			lay.slot_count = slot_count_;
+			lay.slot_stride = slot_stride_;
+			lay.slot = fr.slot;
+			lay.width = (uint32_t)fr.extent.width;
+			lay.height = (uint32_t)fr.extent.height;
+			lay.pitch[0] = fr.rowPitch[0];
+			lay.pitch[1] = fr.rowPitch[1];
+			lay.offset[0] = fr.planeOffset[0];
+			lay.offset[1] = fr.planeOffset[1];
+			std::string why;
+			if (!validate_nv12_layout(lay, &why)) {
+				if (why != last_reject_) {
+					last_reject_ = why;
+					LOGW("camera: frame %llu rejected: %s", (unsigned long long)fr.frameIndex, why.c_str());
+				}
+				continue;
+			}
+			if (!calib_gen_seen_) {
+				// The numbers read at open describe this generation (the runtime
+				// may start at 0: a "!= 0" test would miss its first bump).
+				calib_gen_seen_ = true;
+				calib_generation_ = fr.calibrationGeneration;
+			} else if (fr.calibrationGeneration != calib_generation_) {
+				if (raw_) {
+					// The RAW numbers or the service's vertical refinement changed:
+					// re-read them for this mode (§5.9: a new correction moves the
+					// generation for RAW streams too).
+					RawCalibration rcal;
+					if (query_raw_calibration(camera_id_, &mode_, &rcal)) {
+						rcal.generation = fr.calibrationGeneration;
+						apply_new_calibration(rcal, fr.calibrationGeneration);
+					} else {
+						LOGW("camera: calibration generation %u: cannot re-read it; keeping the previous one",
+						     fr.calibrationGeneration);
+					}
+				} else {
+					// The runtime's rectification changed: re-read its numbers.
+					RectifiedCalibration rc;
+					if (query_calibration(camera_id_, &rc)) {
+						std::lock_guard<std::mutex> lk(mutex_);
+						stats_.calib = rc;
+					}
+				}
+				calib_generation_ = fr.calibrationGeneration;
+			}
+			// A free pool entry (explicitly not referenced by anyone).
+			PoolEntry *entry = nullptr;
+			for (auto &p : pool_) {
+				if (!p->busy.load()) {
+					entry = p.get();
+					break;
+				}
+			}
+			if (entry == nullptr) {
+				if (pool_.size() >= 6) {
+					continue; // every buffer is still being read: skip this frame
+				}
+				pool_.push_back(std::make_unique<PoolEntry>());
+				entry = pool_.back().get();
+			}
+			CpuStereoFrame &f = entry->frame;
+			const uint8_t *slot = (const uint8_t *)map_ + (size_t)fr.slot * slot_stride_;
+			const size_t ysz = (size_t)nv12_plane_bytes(lay, 0);
+			const size_t uvsz = (size_t)nv12_plane_bytes(lay, 1);
+			f.data.resize(ysz + uvsz);
+			const int64_t c0 = mono_ns();
+			std::memcpy(f.data.data(), slot + fr.planeOffset[0], ysz);
+			std::memcpy(f.data.data() + ysz, slot + fr.planeOffset[1], uvsz);
+			ring_copy_sum_ms_ += (mono_ns() - c0) / 1e6;
+			ring_copy_n_++;
+			f.width = lay.width;
+			f.height = lay.height;
+			f.y_pitch = fr.rowPitch[0];
+			f.uv_pitch = fr.rowPitch[1];
+			f.uv_offset = ysz;
+			f.rectified = fr.output == XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
+			// RAW frames carry the rectification of exactly these pixels. A RAW
+			// frame without one (a RECTIFIED stream the runtime could not rectify
+			// delivers RAW, flagged, spec §5.1) is NEVER shown or measured.
+			if (raw_ && ramp_.active()) {
+				// A new vertical correction, eased in over a few frames (the pinhole
+				// is kept: the picture does not zoom, the rows slide into place).
+				float ra = 0, rb = 0;
+				const bool more = ramp_.step(&ra, &rb);
+				Rectification r;
+				rectification_with_correction(ramp_base_, ra, rb, &r, false); // endpoints were checked
+				r.generation = ramp_base_.generation;
+				rect_ = std::make_shared<const Rectification>(r);
+				if (!more) {
+					LOGW("camera: vertical refinement eased in: %s", describe(r).c_str());
+					std::lock_guard<std::mutex> lk(mutex_);
+					stats_.rect = r;
+				}
+			}
+			f.rect = (!f.rectified && raw_) ? rect_ : nullptr;
+			if (!frame_displayable(!f.rectified, f.rect != nullptr)) {
+				if (raw_drops_++ == 0) {
+					LOGW("camera: frame %llu is RAW and the app has no rectification for it: dropped",
+					     (unsigned long long)fr.frameIndex);
+				}
+				if (raw_drops_ >= 15) {
+					// It keeps coming RAW: this camera is not usable as rectified.
+					LOGW("camera: \"%s\" delivers RAW frames on a RECTIFIED stream: not offered again",
+					     stats_.camera.name.c_str());
+					unusable_ids_.push_back(camera_id_);
+					{
+						std::lock_guard<std::mutex> lk(mutex_);
+						ctl_.on_stream_ended(EndReason::SourceLost, mono_s());
+					}
+					close_stream(mono_s());
+				}
+				continue;
+			}
+			f.result = CaptureResult();
+			if (v8_ && cres.validFields != 0) {
+				CaptureResult &cr = f.result;
+				cr.has_focus_distance = (cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_FOCUS_DISTANCE_BIT_DXR) != 0;
+				cr.focus_d = cres.focusDistanceDiopters;
+				cr.has_focus_state = (cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_FOCUS_STATE_BIT_DXR) != 0;
+				cr.focus_state = (uint32_t)cres.focusState;
+				cr.has_exposure = (cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_EXPOSURE_TIME_BIT_DXR) != 0;
+				cr.exposure_ns = cres.exposureTime;
+				cr.has_iso = (cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_SENSITIVITY_BIT_DXR) != 0;
+				cr.iso = cres.sensitivityIso;
+				// Per-eye exposure starts only when the source stamps each lens itself;
+				// never inferred from equal or missing values (spec §5.6).
+				if ((cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_EYE_CAPTURE_TIMES_BIT_DXR) != 0 &&
+				    time_to_timespec_ != nullptr) {
+					auto fn = reinterpret_cast<PFN_xrConvertTimeToTimespecTimeKHR>(time_to_timespec_);
+					struct timespec a = {}, b = {};
+					if (XR_SUCCEEDED(fn(instance_, cres.eyeCaptureTime[0], &a)) &&
+					    XR_SUCCEEDED(fn(instance_, cres.eyeCaptureTime[1], &b))) {
+						cr.has_eye_times = true;
+						cr.eye_ns[0] = (int64_t)a.tv_sec * 1000000000LL + a.tv_nsec;
+						cr.eye_ns[1] = (int64_t)b.tv_sec * 1000000000LL + b.tv_nsec;
+					}
+				}
+			}
+			f.calib_generation = fr.calibrationGeneration;
+			f.time.frame_index = fr.frameIndex;
+			f.time.exposure_time = fr.captureTimeIsExposure == XR_TRUE;
+			int64_t cap_ns = 0;
+			if (time_to_timespec_ != nullptr) {
+				struct timespec ts = {};
+				auto fn = reinterpret_cast<PFN_xrConvertTimeToTimespecTimeKHR>(time_to_timespec_);
+				if (XR_SUCCEEDED(fn(instance_, fr.captureTime, &ts))) {
+					cap_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+				}
+			}
+			// One stamp per pair in this transport: both lenses get it.
+			f.time.left_ns = f.time.right_ns = cap_ns;
+			if (cap_ns > 0) {
+				window_lat += (double)(tnow - cap_ns) / 1e6;
+			}
+
+			std::lock_guard<std::mutex> lk(mutex_);
+			const bool first = !ctl_.streaming();
+			ctl_.on_first_frame();
+			f.stream_generation = ctl_.stream_generation();
+			if (first) {
+				stats_.first_frame_ms = (float)((tnow - start_ns_) / 1e6);
+				LOGW("camera: first frame %.0f ms after the start: %ux%u pitch %u/%u output=%s exposure-time=%d "
+				     "capture-result=0x%llx",
+				     stats_.first_frame_ms, f.width, f.height, f.y_pitch, f.uv_pitch,
+				     f.rectified ? "RECTIFIED" : "RAW", (int)f.time.exposure_time,
+				     (unsigned long long)(v8_ ? cres.validFields : 0));
+			}
+			stats_.result = f.result;
+			if (last_index != 0 && fr.frameIndex > last_index + 1) {
+				stats_.index_gaps += fr.frameIndex - last_index - 1;
+			}
+			last_index = fr.frameIndex;
+			stats_.frames++;
+			window_frames++;
+			// Published with its own control block: the entry is free again when
+			// the last reader lets go.
+			entry->busy = true;
+			latest_ = std::shared_ptr<const CpuStereoFrame>(&entry->frame, [entry](const CpuStereoFrame *) {
+				entry->busy = false;
+			});
+			publish_card_locked();
+		}
+		if (tnow - window_t0 >= 1000000000LL) {
+			XrStereoCameraStreamStatsDXR st = {XR_TYPE_STEREO_CAMERA_STREAM_STATS_DXR};
+			const bool have = XR_SUCCEEDED(stream_stats_(stream_, &st));
+			std::lock_guard<std::mutex> lk(mutex_);
+			const double secs = (double)(tnow - window_t0) / 1e9;
+			stats_.fps = (float)(window_frames / secs);
+			stats_.mean_latency_ms = window_frames ? (float)(window_lat / window_frames) : 0.0f;
+			stats_.ring_copy_ms = ring_copy_n_ ? (float)(ring_copy_sum_ms_ / ring_copy_n_) : 0.0f;
+			ring_copy_sum_ms_ = 0;
+			ring_copy_n_ = 0;
+			if (stats_.frames >= 300 && !summary_logged_) {
+				// Once per stream, ~10 s in: the transport's cost, for the record.
+				summary_logged_ = true;
+				LOGW("camera: transport after %llu frames: %.2f fps acquired (source %.2f), ring copy %.2f ms per "
+				     "frame (%.1f MB), capture -> acquire %.1f ms, gaps %llu",
+				     (unsigned long long)stats_.frames, stats_.fps, have ? st.sourceFrameRate : 0.0f,
+				     stats_.ring_copy_ms, map_size_ / (double)std::max(1u, slot_count_) / 1e6, stats_.mean_latency_ms,
+				     (unsigned long long)stats_.index_gaps);
+			}
+			if (have) {
+				stats_.source_fps = st.sourceFrameRate;
+				stats_.service_delivered_fps = st.deliveredFrameRate;
+			}
+			LOGI("camera: %.1f fps acquired (service: source %.1f, delivered %.1f), latency %.1f ms, gaps %llu, ring "
+			     "copy %.2f ms",
+			     stats_.fps, stats_.source_fps, stats_.service_delivered_fps, stats_.mean_latency_ms,
+			     (unsigned long long)stats_.index_gaps, stats_.ring_copy_ms);
+			window_t0 = tnow;
+			window_frames = 0;
+			window_lat = 0;
+		}
+	}
+	if (!quit_ || stream_ != XR_NULL_HANDLE) {
+		close_stream(mono_s());
+	}
+	finished_ = true;
+}
+
+} // namespace dxrcam

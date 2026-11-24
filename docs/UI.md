@@ -1,0 +1,106 @@
+# DisplayXR Camera — UI specification (approved 2026-11-24)
+
+The owner approved the five mock-up screens. Their sources are in `docs/ui/`
+(`Main`, `DepthHint`, `Recording`, `Pro`, `Review`, each a self-contained HTML
+mock-up at 1280x800; open one in a browser to see it, the missing
+`support.js` only matters for the design tool). The mock-ups are the
+reference for layout, sizes, colours and wording. This file states the rules
+they follow, so the native UI can be built to match and extended consistently.
+
+## Principles
+
+- The picture is the interface: the viewfinder fills the screen, in 3D.
+- **Every control is flat, at the screen plane (zero disparity), identical in
+  both eyes.** Nothing in the UI has depth. Text and icons stay sharp over the
+  scene.
+- Few controls, one accent. No decoration: no gradients, glows, blur panels or
+  animated flourishes. Motion is short (120 to 180 ms, ease-out) and only
+  explains a state change.
+- Landscape first. All sizes below are for a 1280x800 dp reference; scale by
+  the display's density, keep touch targets at or above 44 dp.
+
+## Tokens
+
+| Token | Value | Use |
+|---|---|---|
+| ink | `#FFFFFF` | text, icons, primary shapes |
+| ink-dim | `#C3C6CD` | secondary text (on scrim only) |
+| ground | `#0B0C0F` | text on white controls |
+| scrim | `rgba(10,11,14,0.72)` | rail, bars, pills over the picture |
+| scrim-light | `rgba(10,11,14,0.62)` | small chips and hints |
+| panel | `rgba(14,15,19,0.92)` + 1 px `rgba(255,255,255,0.10)` border | pro panel |
+| control | `rgba(255,255,255,0.12)` | round secondary buttons |
+| track | `rgba(255,255,255,0.18)` | slider tracks, off switches |
+| accent | `#F5C542` | focus + depth: reticle, screen-plane tick, active slider, on switches |
+| record | `#FF453A` | recording only |
+| warn | `#FF9F0A` | depth guide warnings only |
+
+Type: Inter (or the system sans if Inter cannot be bundled), tabular figures.
+Sizes: 17/600 titles and timer, 15/500-600 body and buttons, 13/500 hints,
+12/600-700 chips and segment labels (caps labels +0.06em), 11/600 meter
+labels. Text never sits on the bare picture without a scrim or pill, except
+the meter labels, which carry a dark text shadow.
+
+Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
+14. Round buttons 48, shutter 84 (4 px ring, 5 px gap, filled disc).
+
+## Screens
+
+### Viewfinder (`Main`)
+- Right rail, 132 wide, full height, scrim. Top: pro button. Centre group:
+  Photo/Video segmented switch (vertical), shutter, flip camera. Bottom:
+  last-capture thumbnail (60, 2 px white border).
+- Top-left chips: `3D` (white chip, dark text; reads `2D` in dim style when
+  the viewer is lost), camera name, capture size.
+- Depth meter, left edge, 420 tall: a 6 px bar; an outlined box = the
+  comfortable range; a filled white segment = the scene's near-to-far range;
+  an accent tick = the screen plane. Labels FAR (top), SCREEN, NEAR (bottom).
+- Reticle: four corner brackets (2.5 px, accent), 140 square, with a label
+  below: distance and "focus and depth" (rear) or distance and "depth" (fixed
+  focus). Appears on tap, relaxes to a smaller idle state after 2 s.
+- Hint pill, bottom centre of the picture area: shown the first few sessions
+  only.
+
+### Depth guide warning (`DepthHint`)
+- The part of the scene range outside the comfortable box is drawn in warn,
+  with a `TOO NEAR` (or `TOO DEEP`) label.
+- A message card, top centre: warning icon, one-line title, one-line advice,
+  and at most one action button. Reticle and its label switch to warn.
+- Wording is plain and says what to do: "Too close for comfortable 3D" /
+  "Step back to about 0.6 m, or use the front camera for close-ups".
+- Capture is never blocked by a warning.
+
+### Recording (`Recording`)
+- Timer pill top centre: record dot, time, and the clip target when one is
+  set. A 4 px progress line along the top edge of the picture, with a mark at
+  the gallery clip length.
+- Rail: photo-while-recording (48), stop (84 ring with a 32 rounded record
+  square), pause. Mode switch, flip and thumbnail are hidden while recording.
+- Reticle label shows a lock icon and "Subject locked".
+
+### Pro controls (`Pro`)
+- A 340-wide panel left of the rail, 16 margin, never covering the rail.
+  Sections: Focus (Linked / Lock / Manual + distance slider, 11 cm to
+  infinity), Depth plane (Follow subject / Hold), Exposure (EV slider with a
+  centre mark), then switches: Grid, Keep originals, Depth guide.
+- The pro button is filled white while the panel is open. Grid = rule of
+  thirds, 1 px, 28 % white.
+- Focus section is hidden on fixed-focus cameras.
+
+### Review and share (`Review`)
+- Top bar 72, scrim: back to camera, `3D` chip + time + camera, then 2D
+  toggle and delete.
+- Bottom bar, scrim: Background blur slider (stills with a depth map only),
+  Depth plane slider with an "as shot" mark, then two actions: Open in Player
+  (outlined) and Post to Gallery (filled white, the single primary action).
+- Videos replace the blur slider with a scrubber.
+
+## States not drawn (follow the same rules)
+
+- Viewer lost: `3D` chip becomes `2D` (dim), one hint pill "Showing 2D until
+  your eyes are found"; nothing else changes.
+- Camera paused / unavailable: centred card in the picture area, panel style,
+  one sentence and one action.
+- Front camera: same layout, mirrored preview, no focus controls.
+- Phone (portrait-natural, pair upright in portrait): rail moves to the bottom
+  edge, meter stays on the left; same tokens.
