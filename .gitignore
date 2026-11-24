@@ -66,3 +66,6 @@ __pycache__/
 
 # Tiny spatial-capture fixtures (#154): a few KB each, made by tools/spatial/
 !tests/fixtures/*.mov
+
+# Logo exports (make_logos.py export)
+branding/export/
