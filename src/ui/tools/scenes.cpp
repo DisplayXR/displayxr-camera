@@ -1,0 +1,181 @@
+#include "tools/scenes.h"
+
+namespace camui {
+
+namespace {
+
+// Picture rect of the 1280x800 viewfinder: 1148 x 800 (left of the rail).
+constexpr float kPicW = 1148, kPicH = 800;
+
+State main_state()
+{
+	State s;
+	s.capture_text = "4096 \xC3\x97 3072 per eye";
+	s.reticle.visible = true;
+	s.reticle.x = 470 / kPicW;  // Main: reticle box left 400 top 320, 140 square
+	s.reticle.y = 390 / kPicH;
+	s.reticle.distance_m = 1.4f;
+	s.reticle.serial = 1;
+	s.hint_visible = true;
+	// Main meter (420 tall): box 90..340, scene 130..300, tick centre 233.5
+	s.meter.comfort_far = 90 / 420.f;
+	s.meter.comfort_near = 340 / 420.f;
+	s.meter.scene_far = 130 / 420.f;
+	s.meter.scene_near = 300 / 420.f;
+	s.meter.screen = 233.5f / 420.f;
+	return s;
+}
+
+}  // namespace
+
+std::vector<Scene> scenes()
+{
+	std::vector<Scene> v;
+	{
+		v.push_back({"Main", "Main", "Main", main_state()});
+	}
+	{
+		State s = main_state();
+		s.hint_visible = false;
+		s.reticle.x = 320 / kPicW;  // DepthHint: box left 250 top 300
+		s.reticle.y = 370 / kPicH;
+		s.reticle.distance_m = 0.3f;
+		s.warning.kind = Warning::TooNear;
+		s.warning.suggest_m = 0.6f;
+		s.meter.scene_far = 120 / 420.f;  // scene 120..412, tick centre 301.5
+		s.meter.scene_near = 412 / 420.f;
+		s.meter.screen = 301.5f / 420.f;
+		v.push_back({"DepthHint", "DepthHint", "DepthHint", s});
+	}
+	{
+		State s = main_state();
+		s.hint_visible = false;
+		s.mode = Mode::Video;
+		s.rec = RecState::Recording;
+		s.rec_elapsed_s = 12;
+		s.clip_target_s = 10;
+		s.capture_text = "1080p per eye \xC2\xB7 30 fps";
+		s.reticle.locked = true;
+		v.push_back({"Recording", "Recording", "Recording", s});
+	}
+	{
+		State s = main_state();
+		s.hint_visible = false;
+		s.reticle.visible = false;  // the Pro mock-up shows neither reticle nor meter
+		s.meter.visible = false;
+		s.capture_text = "1/120 s \xC2\xB7 ISO 160";
+		s.pro.open = true;
+		s.pro.grid = true;
+		s.pro.focus_m = 1.4f;
+		s.pro.ev = -0.3f;
+		s.pro.keep_originals = false;
+		s.pro.depth_guide = true;
+		v.push_back({"Pro", "Pro", "Pro", s});
+	}
+	{
+		State s;
+		s.screen = Screen::Review;
+		v.push_back({"Review", "Review", "Review", s});
+	}
+	// ── states not drawn (docs/UI.md) ──
+	{
+		State s = main_state();
+		s.viewer_tracked = false;
+		v.push_back({"ViewerLost", "", "Main", s});
+	}
+	{
+		State s = main_state();
+		s.hint_visible = false;
+		s.camera_status = CameraStatus::Paused;
+		v.push_back({"CameraPaused", "", "Main", s});
+	}
+	{
+		State s = main_state();
+		s.hint_visible = false;
+		s.camera_status = CameraStatus::Unavailable;
+		v.push_back({"CameraUnavailable", "", "Main", s});
+	}
+	{
+		State s = main_state();
+		s.camera_name = "Front camera";
+		s.capture_text = "2048 \xC3\x97 1536 per eye";
+		s.can_focus = false;
+		s.reticle.distance_m = 0.6f;
+		v.push_back({"FrontCamera", "", "Main", s});
+	}
+	{
+		State s = main_state();
+		s.camera_name = "Front camera";
+		s.capture_text = "1/60 s \xC2\xB7 ISO 400";
+		s.can_focus = false;
+		s.hint_visible = false;
+		s.reticle.visible = false;
+		s.meter.visible = false;
+		s.pro.open = true;
+		v.push_back({"FrontCameraPro", "", "Pro", s});
+	}
+	{
+		State s = main_state();
+		s.mode = Mode::Video;
+		s.hint_visible = false;
+		s.capture_text = "1080p per eye \xC2\xB7 30 fps";
+		v.push_back({"VideoIdle", "", "Main", s});
+	}
+	{
+		State s = main_state();
+		s.mode = Mode::Video;
+		s.rec = RecState::Paused;
+		s.rec_elapsed_s = 4;
+		s.clip_target_s = 10;
+		s.hint_visible = false;
+		s.capture_text = "1080p per eye \xC2\xB7 30 fps";
+		s.reticle.locked = true;
+		v.push_back({"RecordingPaused", "", "Recording", s});
+	}
+	{
+		State s = main_state();
+		s.hint_visible = false;
+		s.warning.kind = Warning::TooDeep;
+		s.reticle.distance_m = 6.0f;
+		s.meter.scene_far = 20 / 420.f;
+		s.meter.scene_near = 280 / 420.f;
+		s.meter.screen = 200 / 420.f;
+		v.push_back({"TooDeep", "", "Main", s});
+	}
+	{
+		State s;
+		s.screen = Screen::Review;
+		s.review.is_video = true;
+		s.review.position = 0.33f;
+		s.review.duration_s = 12;
+		s.review.info = "Rear camera \xC2\xB7 1080p per eye \xC2\xB7 30 fps";
+		v.push_back({"ReviewVideo", "", "Review", s});
+	}
+	{
+		State s;
+		s.screen = Screen::Review;
+		s.review.show_2d = true;
+		s.review.hint_visible = false;
+		s.review.depth_plane = 0.7f;
+		s.review.depth_plane_m = 2.1f;
+		v.push_back({"Review2D", "", "Review", s});
+	}
+	{
+		State s;
+		s.screen = Screen::Review;
+		s.review.has_depth_map = false;
+		s.review.hint_visible = false;
+		v.push_back({"ReviewNoDepthMap", "", "Review", s});
+	}
+	return v;
+}
+
+const Scene *find_scene(const std::string &name)
+{
+	static std::vector<Scene> all = scenes();
+	for (const Scene &s : all)
+		if (s.name == name) return &s;
+	return nullptr;
+}
+
+}  // namespace camui
