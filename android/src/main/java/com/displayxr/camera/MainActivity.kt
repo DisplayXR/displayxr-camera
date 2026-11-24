@@ -117,7 +117,7 @@ class MainActivity : NativeActivity() {
         lastHud = text
         val lines = text.split('\n')
         val lineH = (hudPaint.fontSpacing).toInt()
-        val w = 760
+        val w = minOf(1024, lines.maxOf { hudPaint.measureText(it) }.toInt() + 28) // native HUD texture is 1024 wide
         val h = lineH * lines.size + 20
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
