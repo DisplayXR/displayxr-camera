@@ -1,0 +1,84 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+// camui intents -> viewfinder commands: picture taps through the picture rect
+// to the upright left eye, flip clears a held plane, double tap wins.
+#include "check.h"
+#include "host_intents.h"
+
+using namespace dxrcam;
+
+static camui::Intent
+intent(camui::IntentKind k, float value = 0, float x = 0, float y = 0)
+{
+	camui::Intent i;
+	i.kind = k;
+	i.value = value;
+	i.x = x;
+	i.y = y;
+	return i;
+}
+
+int
+main()
+{
+	ViewParams vp;
+	vp.eye_w = 1280;
+	vp.eye_h = 720;
+	vp.canvas_aspect = 1.6f;
+	vp.convergence = 0.03f;
+	const PictureRect pic{0.0f, 0.0f, 0.8f, 1.0f}; // the rail takes the right fifth
+	HostUiState host;
+
+	std::printf("picture tap -> canvas -> upright left eye (mirrored or not)\n");
+	for (bool mirror : {false, true}) {
+		vp.mirror = mirror;
+		HostCommands c = apply_intents({intent(camui::IntentKind::TapPicture, 0, 0.5f, 0.25f)}, vp, pic, &host);
+		CHECK(c.converge_on_tap);
+		float u, v;
+		canvas_to_upright_left(vp, 0.4f, 0.25f, &u, &v); // half of the picture = 0.4 of the canvas
+		CHECK_NEAR(c.tap_u, u, 1e-6);
+		CHECK_NEAR(c.tap_v, v, 1e-6);
+	}
+	vp.mirror = false;
+
+	std::printf("tap then double tap in one frame: automatic wins\n");
+	{
+		HostCommands c = apply_intents({intent(camui::IntentKind::TapPicture, 0, 0.5f, 0.5f),
+		                                intent(camui::IntentKind::DoubleTapPicture, 0, 0.5f, 0.5f)},
+		                               vp, pic, &host);
+		CHECK(c.automatic && !c.converge_on_tap);
+	}
+	std::printf("no stereo (quarter turn): taps do not converge\n");
+	{
+		ViewParams q = vp;
+		q.rotation_cw = 90;
+		HostCommands c = apply_intents({intent(camui::IntentKind::TapPicture, 0, 0.5f, 0.5f)}, q, pic, &host);
+		CHECK(!c.converge_on_tap);
+	}
+	std::printf("hold, then flip: the hold is cleared (it is in the other camera's units)\n");
+	{
+		HostCommands c = apply_intents({intent(camui::IntentKind::SetDepthPlaneMode, (float)camui::DepthPlaneMode::Hold)},
+		                               vp, pic, &host);
+		CHECK(c.hold == 1 && host.depth_plane == camui::DepthPlaneMode::Hold);
+		host.depth_plane_m = 1.2f;
+		c = apply_intents({intent(camui::IntentKind::Flip)}, vp, pic, &host);
+		CHECK(c.flip && c.clear_hold);
+		CHECK(host.depth_plane == camui::DepthPlaneMode::FollowSubject && host.depth_plane_m == 0);
+		c = apply_intents({intent(camui::IntentKind::Flip), intent(camui::IntentKind::Flip)}, vp, pic, &host);
+		CHECK(!c.flip); // two flips in one frame cancel
+		c = apply_intents({intent(camui::IntentKind::WarningAction)}, vp, pic, &host);
+		CHECK(c.want_front && c.clear_hold);
+	}
+	std::printf("panel, grid, depth guide, card, mode\n");
+	{
+		HostCommands c = apply_intents({intent(camui::IntentKind::SetProOpen, 1), intent(camui::IntentKind::SetGrid, 1),
+		                                intent(camui::IntentKind::SetDepthGuide, 0),
+		                                intent(camui::IntentKind::CameraCardAction),
+		                                intent(camui::IntentKind::SetMode, 1), intent(camui::IntentKind::Shutter)},
+		                               vp, pic, &host);
+		CHECK(host.pro_open && host.grid && !host.depth_guide && host.mode == camui::Mode::Video);
+		CHECK(c.card_action);
+		CHECK(c.log.size() == 6);
+	}
+	return CHECK_DONE();
+}

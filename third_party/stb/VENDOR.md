@@ -5,7 +5,8 @@
 - Licence: public domain / MIT, dual (text at the end of each header).
 - Used by: `src/ui` (stb_truetype, compiled with `STBTT_STATIC` so it never clashes
   with another copy in the app, e.g. Dear ImGui's); `stb_image*` only by the
-  host-side `uipreview` tool.
+  host-side `uipreview` tool, and `stb_image_write` by the viewfinder's debug dump
+  (`src/preview_renderer.cpp`).
 
 SHA-256:
 ```
