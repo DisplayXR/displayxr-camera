@@ -489,6 +489,9 @@ static void test_formatting()
 	EXPECT(format_ev(0.02f) == "0.0 EV");
 	EXPECT(format_ev(1.0f) == "+1.0 EV");
 	EXPECT(format_clock(12) == "00:12");
+	EXPECT(format_clip_target(10.5) == "10.5 s");
+	EXPECT(format_clip_target(10) == "10 s");
+	EXPECT(format_clip_target(9.96) == "10 s");
 	EXPECT(format_clock(3723) == "1:02:03");
 	NEAR(focus_to_slider(1.4f), 0.46, 0.005);  // the mock-up's knob
 	NEAR(focus_to_slider(slider_to_focus(0.3f)), 0.3, 1e-4);

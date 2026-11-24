@@ -119,7 +119,8 @@ test_meta()
 	CHECK(s.focusDistanceMm && std::fabs(*s.focusDistanceMm - 2000.0) < 1e-6);
 	CHECK(s.captureTimeRightNs && *s.captureTimeRightNs - *s.captureTimeLeftNs == 250000);
 	CHECK(s.cameraName == "Built-in 3D camera" && s.pixelSource == "still" && s.sourceLossy == true);
-	CHECK(s.calibrationSource == "factory" && s.calibration.has_value());
+	CHECK(s.calibrationSource == "unknown" && s.calibration.has_value());
+	CHECK(s.calibration->source == "unknown");
 	CHECK(s.calibration->rectified && s.calibration->rectified->verticalOffset &&
 	      *s.calibration->rectified->verticalOffset == 0.0004);
 	CHECK(s.calibration->raw && s.calibration->raw->left.model == "radtan5" && s.calibration->raw->left.coeffs.size() == 5);

@@ -311,5 +311,7 @@ std::string format_distance(float metres);
 std::string format_ev(float ev);
 // "00:12", "1:02:03".
 std::string format_clock(double seconds);
+// The clip target in the timer pill: "10 s", "10.5 s" (one decimal only when not whole).
+std::string format_clip_target(double seconds);
 
 }  // namespace camui

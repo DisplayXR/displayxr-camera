@@ -191,7 +191,7 @@ calibration_of(const CaptureFacts &f)
 		}
 		c.rectified = q;
 	}
-	c.source = "factory"; // the runtime's calibration block (the app measures nothing itself)
+	c.source = "unknown"; // the runtime's calibration; the extension does not say measured or factory
 	char b[96];
 	std::snprintf(b, sizeof(b), "runtime calibration generation %u", f.calibration_generation);
 	c.sourceId = b;
@@ -244,7 +244,7 @@ stereo_meta_of(const CaptureFacts &f)
 		s.sourceLossy = f.lossy == 1;
 	}
 	const bool have_cal = (f.rect != nullptr && f.rect->valid) || f.stored.valid;
-	s.calibrationSource = have_cal ? "factory" : "none";
+	s.calibrationSource = have_cal ? "unknown" : "none";
 	if (have_cal) {
 		s.calibration = calibration_of(f);
 	}

@@ -1393,8 +1393,9 @@ struct Run
 		}
 	}
 
-	//! Debug (no person at the device): `echo photo|video|pause > files/capture_trigger`
-	//! presses the shutter in that mode (video toggles start / stop), as a tap would.
+	//! Debug (no person at the device): `echo photo|video|pause|front|rear > files/capture_trigger`:
+	//! photo / video press the shutter in that mode (video toggles start / stop), as a tap
+	//! would; front / rear choose the camera, as the flip button does.
 	uint32_t capture_trigger_frame = 0;
 	void
 	poll_capture_trigger()
@@ -1419,6 +1420,11 @@ struct Run
 		const bool recording = g_video.state() != VideoRecorder::State::Idle;
 		if (cmd == "pause") {
 			g_video.pause_resume(mono_ns());
+			return;
+		}
+		if ((cmd == "front" || cmd == "rear") && !recording) {
+			g_conv.hold(false); // as the flip button: a held plane is in the other camera's units
+			g_camera->set_wanted(cmd == "front" ? Facing::Front : Facing::Rear);
 			return;
 		}
 		if ((cmd == "photo" || cmd == "video") && !recording) {

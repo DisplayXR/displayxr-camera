@@ -73,7 +73,7 @@ struct CalibrationRectified {
 struct Calibration {
 	std::optional<CalibrationRaw> raw;
 	std::optional<CalibrationRectified> rectified;
-	std::string source;                     // measured | factory
+	std::string source;                     // measured | factory | unknown
 	std::string sourceId;                   // free text
 };
 
@@ -93,7 +93,7 @@ struct StereoMeta {
 	std::string facing;                     // front | rear | external
 	std::optional<double> focusDistanceMm;
 	std::optional<int64_t> captureTimeLeftNs, captureTimeRightNs;
-	std::string calibrationSource;          // measured | factory | none
+	std::string calibrationSource;          // measured | factory | unknown | none
 	std::string cameraName;                 // dxr:CameraName: the source's own label (from the runtime)
 	std::string pixelSource;                // dxr:PixelSource: still | stream
 	std::optional<bool> sourceLossy;        // dxr:SourceLossy: the pixels went through lossy compression before rectification

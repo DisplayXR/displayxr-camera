@@ -55,6 +55,17 @@ std::string format_ev(float ev)
 	return b;
 }
 
+std::string format_clip_target(double seconds)
+{
+	char b[32];
+	const double r = std::round(seconds * 10.0) / 10.0;
+	if (std::fabs(r - std::round(r)) < 1e-9)
+		std::snprintf(b, sizeof b, "%.0f s", r);
+	else
+		std::snprintf(b, sizeof b, "%.1f s", r);
+	return b;
+}
+
 std::string format_clock(double seconds)
 {
 	long s = std::max(0L, (long)std::floor(seconds));
@@ -1142,9 +1153,7 @@ void Ui::Impl::record_pill(Painter &p, const State &st)
 	std::string time = format_clock(st.rec_elapsed_s);
 	std::string target;
 	if (st.clip_target_s > 0) {
-		char b[32];
-		std::snprintf(b, sizeof b, "%.0f s", st.clip_target_s);
-		target = std::string(str::kGalleryClip) + str::kDot + b;
+		target = std::string(str::kGalleryClip) + str::kDot + format_clip_target(st.clip_target_s);
 	}
 	float w1 = text.measure(time, ts::timer);
 	float room = pic.w - 32 - (16 + 20 + w1 + 16);

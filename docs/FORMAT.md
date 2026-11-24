@@ -2,7 +2,10 @@
 
 What DisplayXR Camera writes, and what the media player and the gallery read.
 This file is the contract. `libs/dxrmedia` is its reference writer and reader;
-a change here needs a version bump and a round-trip test.
+a change here needs a round-trip test. Optional fields that a v1 reader may ignore
+(a new attribute, a new JSON member, a new value of a string field that readers
+treat as unknown) do not bump `dxr:Version`; anything that changes the meaning of an
+existing field does.
 
 ## 0. Rules that hold for stills and video
 
@@ -120,7 +123,7 @@ case-insensitively.
 | `dxr:Facing` | string | `front`, `rear`, `external` |
 | `dxr:FocusDistanceMm` | float | lens-reported focus distance; absent on fixed-focus lenses |
 | `dxr:CaptureTimeLeftNs`, `dxr:CaptureTimeRightNs` | int | per-lens start-of-exposure, same clock (an arbitrary monotonic epoch: only the difference is meaningful); lets a reader measure sync |
-| `dxr:CalibrationSource` | string | `measured`, `factory`, `none` |
+| `dxr:CalibrationSource` | string | `measured`, `factory`, `unknown` (calibrated, origin not known), `none` |
 | `dxr:CameraName` | string | the camera's own label as the runtime reports it (e.g. "Built-in 3D camera"); never a device id |
 | `dxr:PixelSource` | string | `still` (a full-resolution still from the camera) or `stream` (a frame of the preview stream: every video, and a still whose full-resolution capture was unavailable) |
 | `dxr:SourceLossy` | `true` / `false` | the pixels went through lossy compression (e.g. a per-lens JPEG) before they were rectified; absent = not known |
@@ -167,7 +170,7 @@ Everything needed to redo the rectification from the raw lens images.
     "R_right": [9 numbers],
     "vertical_offset": 0, "vertical_slope": 0
   },
-  "source": "measured | factory",
+  "source": "measured | factory | unknown",
   "source_id": "free text: record timestamp or factory block hash"
 }
 ```
