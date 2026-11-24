@@ -11,7 +11,12 @@
  *         stream before.
  *
  * Per new frame, recorded into the frame's command buffer before the picture
- * pass: staging copy (CPU) -> buffer-to-image copies -> rectify pass.
+ * pass: staging copy (CPU) -> buffer-to-image copies. The pair goes out as
+ * PixelKind::Nv12Raw with its rectification map: the preview rectifies as it
+ * samples (one resample from lens pixels to screen, no 8-bit intermediate).
+ * The intermediate RGBA pass runs only for a pixel consumer (the debug dump
+ * today; the encoder stage should rectify straight into its own input with
+ * shaders/rectify_map.glsl).
  *
  * The convergence measurement's luma does NOT come back from the GPU: reading
  * device-written memory on the tablet ran at ~50 MB/s (a 1.5 MB read-back cost
@@ -19,9 +24,10 @@
  * 9 fps). It is computed on the convergence worker from the RAW Y plane through
  * a LUT of the same Rectification (stereo_rectify.h LumaRemap, 640 per eye).
  *
- * Costs are measured: the CPU staging copy per frame, and GPU timestamps
- * around the upload and the rectify pass (INFO every 2 s; one WARN summary
- * after 300 rectified frames).
+ * Costs are measured: the CPU staging copy per frame, GPU timestamps around
+ * the upload (and the intermediate pass on a dump frame), the worker's luma
+ * remap (INFO every 2 s; one WARN summary after 300 frames). The preview's
+ * own rectifying sample shows in the frame loop's timings.
  */
 
 #pragma once
@@ -53,6 +59,9 @@ public:
 	//! calling thread (the convergence worker) and cached per frame.
 	LumaPair
 	latest_luma() override;
+	//! The last computed luma, never computing (any thread: the debug dump).
+	LumaPair
+	cached_luma() override;
 
 	//! Write the next rectified pair (RGBA PNG, 2W x H) and its RAW luma to
 	//! @p dir: rectified_pair.png, raw_pair_luma.png (encoded off the render thread).
@@ -69,6 +78,8 @@ private:
 	ensure_images(uint32_t w, uint32_t h);
 	void
 	harvest(uint32_t slot);
+	LumaPair
+	cached_locked() const;
 
 	VkCtx ctx_;
 	CameraStream *camera_ = nullptr;
@@ -93,17 +104,18 @@ private:
 	bool have_ = false;
 	RectifiedStereoPair pair_;
 
-	// Convergence luma (latest_luma; the worker thread).
+	// Convergence luma. remap_ / remap_rect_: the worker's own (latest_luma);
+	// luma_mutex_ guards only the published result (held for a pointer swap).
 	std::mutex luma_mutex_;
 	std::shared_ptr<const Rectification> remap_rect_; //!< what remap_ was built from
 	LumaRemap remap_;
 	std::shared_ptr<const std::vector<uint8_t>> luma_;
 	uint64_t luma_index_ = 0, luma_generation_ = 0;
-	double remap_ms_sum_ = 0;
-	uint32_t remap_n_ = 0;
+	uint32_t luma_w_ = 0, luma_h_ = 0;
+	std::atomic<uint64_t> remap_ns_sum_{0}, remap_n_{0};
 
 	// Costs (render thread).
-	double cpu_copy_ms_ = 0, gpu_upload_ms_ = 0, gpu_rect_ms_ = 0;
+	double cpu_copy_ms_ = 0, gpu_upload_ms_ = 0;
 	uint32_t cost_n_ = 0, gpu_n_ = 0;
 	uint64_t rectified_ = 0;
 	int64_t cost_t0_ = 0;
@@ -146,6 +158,11 @@ public:
 	{
 		auto f = camera_->latest();
 		return (f && f->rect != nullptr ? raw_ : rectified_)->latest_luma();
+	}
+	LumaPair
+	cached_luma() override
+	{
+		return (using_raw_.load() ? raw_ : rectified_)->cached_luma();
 	}
 	bool
 	using_raw() const

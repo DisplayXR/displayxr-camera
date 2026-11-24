@@ -87,6 +87,7 @@ struct UiFocus
 	FocusMode mode = FocusMode::Linked;
 	bool has_distance = false;
 	float distance_m = 0;         //!< where the lens is (reported, else commanded); INFINITY allowed
+	bool relative = false;        //!< UNCALIBRATED lens: its units are not distances (no label)
 };
 
 struct UiInputs
@@ -100,6 +101,8 @@ struct UiInputs
 	FocusMode focus_mode = FocusMode::Linked;
 	bool has_focus_distance = false;
 	float focus_m = 0;
+	bool focus_relative = false; //!< no distances: a relative slider, no labels
+	bool plane_clamped = false;  //!< Manual focus: its plane was clamped to the comfort bounds
 	bool has_ev = false; //!< the camera takes exposure compensation
 	float ev_min = 0, ev_max = 0;
 	UiCameraStatus camera_status = UiCameraStatus::Unavailable;

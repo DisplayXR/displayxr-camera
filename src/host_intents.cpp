@@ -122,6 +122,8 @@ apply_intents(const std::vector<camui::Intent> &intents,
 		case camui::IntentKind::SetExposure:
 			c.exposure = true;
 			c.ev = it.value;
+			c.exposure_final = it.phase == camui::Phase::End || it.phase == camui::Phase::Cancel ||
+			                   it.phase == camui::Phase::None;
 			host->ev = it.value;
 			if (it.phase == camui::Phase::End || it.phase == camui::Phase::Cancel || it.phase == camui::Phase::None) {
 				std::snprintf(b, sizeof(b), "ui: exposure %+.2f EV", it.value);

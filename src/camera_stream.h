@@ -256,6 +256,15 @@ private:
 	bool reapply_controls_ = false; //!< the camera came back AVAILABLE: send everything again
 	std::string last_control_log_;
 	XrResult last_calib_result_ = XR_SUCCESS;
+	//! Modes a camera refused (BUSY at start, or SOURCE_BUSY mid-stream) since
+	//! the user last chose a camera: not asked for again until then.
+	std::vector<std::pair<uint64_t, ModeDesc>> refused_modes_;
+	//! Cameras neither the app nor the runtime can rectify (or that delivered
+	//! RAW frames without a rectification): not offered again this run.
+	std::vector<uint64_t> unusable_ids_;
+	Facing last_facing_ = Facing::Rear;
+	bool calib_gen_seen_ = false; //!< the first frame's calibrationGeneration is the baseline
+	uint32_t raw_drops_ = 0;      //!< RAW frames without a rectification, dropped
 	std::string last_mode_list_;
 	double ring_copy_sum_ms_ = 0;
 	uint32_t ring_copy_n_ = 0;

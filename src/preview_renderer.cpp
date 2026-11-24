@@ -151,15 +151,16 @@ bool
 PreviewRenderer::create_pipelines()
 {
 	VkDevice d = ctx_.device;
-	VkDescriptorSetLayoutBinding eb[2] = {};
-	for (uint32_t i = 0; i < 2; i++) {
+	// 0, 1: the pair's planes; 2: the rectification map of a RAW pair.
+	VkDescriptorSetLayoutBinding eb[3] = {};
+	for (uint32_t i = 0; i < 3; i++) {
 		eb[i].binding = i;
-		eb[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		eb[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 		eb[i].descriptorCount = 1;
 		eb[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 	}
 	VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-	dl.bindingCount = 2;
+	dl.bindingCount = 3;
 	dl.pBindings = eb;
 	vkCreateDescriptorSetLayout(d, &dl, nullptr, &eye_layout_);
 
@@ -171,11 +172,12 @@ PreviewRenderer::create_pipelines()
 	pli.pPushConstantRanges = &pr;
 	vkCreatePipelineLayout(d, &pli, nullptr, &eye_pl_);
 
-	VkDescriptorPoolSize ps = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFrames * 4};
+	VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFrames * 4},
+	                              {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxFrames * 2}};
 	VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
 	dpi.maxSets = kMaxFrames * 2;
-	dpi.poolSizeCount = 1;
-	dpi.pPoolSizes = &ps;
+	dpi.poolSizeCount = 2;
+	dpi.pPoolSizes = ps;
 	vkCreateDescriptorPool(d, &dpi, nullptr, &desc_pool_);
 	for (uint32_t f = 0; f < frames_; f++) {
 		VkDescriptorSetLayout layouts[2] = {eye_layout_, eye_layout_};
@@ -184,6 +186,9 @@ PreviewRenderer::create_pipelines()
 		ai.descriptorSetCount = 2;
 		ai.pSetLayouts = layouts;
 		if (vkAllocateDescriptorSets(d, &ai, eye_sets_[f]) != VK_SUCCESS) {
+			return false;
+		}
+		if (!vk_create_host_buffer(ctx_, sizeof(RectifyUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &rect_ubo_[f])) {
 			return false;
 		}
 	}
@@ -270,6 +275,9 @@ PreviewRenderer::destroy()
 	}
 	targets_.clear();
 	vk_destroy_buffer(ctx_, &dump_buf_);
+	for (auto &b : rect_ubo_) {
+		vk_destroy_buffer(ctx_, &b);
+	}
 	vkDestroyPipeline(d, eye_pipe_, nullptr);
 	vkDestroyPipelineLayout(d, eye_pl_, nullptr);
 	vkDestroyDescriptorPool(d, desc_pool_, nullptr);
@@ -407,23 +415,37 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 
 	// Eye descriptor sets of this slot (its previous use finished: begin_frame waited).
 	if (pair != nullptr) {
+		// The RAW pair's map (ignored by the shader for the other kinds, but bound).
+		std::memcpy(rect_ubo_[slot].mapped, &pair->rect, sizeof(RectifyUniforms));
+		VkDescriptorBufferInfo ubo = {rect_ubo_[slot].buffer, 0, sizeof(RectifyUniforms)};
 		VkDescriptorImageInfo infos[4] = {};
-		VkWriteDescriptorSet w[4] = {};
+		VkWriteDescriptorSet w[6] = {};
 		uint32_t nw = 0;
+		for (uint32_t e = 0; e < 2; e++) {
+			w[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+			w[nw].dstSet = eye_sets_[slot][e];
+			w[nw].dstBinding = 2;
+			w[nw].descriptorCount = 1;
+			w[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+			w[nw].pBufferInfo = &ubo;
+			nw++;
+		}
+		uint32_t ni = 0;
 		for (uint32_t e = 0; e < 2; e++) {
 			for (uint32_t b = 0; b < 2; b++) {
 				VkImageView v = b == 0 ? pair->eye[e].plane0 : pair->eye[e].plane1;
 				if (v == VK_NULL_HANDLE) {
 					v = pair->eye[e].plane0; // RGBA: binding 1 unused but must be valid
 				}
-				infos[nw] = {sampler_, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+				infos[ni] = {sampler_, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 				w[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
 				w[nw].dstSet = eye_sets_[slot][e];
 				w[nw].dstBinding = b;
 				w[nw].descriptorCount = 1;
 				w[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-				w[nw].pImageInfo = &infos[nw];
+				w[nw].pImageInfo = &infos[ni];
 				nw++;
+				ni++;
 			}
 		}
 		vkUpdateDescriptorSets(d, nw, w, 0, nullptr);
@@ -465,7 +487,7 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		p.rect[1] = src.uv_offset[1];
 		p.rect[2] = src.uv_scale[0];
 		p.rect[3] = src.uv_scale[1];
-		p.flags[0] = pair->kind == PixelKind::Rgba ? 1 : 0;
+		p.flags[0] = pair->kind == PixelKind::Rgba ? 1 : (pair->kind == PixelKind::Nv12Raw ? 2 : 0);
 		p.flags[1] = srgb_ ? 1 : 0;
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eye_pipe_);
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eye_pl_, 0, 1, &eye_sets_[slot][es.source_half],

@@ -318,7 +318,7 @@ RawPairSource::destroy()
 	rectified_ = 0;
 	summary_logged_ = false;
 	cost_t0_ = 0;
-	cpu_copy_ms_ = gpu_upload_ms_ = gpu_rect_ms_ = 0;
+	cpu_copy_ms_ = gpu_upload_ms_ = 0;
 	cost_n_ = gpu_n_ = 0;
 	{
 		std::lock_guard<std::mutex> lk(luma_mutex_);
@@ -381,11 +381,16 @@ RawPairSource::harvest(uint32_t slot)
 	// The slot's fence signalled (begin_frame waited): its timestamps are final.
 	if (timed_[slot] && queries_ != VK_NULL_HANDLE) {
 		uint64_t ts[3] = {};
-		if (vkGetQueryPoolResults(ctx_.device, queries_, slot * 4, 3, sizeof(ts), ts, sizeof(uint64_t),
+		if (vkGetQueryPoolResults(ctx_.device, queries_, slot * 4, 2, 2 * sizeof(uint64_t), ts, sizeof(uint64_t),
 		                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
 			gpu_upload_ms_ += (double)(ts[1] - ts[0]) * ts_period_ns_ / 1e6;
-			gpu_rect_ms_ += (double)(ts[2] - ts[1]) * ts_period_ns_ / 1e6;
 			gpu_n_++;
+		}
+		// The intermediate pass ran only on a dump frame (query 2 written then).
+		if (dump_slot_ == (int)slot &&
+		    vkGetQueryPoolResults(ctx_.device, queries_, slot * 4 + 2, 1, sizeof(uint64_t), &ts[2], sizeof(uint64_t),
+		                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+			LOGW("source: intermediate rectify pass (dump frame): %.2f ms GPU", (double)(ts[2] - ts[1]) * ts_period_ns_ / 1e6);
 		}
 	}
 	timed_[slot] = false;
@@ -475,44 +480,10 @@ RawPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 			vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, queries_, slot * 4 + 1);
 		}
 
-		// The frame's own rectification.
-		rectify_uniforms(rect, (RectifyUniforms *)ubo_[slot].mapped);
-		VkDescriptorImageInfo ii[2] = {{sampler_, y_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-		                               {sampler_, uv_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
-		VkDescriptorBufferInfo bi = {ubo_[slot].buffer, 0, sizeof(RectifyUniforms)};
-		VkWriteDescriptorSet w[3] = {};
-		for (int i = 0; i < 3; i++) {
-			w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-			w[i].dstSet = sets_[slot];
-			w[i].dstBinding = (uint32_t)i;
-			w[i].descriptorCount = 1;
-			w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-			if (i < 2) {
-				w[i].pImageInfo = &ii[i];
-			} else {
-				w[i].pBufferInfo = &bi;
-			}
-		}
-		vkUpdateDescriptorSets(ctx_.device, 3, w, 0, nullptr);
-
-		VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-		rb.renderPass = pass_;
-		rb.framebuffer = fb_;
-		rb.renderArea = {{0, 0}, {sbs_w, h}};
-		vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-		VkViewport vp = {0, 0, (float)sbs_w, (float)h, 0, 1};
-		VkRect2D sc = {{0, 0}, {sbs_w, h}};
-		vkCmdSetViewport(cmd, 0, 1, &vp);
-		vkCmdSetScissor(cmd, 0, 1, &sc);
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_);
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_, 0, 1, &sets_[slot], 0, nullptr);
-		vkCmdDraw(cmd, 3, 1, 0, 0);
-		vkCmdEndRenderPass(cmd); // out_ is now SHADER_READ_ONLY_OPTIMAL
-		if (timed) {
-			vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, queries_, slot * 4 + 2);
-		}
-
-		// A debug dump of the whole rectified pair (dump trigger, main.cpp).
+		// The viewfinder rectifies as it samples (PixelKind::Nv12Raw, one
+		// resample). The intermediate pass below runs only for a pixel consumer:
+		// today the debug dump (dump trigger, main.cpp); the encoder stage
+		// should rectify straight into its own input with the same map instead.
 		std::string dump_dir;
 		{
 			std::lock_guard<std::mutex> lk(dump_mutex_);
@@ -521,6 +492,42 @@ RawPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 			}
 		}
 		if (!dump_dir.empty()) {
+			// The frame's own rectification.
+			rectify_uniforms(rect, (RectifyUniforms *)ubo_[slot].mapped);
+			VkDescriptorImageInfo ii[2] = {{sampler_, y_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+			                               {sampler_, uv_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+			VkDescriptorBufferInfo bi = {ubo_[slot].buffer, 0, sizeof(RectifyUniforms)};
+			VkWriteDescriptorSet w[3] = {};
+			for (int i = 0; i < 3; i++) {
+				w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+				w[i].dstSet = sets_[slot];
+				w[i].dstBinding = (uint32_t)i;
+				w[i].descriptorCount = 1;
+				w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+				if (i < 2) {
+					w[i].pImageInfo = &ii[i];
+				} else {
+					w[i].pBufferInfo = &bi;
+				}
+			}
+			vkUpdateDescriptorSets(ctx_.device, 3, w, 0, nullptr);
+
+			VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+			rb.renderPass = pass_;
+			rb.framebuffer = fb_;
+			rb.renderArea = {{0, 0}, {sbs_w, h}};
+			vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+			VkViewport vp = {0, 0, (float)sbs_w, (float)h, 0, 1};
+			VkRect2D sc = {{0, 0}, {sbs_w, h}};
+			vkCmdSetViewport(cmd, 0, 1, &vp);
+			vkCmdSetScissor(cmd, 0, 1, &sc);
+			vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe_);
+			vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl_, 0, 1, &sets_[slot], 0, nullptr);
+			vkCmdDraw(cmd, 3, 1, 0, 0);
+			vkCmdEndRenderPass(cmd); // out_ is now SHADER_READ_ONLY_OPTIMAL
+			if (timed) {
+				vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, queries_, slot * 4 + 2);
+			}
 			const VkDeviceSize need = (VkDeviceSize)sbs_w * h * 4;
 			if (dump_buf_.size < need) {
 				vk_destroy_buffer(ctx_, &dump_buf_);
@@ -552,12 +559,12 @@ RawPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 				dump_raw_ = f;
 			}
 		}
-		out_.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		timed_[slot] = timed;
 
 		uploaded_index_ = f->time.frame_index;
 		rectified_++;
-		pair_.kind = PixelKind::Rgba;
+		pair_.kind = PixelKind::Nv12Raw;
+		rectify_uniforms(rect, &pair_.rect);
 		pair_.eye_w = eye_w;
 		pair_.eye_h = h;
 		pair_.calib.valid = true;
@@ -570,8 +577,8 @@ RawPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 		pair_.calib.generation = rect.generation;
 		pair_.time = f->time;
 		for (uint32_t e = 0; e < 2; e++) {
-			pair_.eye[e].plane0 = out_.view;
-			pair_.eye[e].plane1 = VK_NULL_HANDLE;
+			pair_.eye[e].plane0 = y_.view; // the RAW pair; the preview rectifies as it samples
+			pair_.eye[e].plane1 = uv_.view;
 			pair_.eye[e].uv_offset[0] = 0.5f * (float)e;
 			pair_.eye[e].uv_offset[1] = 0.0f;
 			pair_.eye[e].uv_scale[0] = 0.5f;
@@ -587,24 +594,21 @@ RawPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 		if (t - cost_t0_ >= 2000000000LL && cost_n_ > 0) {
 			const double n = cost_n_, g = gpu_n_ ? gpu_n_ : 1;
 			const double mb = f->data.size() / 1e6;
-			double remap_ms;
-			{
-				std::lock_guard<std::mutex> lk(luma_mutex_);
-				remap_ms = remap_n_ ? remap_ms_sum_ / remap_n_ : 0.0;
-				remap_ms_sum_ = 0;
-				remap_n_ = 0;
-			}
+			// Atomics, never the worker's lock: the render thread must not wait
+			// on a 25 ms remap.
+			const uint64_t rn = remap_n_.exchange(0), rns = remap_ns_sum_.exchange(0);
+			const double remap_ms = rn ? (double)rns / rn / 1e6 : 0.0;
 			if (rectified_ >= 300 && !summary_logged_) {
 				summary_logged_ = true;
 				LOGW("source: RAW path cost (%ux%u NV12, %.1f MB/frame): staging copy %.2f ms CPU (render thread); "
-				     "GPU upload %.2f ms, rectify %.2f ms; convergence luma %.2f ms CPU (worker) (means over %.0f "
-				     "frames)",
-				     sbs_w, h, mb, cpu_copy_ms_ / n, gpu_upload_ms_ / g, gpu_rect_ms_ / g, remap_ms, n);
+				     "GPU upload %.2f ms; convergence luma %.2f ms CPU (worker); rectified while sampled by the preview "
+				     "(means over %.0f frames)",
+				     sbs_w, h, mb, cpu_copy_ms_ / n, gpu_upload_ms_ / g, remap_ms, n);
 			} else {
-				LOGI("source: staging copy %.2f ms CPU; GPU upload %.2f ms, rectify %.2f ms; convergence luma %.2f ms",
-				     cpu_copy_ms_ / n, gpu_upload_ms_ / g, gpu_rect_ms_ / g, remap_ms);
+				LOGI("source: staging copy %.2f ms CPU; GPU upload %.2f ms; convergence luma %.2f ms", cpu_copy_ms_ / n,
+				     gpu_upload_ms_ / g, remap_ms);
 			}
-			cpu_copy_ms_ = gpu_upload_ms_ = gpu_rect_ms_ = 0;
+			cpu_copy_ms_ = gpu_upload_ms_ = 0;
 			cost_n_ = gpu_n_ = 0;
 			cost_t0_ = t;
 		}
@@ -618,38 +622,63 @@ RawPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 LumaPair
 RawPairSource::latest_luma()
 {
+	// The convergence worker only: remap_ / remap_rect_ are its own; the long
+	// remap runs WITHOUT luma_mutex_ (held only to publish / read the result).
 	LumaPair l;
 	auto f = camera_->latest();
 	if (!f || !f->rect || f->width < 4) {
 		return l;
 	}
-	std::lock_guard<std::mutex> lk(luma_mutex_);
-	if (!luma_ || luma_index_ != f->time.frame_index || luma_generation_ != f->stream_generation) {
-		const int64_t t0 = now_ns();
-		if (remap_rect_ != f->rect) {
-			// A new rectification (stream, mode or calibration): its LUT, once.
-			if (!build_luma_remap(*f->rect, kLumaEyeW, &remap_)) {
-				return l;
-			}
-			remap_rect_ = f->rect;
+	{
+		std::lock_guard<std::mutex> lk(luma_mutex_);
+		if (luma_ && luma_index_ == f->time.frame_index && luma_generation_ == f->stream_generation) {
+			return cached_locked();
 		}
-		if (remap_.raw_w * 2 != f->width || remap_.raw_h != f->height) {
+	}
+	const int64_t t0 = now_ns();
+	if (remap_rect_ != f->rect) {
+		// A new rectification (stream, mode or calibration): its LUT, once.
+		if (!build_luma_remap(*f->rect, kLumaEyeW, &remap_)) {
 			return l;
 		}
-		auto y = std::make_shared<std::vector<uint8_t>>((size_t)2 * remap_.eye_w * remap_.eye_h);
-		apply_luma_remap(remap_, f->data.data(), f->y_pitch, y->data());
-		luma_ = y;
-		luma_index_ = f->time.frame_index;
-		luma_generation_ = f->stream_generation;
-		remap_ms_sum_ += (now_ns() - t0) / 1e6;
-		remap_n_++;
+		remap_rect_ = f->rect;
+	}
+	if (remap_.raw_w * 2 != f->width || remap_.raw_h != f->height) {
+		return l;
+	}
+	auto y = std::make_shared<std::vector<uint8_t>>((size_t)2 * remap_.eye_w * remap_.eye_h);
+	apply_luma_remap(remap_, f->data.data(), f->y_pitch, y->data());
+	remap_ns_sum_ += (uint64_t)(now_ns() - t0);
+	remap_n_++;
+	std::lock_guard<std::mutex> lk(luma_mutex_);
+	luma_ = y;
+	luma_index_ = f->time.frame_index;
+	luma_generation_ = f->stream_generation;
+	luma_w_ = remap_.eye_w;
+	luma_h_ = remap_.eye_h;
+	return cached_locked();
+}
+
+LumaPair
+RawPairSource::cached_luma()
+{
+	std::lock_guard<std::mutex> lk(luma_mutex_);
+	return cached_locked();
+}
+
+LumaPair
+RawPairSource::cached_locked() const
+{
+	LumaPair l;
+	if (!luma_) {
+		return l;
 	}
 	l.keepalive = luma_;
 	l.left = luma_->data();
-	l.right = luma_->data() + remap_.eye_w;
-	l.pitch = 2 * remap_.eye_w;
-	l.eye_w = remap_.eye_w;
-	l.eye_h = remap_.eye_h;
+	l.right = luma_->data() + luma_w_;
+	l.pitch = 2 * luma_w_;
+	l.eye_w = luma_w_;
+	l.eye_h = luma_h_;
 	l.frame_index = luma_index_;
 	l.stream_generation = luma_generation_;
 	return l;

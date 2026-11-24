@@ -67,6 +67,7 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	case FocusMode::Lock: s.pro.focus_mode = camui::FocusMode::Lock; break;
 	case FocusMode::Manual: s.pro.focus_mode = camui::FocusMode::Manual; break;
 	}
+	s.pro.focus_relative = in.focus_relative;
 	if (host.focus_dragging) {
 		s.pro.focus_m = host.focus_drag_m;
 	} else if (in.has_focus_distance) {

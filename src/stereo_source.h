@@ -32,6 +32,7 @@
 #pragma once
 
 #include "camera_types.h"
+#include "stereo_rectify.h"
 
 #include <vulkan/vulkan.h>
 
@@ -44,6 +45,10 @@ enum class PixelKind : uint32_t
 {
 	Nv12 = 0, //!< plane0 = Y (R8), plane1 = interleaved CbCr (R8G8), BT.601 full range
 	Rgba = 1, //!< plane0 = RGBA8, plane1 unused
+	//! plane0 / plane1 = the RAW pair's Y / CbCr, NOT rectified: the consumer
+	//! rectifies as it samples (RectifiedStereoPair::rect, shaders/rectify_map.glsl).
+	//! One resample from the lens pixels to the screen, no intermediate.
+	Nv12Raw = 2,
 };
 
 //! One eye of the pair as something a fragment shader can sample.
@@ -64,6 +69,7 @@ struct RectifiedStereoPair
 	uint32_t eye_w = 0, eye_h = 0;
 	RectifiedCalibration calib;
 	StereoTimestamps time;
+	RectifyUniforms rect = {}; //!< Nv12Raw: the map from rectified pixels to the raw ones
 };
 
 //! Luma of both eyes of one pair, kept alive by @ref keepalive.
@@ -95,6 +101,14 @@ public:
 	//! The newest pair's luma (CPU), or an empty LumaPair.
 	virtual LumaPair
 	latest_luma() = 0;
+
+	//! The last luma latest_luma() produced, without computing anything (any
+	//! thread, e.g. a debug dump on the render thread).
+	virtual LumaPair
+	cached_luma()
+	{
+		return latest_luma();
+	}
 };
 
 } // namespace dxrcam

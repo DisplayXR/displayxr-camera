@@ -126,6 +126,7 @@ private:
 	VkPipeline eye_pipe_ = VK_NULL_HANDLE;
 	VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
 	VkDescriptorSet eye_sets_[kMaxFrames][2] = {};
+	VkBufferMem rect_ubo_[kMaxFrames]; //!< per slot: the RAW pair's rectification map
 
 	// Debug dump: read back in the frame, collected when its fence signals.
 	VkBufferMem dump_buf_;

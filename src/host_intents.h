@@ -35,6 +35,7 @@ struct HostCommands
 	bool focus_final = false;    //!< ... and the drag ended (or was cancelled back to focus_m)
 	bool exposure = false;       //!< the EV slider moved
 	float ev = 0;
+	bool exposure_final = false; //!< ... and the drag ended (send now, whatever the rate limit)
 	bool focus_on_tap = false;   //!< a picture tap also focuses (and meters) there: tap_u, tap_v
 	std::vector<std::string> log; //!< one line per intent (WARN: user actions are rare)
 };

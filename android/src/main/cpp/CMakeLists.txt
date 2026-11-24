@@ -26,7 +26,7 @@ foreach(S fullscreen.vert preview.frag rectify.frag hud.vert hud.frag)
     add_custom_command(
         OUTPUT ${HDR}
         COMMAND ${GLSLANG} -V --target-env vulkan1.1 ${REPO_ROOT}/shaders/${S} --vn ${VN}_data -o ${HDR}
-        DEPENDS ${REPO_ROOT}/shaders/${S}
+        DEPENDS ${REPO_ROOT}/shaders/${S} ${REPO_ROOT}/shaders/rectify_map.glsl
         COMMENT "SPIR-V: ${S}")
     list(APPEND SHADER_HEADERS ${HDR})
 endforeach()
@@ -76,6 +76,7 @@ target_include_directories(displayxr_camera PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_BINARY_DIR}
     ${REPO_ROOT}/src
+    ${REPO_ROOT}/shaders
     ${REPO_ROOT}/third_party/stb)
 
 set_target_properties(displayxr_camera PROPERTIES LINK_FLAGS "-u ANativeActivity_onCreate")

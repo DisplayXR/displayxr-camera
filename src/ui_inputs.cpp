@@ -64,8 +64,10 @@ build_ui_inputs(const UiSources &s)
 	u.focus_held_elsewhere = s.focus.camera_focuses && s.focus.held_elsewhere;
 	u.can_focus = s.focus.camera_focuses && !s.focus.held_elsewhere;
 	u.focus_mode = s.focus.mode;
-	u.has_focus_distance = u.can_focus && s.focus.has_distance;
+	u.focus_relative = s.focus.relative;
+	u.has_focus_distance = u.can_focus && s.focus.has_distance && !s.focus.relative;
 	u.focus_m = s.focus.distance_m;
+	u.plane_clamped = s.focus.mode == FocusMode::Manual && cv.manual_clamped;
 	u.has_ev = cs.caps.has_ev();
 	u.ev_min = cs.caps.ev_min;
 	u.ev_max = cs.caps.ev_max;

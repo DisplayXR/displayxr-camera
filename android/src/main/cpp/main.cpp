@@ -52,6 +52,7 @@
 #include "log.h"
 #include "nv12_pair_source.h"
 #include "preview_renderer.h"
+#include "rate_limit.h"
 #include "raw_pair_source.h"
 #include "ui_inputs.h"
 #include "view_math.h"
@@ -194,7 +195,11 @@ struct Run
 	uint64_t focus_sharp_index = 0;
 	int64_t focus_log_t = 0;
 	std::string focus_prop_seen;
-	int64_t ev_sent_t = 0;
+	TrailingLimiter ev_limit{0.25};    //!< g_focus_mutex: EV drag, <= 4 sends a second, the last one always
+	bool metering_pending = false;     //!< g_focus_mutex: a tap's metering point waits for its subject's disparity
+	float metering_u = 0, metering_v = 0;
+	uint64_t metering_probe = 0;
+	double metering_t = 0;
 	CamuiOverlay g_cam_ui; //!< the camera UI (src/ui), drawn into both eyes at zero disparity
 	HostUiState g_host_ui; //!< render thread: the UI choices the host keeps (pro panel, grid, depth plane)
 	#ifdef DXRCAM_DEBUG_HUD
@@ -704,6 +709,9 @@ struct Run
 			fc.can_focus = cs.caps.can_focus();
 			fc.nearest_d = cs.caps.nearest_d;
 			fc.default_d = cs.caps.default_d;
+			fc.calibration = cs.caps.focus_calibration == 0   ? FocusCalibration::Uncalibrated
+			                 : cs.caps.focus_calibration == 2 ? FocusCalibration::Calibrated
+			                                                  : FocusCalibration::Approximate;
 			g_focus.set_caps(fc);
 			g_focus.reset(t);
 			g_wish.focus = false; // the lens starts at the camera's default
@@ -762,27 +770,61 @@ struct Run
 			    subject_points(u, v, g_upright_rot.load(), std::max(0.0f, subject_disp), ew, eh, f->rect.get());
 			if (sp.valid) {
 				const int half = (int)(ew / 16);
-				float e = 0;
+				float e = 0, m = 0;
 				for (uint32_t k = 0; k < 2; k++) {
 					const int x0 = (int)sp.x[k] - half + (int)(k * ew), y0 = (int)sp.y[k] - half;
 					// Clip to the eye's own half.
 					const int xa = std::max(x0, (int)(k * ew));
 					const int xb = std::min(x0 + 2 * half, (int)((k + 1) * ew) - 1);
-					e += gradient_energy(f->data.data(), f->y_pitch, f->width, f->height, xa, y0, xb - xa, 2 * half);
+					float mk = 0;
+					e += gradient_energy(f->data.data(), f->y_pitch, f->width, f->height, xa, y0, xb - xa, 2 * half,
+					                     &mk);
+					m += 0.5f * mk;
 				}
 				in.have_sharp = true;
-				in.sharp = e;
+				in.sharp_energy = e;
+				in.sharp_mean = m;
 				in.sharp_capture_t = f->time.left_ns > 0 ? (double)f->time.left_ns / 1e9 : t;
+				// THIS frame's own lens report (not the newest result's).
+				in.sharp_has_lens = f->result.has_focus_distance;
+				in.sharp_lens_d = f->result.focus_d;
+				in.sharp_lens_state =
+				    f->result.has_focus_state ? lens_state_of(f->result.focus_state) : LensState::Unknown;
 			}
 		}
 		const FocusRequest r = g_focus.step(in);
+		bool push = false;
 		if (r.send) {
 			g_wish.focus = true;
 			g_wish.focus_d = r.dioptres;
+			push = true;
+		}
+		// A tap's metering point, once its subject's own disparity is measured
+		// (the tracked block: at a half turn the left eye's point depends on it),
+		// or after 1 s on the current plane.
+		if (metering_pending && f && cs.caps.has_metering()) {
+			const bool measured = st.mode == ConvMode::Tap && st.probes > metering_probe;
+			if (measured || t - metering_t > 1.0) {
+				metering_pending = false;
+				const float d = measured ? st.screen_d : c;
+				const uint32_t ew = f->width / 2, eh = f->height;
+				const SubjectPoints mp =
+				    subject_points(metering_u, metering_v, g_upright_rot.load(), std::max(0.0f, d), ew, eh, f->rect.get());
+				if (mp.valid && ew > 0) {
+					g_wish.metering = true;
+					g_wish.mx = std::min(1.0f, std::max(0.0f, (mp.x[0] + 0.5f) / (float)ew));
+					g_wish.my = std::min(1.0f, std::max(0.0f, (mp.y[0] + 0.5f) / (float)eh));
+					push = true;
+				}
+			}
+		}
+		if (push) {
 			g_camera->set_controls(g_wish);
 		}
-		// Manual: the screen plane follows the focus distance.
-		if (g_focus.mode() == FocusMode::Manual) {
+		// Manual: the screen plane follows the focus distance (clamped to the
+		// comfort bounds by Convergence; lens units of an UNCALIBRATED lens are
+		// no distance: the rule keeps the plane then).
+		if (g_focus.mode() == FocusMode::Manual && g_focus.stereo_usable()) {
 			g_conv.set_manual(true, disparity_from_dioptres(g_focus.manual_d(), cs.calib));
 		} else if (g_conv.manual()) {
 			g_conv.set_manual(false);
@@ -792,11 +834,11 @@ struct Run
 			focus_log_t = now;
 			const FocusStatus fs = g_focus.status();
 			LOGI("focus: mode %u %s, subject %s%.3f D, commanded %.3f D, lens %.3f D (state %u), offset %+.3f D, "
-			     "requests %u, sweeps %u kept %u aborted %u, sharp %.1f, controls %u; exposure %.2f ms ISO %u",
+			     "requests %u, sweeps %u kept %u aborted %u, sharpness %.3f, controls %u; exposure %.2f ms ISO %u",
 			     (unsigned)fs.mode, focus_phase_name(fs.phase), in.have_subject ? "" : "none ", in.subject_d,
 			     fs.commanded_d, in.lens_d, (unsigned)in.lens_state, fs.offset_d, fs.requests, fs.sweeps,
-			     fs.sweeps_kept, fs.sweeps_aborted, in.sharp, (unsigned)cs.controls, cs.result.exposure_ns / 1e6,
-			     cs.result.iso);
+			     fs.sweeps_kept, fs.sweeps_aborted, normalized_sharpness(in.sharp_energy, in.sharp_mean),
+			     (unsigned)cs.controls, cs.result.exposure_ns / 1e6, cs.result.iso);
 		}
 	}
 
@@ -809,6 +851,7 @@ struct Run
 		u.held_elsewhere = cs.controls == ControlState::Held;
 		std::lock_guard<std::mutex> lk(g_focus_mutex);
 		u.mode = g_focus.mode();
+		u.relative = !g_focus.stereo_usable(); // UNCALIBRATED: lens units, not distances
 		const FocusStatus fs = g_focus.status();
 		if (cs.result.has_focus_distance) {
 			u.has_distance = true;
@@ -969,7 +1012,7 @@ struct Run
 		}
 		// The source pair's luma (the runtime's rectified frame, or the RAW
 		// path's small read-back), for comparison with the composed tiles.
-		LumaPair l = g_pairs.latest_luma();
+		LumaPair l = g_pairs.cached_luma(); // never the worker's remap on the render thread
 		if (l.left != nullptr) {
 			std::vector<uint8_t> y((size_t)l.eye_w * 2 * l.eye_h);
 			for (uint32_t row = 0; row < l.eye_h; row++) {
@@ -1089,34 +1132,34 @@ struct Run
 			g_focus.set_manual(dioptres_from_metres(c.focus_m), t, c.focus_final);
 		}
 		if (c.exposure && cs.caps.has_ev()) {
-			// A drag sends at most four values a second (the worker coalesces too).
-			const int64_t now = mono_ns();
+			// A drag sends at most four values a second; the value it ends on
+			// always goes out (trailing edge: flush_controls() every frame).
 			g_wish.ev = true;
 			g_wish.ev_value = c.ev;
-			if (now - ev_sent_t > 250000000LL) {
-				ev_sent_t = now;
-				push = true;
-			}
+			push = ev_limit.offer(t, c.exposure_final) || push;
 		}
 		if (c.focus_on_tap) {
 			g_focus.tap(t);
 			g_camera->retry_controls();
-			if (cs.caps.has_metering()) {
-				// The metering point: the tapped subject in the stream's LEFT eye.
-				auto f = g_camera->latest();
-				const uint32_t ew = f ? f->width / 2 : 0, eh = f ? f->height : 0;
-				const SubjectPoints sp = subject_points(c.tap_u, c.tap_v, g_upright_rot.load(),
-				                                        std::max(0.0f, g_applied_conv.load()), ew, eh,
-				                                        f ? f->rect.get() : nullptr);
-				if (sp.valid && ew > 0) {
-					g_wish.metering = true;
-					g_wish.mx = std::min(1.0f, std::max(0.0f, (sp.x[0] + 0.5f) / (float)ew));
-					g_wish.my = std::min(1.0f, std::max(0.0f, (sp.y[0] + 0.5f) / (float)eh));
-					push = true;
-				}
-			}
+			// The metering point goes out from focus_step() once the tapped
+			// subject's own disparity is measured (the convergence tracker).
+			metering_pending = true;
+			metering_u = c.tap_u;
+			metering_v = c.tap_v;
+			metering_probe = g_conv.status().probes;
+			metering_t = t;
 		}
 		if (push) {
+			g_camera->set_controls(g_wish);
+		}
+	}
+
+	//! Trailing edge of the rate-limited controls (render thread, every frame).
+	void
+	flush_controls()
+	{
+		std::lock_guard<std::mutex> lk(g_focus_mutex);
+		if (ev_limit.due((double)mono_ns() / 1e9)) {
 			g_camera->set_controls(g_wish);
 		}
 	}
@@ -1125,6 +1168,7 @@ struct Run
 	render_frame()
 	{
 		push_geometry();
+		flush_controls();
 
 		XrFrameState fs = {XR_TYPE_FRAME_STATE};
 		XrFrameWaitInfo wi = {XR_TYPE_FRAME_WAIT_INFO};
