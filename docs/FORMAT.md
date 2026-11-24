@@ -25,7 +25,9 @@ a change here needs a version bump and a round-trip test.
   by shifting the left view by `-Convergence/2` and the right view by
   `+Convergence/2` (fractions of eye width), or ignores it.
 - Numbers are decimal strings with `.` as separator. Unknown = attribute absent
-  (never 0, never "NaN").
+  (never 0, never "NaN"). Writers write plain decimals (no exponent, no
+  thousands separator), so a magnitude below 1e-9 is written `0`; readers also
+  accept an exponent (`1.5e-3`).
 
 ## 1. Stills: `.jpg` with an embedded second view
 
@@ -40,13 +42,32 @@ segment in the first image. Byte-compatible with `.mpo` readers.
 | 0 | left view | primary; carries EXIF (APP1), XMP (APP1), MPF index (APP2) |
 | 1 | right view | same size, same quality; carries the MPF attribute IFD (image number 2) |
 | 2 (optional) | disparity map | 8-bit greyscale JPEG, quality >= 95, see 1.4 |
-| 3, 4 (optional) | raw left, raw right | the unrectified lens images ("keep originals") |
+| next 2 (optional) | raw left, raw right | the unrectified lens images ("keep originals") |
+
+Images follow each other with no gap, in index order. The optional images take
+the next free indices: with a disparity map the raw pair is 3, 4; without one it
+is 2, 3. Readers locate them only through `dxr:DisparityMapIndex` and
+`dxr:RawIndex`, never by position.
 
 MPF index IFD: `MPFVersion` "0100", `NumberOfImages`, `MPEntry` (16 bytes per
 image: attribute, size, offset relative to the MPF header's TIFF header, two
-dependent-image entries = 0). Attributes: image 0 = `0x20020002`
+dependent-image entries = 0). Image 0's entry has offset 0 (CIPA: "the first
+image"). Attributes: image 0 = `0x20020002`
 (representative, multi-view disparity, JPEG), image 1 = `0x00020002`, images
 2+ = `0x00000000` (undefined type). Extension stays `.jpg`.
+
+Every image carries an MPF APP2 segment right after its SOI holding an MP
+attribute IFD (in image 0 it follows the index IFD, linked by the index IFD's
+next-IFD offset): `MPFVersion`, `MPIndividualNum` = MPF index + 1; images 0 and
+1 (disparity type) add `BaseViewpointNum` = 1, `ConvergenceAngle` = 0 (parallel
+rig) and, when known, `BaselineLength` (metres, = `dxr:BaselineMm` / 1000).
+Either TIFF byte order is valid; the reference writer uses big-endian (`MM`).
+The writer strips any JFIF APP0, EXIF/XMP APP1 and MPF APP2 the encoder emitted
+from every image it embeds and keeps all other segments (e.g. an ICC profile).
+Bytes after an embedded image's EOI are not kept. Known loss: an Ultra HDR
+encoder output (its own MPF index plus a gain-map JPEG after EOI) is stored as
+its SDR primary only; the reference writer reports this rather than dropping it
+silently.
 
 File name: `DXR_YYYYMMDD_HHMMSS.jpg` (videos: `.mp4`), saved under
 `DCIM/DisplayXR/`.
@@ -57,14 +78,28 @@ File name: `DXR_YYYYMMDD_HHMMSS.jpg` (videos: `.mp4`), saved under
 ("DisplayXR Camera <version>"), `DateTimeOriginal` + `OffsetTimeOriginal`,
 `Orientation` = 1, `ExposureTime`, `ISOSpeedRatings`, `FocalLength`,
 `FNumber`, `SubjectDistance` (m, when the lens reports focus), `PixelXDimension`
-/ `PixelYDimension` (one eye). `UserComment` = `DisplayXR stereo v1; <facing>`.
+/ `PixelYDimension` (the stored image: one eye for this still, both eyes for the
+side-by-side export of section 2; one eye's size is only in `dxr:EyeWidth` /
+`dxr:EyeHeight`). `UserComment` = `DisplayXR stereo v1; <facing>`
+(EXIF character code `ASCII`). `DateTimeOriginal` is the EXIF form
+`YYYY:MM:DD HH:MM:SS`, `OffsetTimeOriginal` `+HH:MM`; `ExifVersion` is `0232`
+(the version that defines `OffsetTime*`). The writer also emits the tags EXIF
+requires of a JPEG (`XResolution`/`YResolution` 72, `ResolutionUnit`,
+`YCbCrPositioning`, `ComponentsConfiguration`, `FlashpixVersion`, `ColorSpace`
+sRGB), so `exiftool -validate` reports OK.
+
 
 ### 1.3 XMP (image 0)
 
 Standard XMP packet in APP1 (`http://ns.adobe.com/xap/1.0/\0`), one
 `rdf:Description` with attributes in the namespace
-`http://ns.displayxr.org/stereo/1.0/`, prefix `dxr`. Packet stays under 64 KB
-(no extended XMP).
+`http://ns.displayxr.org/stereo/1.0/`, prefix `dxr`. The packet is at most
+65504 bytes (the APP1 segment limit minus the 29-byte XMP signature; no
+extended XMP). Values are XML-escaped (the Calibration JSON's quotes become
+`&quot;`). Readers find the namespace by URI, not by prefix, and accept both the
+attribute form (`dxr:X="v"`) and the element form (`<dxr:X>v</dxr:X>`), which is
+what XMP editors such as exiftool write back; `true`/`false` compare
+case-insensitively.
 
 | Attribute | Type | Meaning |
 |---|---|---|
@@ -84,13 +119,18 @@ Standard XMP packet in APP1 (`http://ns.adobe.com/xap/1.0/\0`), one
 | `dxr:CyFrac` | float | rectified left-eye cy / eye height |
 | `dxr:Facing` | string | `front`, `rear`, `external` |
 | `dxr:FocusDistanceMm` | float | lens-reported focus distance; absent on fixed-focus lenses |
-| `dxr:CaptureTimeLeftNs`, `dxr:CaptureTimeRightNs` | int | per-lens start-of-exposure, same clock; lets a reader measure sync |
+| `dxr:CaptureTimeLeftNs`, `dxr:CaptureTimeRightNs` | int | per-lens start-of-exposure, same clock (an arbitrary monotonic epoch: only the difference is meaningful); lets a reader measure sync |
 | `dxr:CalibrationSource` | string | `measured`, `factory`, `none` |
 | `dxr:Calibration` | string | JSON, section 1.5 |
 | `dxr:DisparityMapIndex` | int | MPF index of the disparity map, when present |
 | `dxr:DisparityMapNear`, `dxr:DisparityMapFar` | float | disparity `d` that pixel value 255 / 0 encodes |
 | `dxr:DisparityMapEye` | string | `left` (the map is aligned to the left view) |
 | `dxr:RawIndex` | int | MPF index of the raw left image (raw right = +1), when present |
+
+`dxr:EyeWidth`/`dxr:EyeHeight` are mandatory; the reference writer fills them
+from the JPEG frame header when the caller does not, and always sets the EXIF
+pixel dimensions from it. The `DisparityMap*` and `RawIndex` attributes exist only with
+`Layout="mpf-pair"`; an `sbs-lr` file (still or video) never carries them.
 
 The gallery columns map directly: `baseline_mm`, `focal_frac`,
 `focal_y_frac`, `cx_frac`, `cy_frac`, `rectified`, `alignment`,
@@ -99,9 +139,10 @@ The gallery columns map directly: `baseline_mm`, `focal_frac`,
 ### 1.4 Disparity map
 
 Aligned to the left view, any size with the view's aspect (typically 1/4
-linear). `d = Far + (v / 255) * (Near - Far)`. Value 0 with
-`dxr:DisparityMapFar` > the scene's far end never occurs; unknown pixels are
-filled by the writer (no hole value).
+linear). `d = Far + (v / 255) * (Near - Far)`. The writer picks
+`dxr:DisparityMapNear` >= every pixel's `d` >= `dxr:DisparityMapFar`, so no
+value is clipped and 0 / 255 are ordinary values, not markers. There is no hole
+value: unknown pixels are filled by the writer.
 
 ### 1.5 Calibration JSON
 
@@ -129,13 +170,18 @@ Everything needed to redo the rectification from the raw lens images.
 
 `raw` intrinsics are stated at `raw.size` in the orientation of the stored raw
 images (when present) or of the lens streams the capture used. `model` is one
-of `none`, `radtan5`, `radtan8`, `kb4` (OpenXR `XR_DXR_stereo_camera` names).
-`x_right = R * x_left + T`.
+of `none`, `radtan5`, `radtan8`, `kb4` (OpenXR `XR_DXR_stereo_camera` names),
+with `coeffs` of length 0, 5 (`k1,k2,p1,p2,k3`), 8 (`k1,k2,p1,p2,k3,k4,k5,k6`)
+and 4 (`k1..k4`). `x_right = R * x_left + T`. Either `raw` or `rectified` may
+be absent (e.g. a factory block that has no raw model); readers ignore members
+they do not know. The whole JSON is absent when `dxr:CalibrationSource` is
+`none`.
 
 ## 2. Side-by-side still (export)
 
 One JPEG, left | right, full width each, same EXIF and XMP as section 1 with
-`dxr:Layout="sbs-lr"`. No MPF. File name ends `_sbs.jpg`.
+`dxr:Layout="sbs-lr"` and without the stills-only `DisparityMap*` / `RawIndex`
+attributes. No MPF. File name ends `_sbs.jpg`.
 
 ## 3. Video: side-by-side HEVC in MP4
 
@@ -145,7 +191,7 @@ One JPEG, left | right, full width each, same EXIF and XMP as section 1 with
 |---|---|
 | video | HEVC (`hvc1`), full side-by-side, left | right, each eye full resolution; 30 fps; BT.709 limited range |
 | audio | AAC-LC, 48 kHz, stereo (mono source duplicated) |
-| metadata | timed metadata, MIME `application/x-displayxr-stereo`, one sample per video frame, same timestamps |
+| metadata | timed metadata, MIME `application/x-displayxr-stereo`, one sample per video frame, same timestamps; in the file: handler `meta`, sample entry `mett` with `mime_format` = the MIME (what Android `MediaMuxer` writes for an `application/*` track) |
 
 File name ends `_sbs.mp4` so name-based detectors recognise the layout.
 
@@ -154,11 +200,25 @@ File name ends `_sbs.mp4` so name-based detectors recognise the layout.
 A top-level `uuid` box with the XMP UUID
 (`BE7ACFCB-97A9-42E8-9C71-999491E3AFAC`) holding the same XMP packet as a
 still (section 1.3), `dxr:Layout="sbs-lr"`, with `dxr:Convergence` = the
-median of the clip. Written after `moov`; the writer may patch it in after the
-muxer closes the file.
+median of the clip. The packet is at most 1 MiB (1048576 bytes). Written after
+`moov`; the writer may patch it in after the muxer closes the file. The reference
+post-pass appends it as the last top-level box; re-running it replaces the
+previous packet (the older XMP box becomes a `free` box only once the new one is
+written).
 
-The video sample entry SHOULD carry an `st3d` box (stereo_mode 2, left-right)
-so other players recognise the packing. A file without it is still valid.
+The video sample entry SHOULD carry an `st3d` box (Spherical Video V2: full box,
+version 0, `stereo_mode` 2 = left-right) as the last child of the `hvc1` entry
+(before a QuickTime 4-byte terminator, if any), so other players recognise the
+packing. A file without it is still valid. The box is 13 bytes; a writer may make
+it up to 20 bytes with zero padding after `stereo_mode` (readers skip a box's
+unread tail by its size), which the reference post-pass does to absorb a 13-20
+byte `free` box after `moov` exactly.
+
+The reference post-pass never moves media data and never rewrites chunk
+offsets: the grown `moov` is first written at the end of the file and switched
+in, then moved back before `mdat` when the old `moov` plus the `free` boxes after
+it can hold it; otherwise `moov` stays at the end (the file is no longer "fast
+start"). Every step leaves a playable file.
 
 ### 3.3 Timed metadata sample (version 1, 32 bytes, little-endian)
 
@@ -166,7 +226,7 @@ so other players recognise the packing. A file without it is still valid.
 |---|---|---|
 | 0 | u8 | version = 1 |
 | 1 | u8 | convergence source: 0 auto, 1 tap, 2 manual |
-| 2 | u16 | flags: bit 0 = convergence valid, bit 1 = focus valid, bit 2 = scene cut at this frame |
+| 2 | u16 | flags: bit 0 = convergence valid, bit 1 = focus valid, bit 2 = scene cut at this frame, bit 3 = disparity range valid, bit 4 = exposure and ISO valid, bit 5 = convergence distance valid; bits 6-15 = 0 |
 | 4 | f32 | Convergence (section 0) |
 | 8 | f32 | ConvergenceDistanceMm |
 | 12 | f32 | DisparityNear |
@@ -175,6 +235,18 @@ so other players recognise the packing. A file without it is still valid.
 | 24 | f32 | exposure time, ms |
 | 28 | u16 | ISO |
 | 30 | i16 | right-minus-left capture time, microseconds, saturated |
+
+Rounding of offset 30: to the nearest microsecond, halves away from zero, then
+clamped to [-32768, 32767].
+
+Validity bits are the binary form of section 0's "unknown = absent": a writer
+sets a bit only when its value is real and writes 0 in a field whose bit is
+clear; a reader ignores a field whose bit is clear. Bit 0 covers offset 4, bit 1
+offset 20, bit 3 offsets 12 and 16, bit 4 offsets 24 and 28, bit 5 offset 8.
+Offset 1 is meaningful only with bit 0: written 0 when bit 0 is clear, and read
+as `auto` (ignored). Offset 30 has no validity bit. A value that is not finite
+(NaN, infinity) is never real: the writer clears its bit and writes 0, and a
+reader treats a stored non-finite value as if its bit were clear.
 
 A reader accepts samples longer than 32 bytes (later versions append). The
 values are the FILTERED convergence the preview showed, so playback is as
