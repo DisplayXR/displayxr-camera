@@ -64,6 +64,19 @@ finite_pos(double v)
 
 } // namespace
 
+WallTime
+wall_time_now()
+{
+	WallTime w;
+	const time_t now = time(nullptr);
+	w.unix_s = (int64_t)now;
+	struct tm lt = {};
+	if (localtime_r(&now, &lt) != nullptr) {
+		w.utc_offset_min = (int32_t)(lt.tm_gmtoff / 60);
+	}
+	return w;
+}
+
 std::string
 exif_datetime(const WallTime &t)
 {

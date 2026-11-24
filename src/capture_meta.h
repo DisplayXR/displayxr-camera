@@ -37,6 +37,10 @@ struct WallTime
 	int32_t utc_offset_min = 0;
 };
 
+//! Wall clock now (UTC + the device's local offset, from the C library's zone).
+WallTime
+wall_time_now();
+
 //! "YYYY:MM:DD HH:MM:SS" (EXIF, local time).
 std::string
 exif_datetime(const WallTime &t);
