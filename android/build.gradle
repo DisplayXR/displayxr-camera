@@ -119,7 +119,8 @@ android {
             cmake {
                 arguments "-DANDROID_PLATFORM=${project.sharedMinSdk}",
                     "-DANDROID_STL=c++_shared",
-                    "-DANDROID_ARM_NEON=TRUE"
+                    "-DANDROID_ARM_NEON=TRUE",
+                    "-DDXRCAM_DEBUG_HUD=${(project.findProperty('dxrcamDebugHud') ?: '0') == '1' ? 'ON' : 'OFF'}"
             }
         }
         //noinspection ChromeOsAbiSupport

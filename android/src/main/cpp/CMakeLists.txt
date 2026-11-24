@@ -42,16 +42,20 @@ add_library(dxr_autoconv STATIC
 target_include_directories(dxr_autoconv PUBLIC ${REPO_ROOT}/third_party/dxr_autoconv)
 target_link_libraries(dxr_autoconv PUBLIC m)
 
+# ── The camera UI module (src/ui, its README is the integration contract) ──
+add_subdirectory(${REPO_ROOT}/src/ui ${CMAKE_CURRENT_BINARY_DIR}/camui)
+
 find_package(OpenXR REQUIRED CONFIG)
 
 add_library(displayxr_camera SHARED
     main.cpp
     ${REPO_ROOT}/src/camera_stream.cpp
+    ${REPO_ROOT}/src/camui_overlay.cpp
+    ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/convergence.cpp
     ${REPO_ROOT}/src/debug_hud.cpp
     ${REPO_ROOT}/src/nv12_pair_source.cpp
     ${REPO_ROOT}/src/preview_renderer.cpp
-    ${REPO_ROOT}/src/touch.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/view_math.cpp
     ${REPO_ROOT}/src/vk_util.cpp
@@ -69,7 +73,15 @@ target_include_directories(displayxr_camera PRIVATE
 set_target_properties(displayxr_camera PROPERTIES LINK_FLAGS "-u ANativeActivity_onCreate")
 target_compile_options(displayxr_camera PRIVATE -Wall -Wno-unused-function)
 
+# Debug readout over the UI: ./gradlew :android:assembleDebug -PdxrcamDebugHud=1
+option(DXRCAM_DEBUG_HUD "Draw the debug readout over the UI" OFF)
+if(DXRCAM_DEBUG_HUD)
+    target_compile_definitions(displayxr_camera PRIVATE DXRCAM_DEBUG_HUD=1)
+endif()
+
 target_link_libraries(displayxr_camera
+    camui_vk
+    camui
     native_app_glue
     dxr_autoconv
     OpenXR::openxr_loader

@@ -85,6 +85,7 @@ const char *kUseFront = "Use front camera";
 const char *kGalleryClip = "Gallery clip";
 const char *kPaused = "The camera is paused.", *kResume = "Resume";
 const char *kUnavailable = "The camera is not available right now.", *kTryAgain = "Try again";
+const char *kWaitingPermission = "Waiting for camera permission.", *kAllow = "Allow camera";
 const char *kProControls = "Pro controls";
 const char *kFocus = "FOCUS", *kDepthPlane = "DEPTH PLANE", *kExposure = "EXPOSURE";
 const char *kLinked = "Linked", *kLock = "Lock", *kManual = "Manual";
@@ -1169,8 +1170,12 @@ void Ui::Impl::camera_card(Painter &p, const State &st, Rect pic)
 	float a = card_on.value(now);
 	if (a <= 0) return;
 	(void)st;
-	const char *msg = last_status == CameraStatus::Paused ? str::kPaused : str::kUnavailable;
-	const char *act = last_status == CameraStatus::Paused ? str::kResume : str::kTryAgain;
+	const char *msg = last_status == CameraStatus::Paused                 ? str::kPaused
+	                  : last_status == CameraStatus::WaitingForPermission ? str::kWaitingPermission
+	                                                                      : str::kUnavailable;
+	const char *act = last_status == CameraStatus::Paused                 ? str::kResume
+	                  : last_status == CameraStatus::WaitingForPermission ? str::kAllow
+	                                                                      : str::kTryAgain;
 	// Panel style (UI.md "States not drawn"): .92 panel, 1 px border, r20;
 	// one sentence (15/500) and one white action (44 tall, r12, 15/600).
 	std::string m = fit(msg, ts::row_label, pic.w - 32 - 48);

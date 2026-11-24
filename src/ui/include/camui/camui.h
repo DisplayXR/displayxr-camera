@@ -26,7 +26,10 @@ enum class RecState { Idle, Recording, Paused };
 enum class FocusMode { Linked, Lock, Manual };
 enum class DepthPlaneMode { FollowSubject, Hold };
 enum class Warning { None, TooNear, TooDeep };
-enum class CameraStatus { Live, Paused, Unavailable };
+// WaitingForPermission (appended): the camera waits for the user's permission
+// (the app's CAMERA permission, or the runtime's consent dialog); the card's
+// action asks again (CameraCardAction).
+enum class CameraStatus { Live, Paused, Unavailable, WaitingForPermission };
 
 // Image slots the host fills (camui::VkRenderer::set_image). Slot 0 is the
 // UI's own glyph atlas and never a host image.

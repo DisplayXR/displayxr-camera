@@ -40,11 +40,12 @@
 
 #include "camera_stream.h"
 #include "convergence.h"
+#include "camui_overlay.h"
+#include "camui_state.h"
 #include "debug_hud.h"
 #include "log.h"
 #include "nv12_pair_source.h"
 #include "preview_renderer.h"
-#include "touch.h"
 #include "ui_inputs.h"
 #include "view_math.h"
 
@@ -136,7 +137,13 @@ PreviewRenderer g_renderer;
 CameraStream g_camera;
 Nv12PairSource g_source;
 Convergence g_conv;
-DebugHud g_hud;
+CamuiOverlay g_cam_ui; //!< the camera UI (src/ui), drawn into both eyes at zero disparity
+HostUiState g_host_ui; //!< render thread: the UI choices the host keeps (pro panel, grid, depth plane)
+#ifdef DXRCAM_DEBUG_HUD
+DebugHud g_hud; //!< debug readout over the UI (build with -PdxrcamDebugHud=1)
+#endif
+std::atomic<bool> g_reset_input{false};        //!< pause / focus loss: drop any gesture
+std::atomic<bool> g_permission_request{false}; //!< the camera card asks the activity to request CAMERA
 ConnectionGate g_gate; //!< camera calls that may block vs the frame loop (camera_stream.h)
 std::atomic<bool> g_pipeline_ready{false};
 
@@ -154,8 +161,7 @@ struct android_app *g_app = nullptr;
 
 // ---- touch: UI thread -> queue -> render thread (UI first, then intents) ----
 std::mutex g_touch_mutex;
-std::deque<TouchEvent> g_touch_queue;
-PictureTapDetector g_taps; //!< stands in for camui until it is merged (touch.h)
+std::deque<camui::TouchEvent> g_touch_queue;
 std::atomic<uint32_t> g_reticle_serial{0};
 std::atomic<bool> g_viewer_tracked{false};
 std::mutex g_ui_mutex;
@@ -770,47 +776,126 @@ maybe_dump(bool *dump_now, std::string *path)
 	     g_upright_rot.load());
 }
 
-// Touch first goes to the UI (today: the picture-tap stand-in, touch.h), then
-// the intents it returns are applied. Render thread.
 void
-apply_touch_and_intents(const WinRect &wr)
+switch_camera(Facing nf)
 {
-	std::deque<TouchEvent> q;
+	g_want_front = nf == Facing::Front ? 1 : 0;
+	if (nf != g_camera.stats().facing) {
+		g_camera.set_facing(nf);
+		g_conv_generation++;
+	}
+}
+
+// The UI for this frame: touches go to camui FIRST, then its intents are
+// applied (the host decides). Render thread.
+void
+run_ui(const UiInputs &inputs, const TileLayout &tl, const WinRect &wr)
+{
+	if (!g_cam_ui.ready()) {
+		return;
+	}
+	const uint32_t sw = wr.w > 0 ? (uint32_t)wr.w : tl.tile_w, sh = wr.h > 0 ? (uint32_t)wr.h : tl.tile_h;
+	g_cam_ui.set_layout(tl.tile_w, tl.tile_h, sw, sh);
+	if (g_reset_input.exchange(false)) {
+		g_cam_ui.reset_input();
+	}
+	std::deque<camui::TouchEvent> q;
 	{
 		std::lock_guard<std::mutex> lk(g_touch_mutex);
 		q.swap(g_touch_queue);
 	}
-	const float density = wr.w > 0 ? (float)wr.w / 1280.0f : 2.0f; // px per dp, 1280 dp reference (camui)
-	g_taps.set_viewport((float)(wr.w > 0 ? wr.w : 2560), (float)(wr.h > 0 ? wr.h : 1600), density);
-	for (const TouchEvent &e : q) {
-		g_taps.touch(e);
+	for (const camui::TouchEvent &e : q) {
+		g_cam_ui.touch(e);
 	}
-	for (const Intent &it : g_taps.take_intents()) {
+	// The picture rect as canvas fractions (reticle placement).
+	PictureRect pic;
+	float x0, y0, x1, y1;
+	g_cam_ui.picture_to_canvas(0, 0, &x0, &y0);
+	g_cam_ui.picture_to_canvas(1, 1, &x1, &y1);
+	pic = {x0, y0, x1 - x0, y1 - y0};
+	g_host_ui.depth_plane = g_conv.held() ? camui::DepthPlaneMode::Hold : camui::DepthPlaneMode::FollowSubject;
+	const camui::State state = to_camui_state(inputs, g_host_ui, pic);
+	const std::vector<camui::Intent> intents = g_cam_ui.update(state, (double)mono_ns() / 1e9);
+
+	for (const camui::Intent &it : intents) {
 		switch (it.kind) {
-		case IntentKind::TapPicture: {
-			// x, y are normalised to the picture rect; here the picture is the
-			// whole canvas (with camui: convert from ui.picture_rect()).
+		case camui::IntentKind::TapPicture: {
+			float cx, cy, u, v;
+			g_cam_ui.picture_to_canvas(it.x, it.y, &cx, &cy);
 			ViewParams vp;
 			{
 				std::lock_guard<std::mutex> lk(g_view_mutex);
 				vp = g_view_params;
 			}
-			float u, v;
-			canvas_to_upright_left(vp, it.x, it.y, &u, &v);
-			LOGW("tap at %.3f,%.3f -> left eye %.3f,%.3f: converge there and track it", it.x, it.y, u, v);
+			canvas_to_upright_left(vp, cx, cy, &u, &v);
+			LOGW("ui: tap picture %.3f,%.3f (canvas %.3f,%.3f) -> left eye %.3f,%.3f: converge there and track it",
+			     it.x, it.y, cx, cy, u, v);
 			g_conv.tap(u, v);
 			g_reticle_serial++;
 			break;
 		}
-		case IntentKind::DoubleTapPicture:
-			LOGW("double tap: automatic convergence");
+		case camui::IntentKind::DoubleTapPicture:
+			LOGW("ui: double tap: automatic convergence");
 			g_conv.automatic();
 			break;
-		case IntentKind::Flip: {
+		case camui::IntentKind::Flip: {
 			const Facing nf = g_camera.stats().facing == Facing::Front ? Facing::Rear : Facing::Front;
-			g_want_front = nf == Facing::Front ? 1 : 0;
+			LOGW("ui: flip -> %s camera", nf == Facing::Front ? "front" : "rear");
+			switch_camera(nf);
 			break;
 		}
+		case camui::IntentKind::WarningAction:
+			LOGW("ui: warning action: use the front camera");
+			switch_camera(Facing::Front);
+			break;
+		case camui::IntentKind::CameraCardAction:
+			if (inputs.camera_status == UiCameraStatus::WaitingForPermission) {
+				LOGW("ui: camera card: ask for the CAMERA permission again");
+				g_permission_request = true;
+			} else {
+				LOGW("ui: camera card: retry the camera");
+				g_camera.set_facing(g_camera.stats().facing); // wakes the worker; it retries
+			}
+			break;
+		case camui::IntentKind::SetProOpen:
+			g_host_ui.pro_open = it.value > 0.5f;
+			LOGW("ui: pro panel %s", g_host_ui.pro_open ? "open" : "closed");
+			break;
+		case camui::IntentKind::SetGrid:
+			g_host_ui.grid = it.value > 0.5f;
+			LOGW("ui: grid %s", g_host_ui.grid ? "on" : "off");
+			break;
+		case camui::IntentKind::SetDepthGuide:
+			g_host_ui.depth_guide = it.value > 0.5f;
+			LOGW("ui: depth guide %s", g_host_ui.depth_guide ? "on" : "off");
+			break;
+		case camui::IntentKind::SetKeepOriginals:
+			g_host_ui.keep_originals = it.value > 0.5f;
+			LOGW("ui: keep originals %s (capture is the next stage)", g_host_ui.keep_originals ? "on" : "off");
+			break;
+		case camui::IntentKind::SetDepthPlaneMode: {
+			const bool hold = (int)it.value == (int)camui::DepthPlaneMode::Hold;
+			g_conv.hold(hold);
+			float c = 0;
+			if (hold && g_conv.value((uint64_t)mono_ns(), &c)) {
+				// The held plane as a distance: Z = f B / disparity.
+				const CameraStats cs = g_camera.stats();
+				const float dpx = c * (float)(cs.calib.valid ? cs.calib.eye_w : cs.camera.eye_w);
+				g_host_ui.depth_plane_m =
+				    (cs.calib.valid && dpx > 0.5f) ? cs.calib.fx * cs.calib.baseline_mm / 1000.0f / dpx : 0.0f;
+			}
+			LOGW("ui: depth plane %s", hold ? "HOLD" : "follow subject");
+			break;
+		}
+		case camui::IntentKind::SetMode:
+			g_host_ui.mode = it.value > 0.5f ? camui::Mode::Video : camui::Mode::Photo;
+			LOGW("ui: mode -> %s (capture is the next stage)", g_host_ui.mode == camui::Mode::Video ? "video" : "photo");
+			break;
+		default:
+			// Shutter, thumbnail / review, focus, exposure, ...: capture is the next stage.
+			LOGW("ui: intent %d (value %.3f, phase %d) not handled in the viewfinder stage", (int)it.kind, it.value,
+			     (int)it.phase);
+			break;
 		}
 	}
 }
@@ -819,7 +904,6 @@ void
 render_frame()
 {
 	push_geometry();
-	apply_touch_and_intents(window_rect());
 
 	XrFrameState fs = {XR_TYPE_FRAME_STATE};
 	XrFrameWaitInfo wi = {XR_TYPE_FRAME_WAIT_INFO};
@@ -930,13 +1014,16 @@ render_frame()
 				src.view = vp;
 				src.reticle_serial = g_reticle_serial.load();
 				UiInputs ui = build_ui_inputs(src);
+				run_ui(ui, tl, wr);
 				std::lock_guard<std::mutex> lk(g_ui_mutex);
 				g_ui_inputs = std::move(ui);
 			}
 
-			// Debug HUD: top-left of the canvas, one texel per canvas pixel.
+#ifdef DXRCAM_DEBUG_HUD
+			// Debug HUD: bottom-left of the canvas, one texel per canvas pixel.
 			const float cw = wr.w > 0 ? (float)wr.w : (float)big, ch = wr.h > 0 ? (float)wr.h : (float)small;
-			g_hud.set_placement(40.0f / cw, 40.0f / ch, cw, ch);
+			g_hud.set_placement(0.12f, 0.62f, cw, ch);
+#endif
 
 			bool dump = false;
 			std::string dump_path;
@@ -1029,12 +1116,17 @@ bring_up(struct android_app *app)
 		LOGE("renderer init failed");
 		return false;
 	}
-	// The overlay hook: the debug HUD today, camui's VkRenderer later (overlay.h).
-	if (g_hud.init(g_vk, g_renderer.overlay_target())) {
-		g_renderer.set_overlay(&g_hud);
-	} else {
-		LOGW("debug HUD init failed: running without it");
+	// The overlay hook (overlay.h): the camera UI, plus the debug readout in a debug build.
+	std::vector<EyeOverlay *> overlays;
+	if (g_cam_ui.init(g_vk, g_renderer.overlay_target())) {
+		overlays.push_back(&g_cam_ui);
 	}
+#ifdef DXRCAM_DEBUG_HUD
+	if (g_hud.init(g_vk, g_renderer.overlay_target())) {
+		overlays.push_back(&g_hud);
+	}
+#endif
+	g_renderer.set_overlays(overlays);
 	g_source.init(g_vk, &g_camera, kFramesInFlight);
 	g_camera.set_connection_gate(&g_gate);
 	if (g_has_camera && g_camera.init(g_instance, g_system, g_camera_spec)) {
@@ -1067,8 +1159,11 @@ tear_down()
 	// interrupted; stop() waits for it (at most the dialog's 60 s).
 	g_camera.stop();
 	g_renderer.wait_idle();
-	g_renderer.set_overlay(nullptr);
+	g_renderer.set_overlays({});
+	g_cam_ui.destroy();
+#ifdef DXRCAM_DEBUG_HUD
 	g_hud.destroy();
+#endif
 	g_source.destroy();
 	g_renderer.destroy();
 	if (g_atlas.sc != XR_NULL_HANDLE) {
@@ -1311,14 +1406,14 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_displayxr_camera_MainActivity_nativeTouch(
     JNIEnv *, jobject, jint action, jint pointer_id, jfloat x, jfloat y, jlong time_ns)
 {
-	TouchEvent e;
+	camui::TouchEvent e;
 	switch (action) {
 	case 0: // ACTION_DOWN
-	case 5: e.type = TouchType::Down; break; // ACTION_POINTER_DOWN
+	case 5: e.type = camui::TouchType::Down; break; // ACTION_POINTER_DOWN
 	case 1: // ACTION_UP
-	case 6: e.type = TouchType::Up; break;   // ACTION_POINTER_UP
-	case 2: e.type = TouchType::Move; break;
-	case 3: e.type = TouchType::Cancel; break;
+	case 6: e.type = camui::TouchType::Up; break;   // ACTION_POINTER_UP
+	case 2: e.type = camui::TouchType::Move; break;
+	case 3: e.type = camui::TouchType::Cancel; break;
 	default: return;
 	}
 	e.pointer_id = pointer_id;
@@ -1344,10 +1439,15 @@ Java_com_displayxr_camera_MainActivity_nativeSetFacing(JNIEnv *, jobject, jboole
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_displayxr_camera_MainActivity_nativeHudText(JNIEnv *env, jobject)
 {
+#ifdef DXRCAM_DEBUG_HUD
 	if (!g_pipeline_ready) {
 		return env->NewStringUTF("DisplayXR Camera: starting");
 	}
 	return env->NewStringUTF(hud_text().c_str());
+#else
+	(void)env;
+	return nullptr; // no debug readout in this build
+#endif
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1356,9 +1456,27 @@ Java_com_displayxr_camera_MainActivity_nativeSetHudBitmap(JNIEnv *env, jobject, 
 	if (rgba == nullptr || w <= 0 || h <= 0 || env->GetArrayLength(rgba) < w * h * 4) {
 		return;
 	}
+#ifdef DXRCAM_DEBUG_HUD
 	jbyte *p = env->GetByteArrayElements(rgba, nullptr);
 	g_hud.set_pixels((const uint8_t *)p, (uint32_t)w, (uint32_t)h);
 	env->ReleaseByteArrayElements(rgba, p, JNI_ABORT);
+#else
+	(void)env;
+#endif
+}
+
+//! Pause / focus loss: camui drops any gesture in progress (README "reset_input").
+extern "C" JNIEXPORT void JNICALL
+Java_com_displayxr_camera_MainActivity_nativeResetInput(JNIEnv *, jobject)
+{
+	g_reset_input = true;
+}
+
+//! Polled by the activity: the camera card asked for the CAMERA permission again.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_displayxr_camera_MainActivity_nativeTakePermissionRequest(JNIEnv *, jobject)
+{
+	return g_permission_request.exchange(false) ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

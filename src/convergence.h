@@ -100,6 +100,13 @@ public:
 	void
 	automatic();
 
+	//! Depth plane "Hold": keep the convergence where it is now (the rule keeps
+	//! measuring); releasing it ramps to the rule's value like a cut.
+	void
+	hold(bool on);
+	bool
+	held() const;
+
 	/*!
 	 * One probe on the two upright eyes' grids (U_STEREO_AUTO_CELLS floats,
 	 * luma 0..255), taken at @p now_ns (any monotonic clock, the same one
@@ -135,7 +142,12 @@ private:
 	float tmpl_[16 * 6];
 	bool have_tmpl_ = false;
 	uint32_t tap_misses_ = 0;
-	bool force_cut_ = false; //!< a tap / double tap: the next measurement is a confirmed cut
+	bool force_cut_ = false;
+	bool held_ = false;
+	bool held_have_ = false;
+	float held_value_ = 0.0f;
+	float last_value_ = 0.0f;
+	bool last_have_ = false; //!< a tap / double tap: the next measurement is a confirmed cut
 };
 
 //! Map a convergence to the filter's 0..1 and back.

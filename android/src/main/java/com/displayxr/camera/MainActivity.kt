@@ -9,8 +9,8 @@
 //      back to automatic convergence. No gesture logic here.
 //   3. The CAMERA permission: the runtime only serves frames to an app that
 //      holds it, even though the app never opens a camera.
-//   4. The debug HUD's text is laid out here with the platform's fonts and
-//      handed to native as a small RGBA bitmap, drawn at the screen plane.
+//   4. In a debug build (-PdxrcamDebugHud=1) the readout's text is laid out here
+//      and handed to native as an RGBA bitmap. The UI itself is camui, drawn natively.
 //   5. Full screen, screen kept on.
 // The DisplayXR client library (androidx.startup) wakes the runtime; nothing
 // to call from here.
@@ -62,6 +62,8 @@ class MainActivity : NativeActivity() {
     private external fun nativeSetHudBitmap(rgba: ByteArray, w: Int, h: Int)
     private external fun nativeRuntimeUnavailable(): Boolean
     private external fun nativeXrReady(): Boolean
+    private external fun nativeResetInput()
+    private external fun nativeTakePermissionRequest(): Boolean
 
     private val locationOnScreen = IntArray(2)
     private var lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
@@ -73,6 +75,12 @@ class MainActivity : NativeActivity() {
         override fun doFrame(frameTimeNanos: Long) {
             if (!pollRunning) return
             sampleWindowRect()
+            try {
+                if (nativeTakePermissionRequest()) {
+                    requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA)
+                }
+            } catch (_: Throwable) {
+            }
             val now = frameTimeNanos / 1_000_000
             if (now - lastHudMs >= 250) {
                 lastHudMs = now
@@ -249,6 +257,7 @@ class MainActivity : NativeActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) try { nativeResetInput() } catch (_: Throwable) {}
         if (hasFocus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.insetsController?.let {
                 it.hide(WindowInsets.Type.systemBars())
@@ -274,6 +283,7 @@ class MainActivity : NativeActivity() {
     }
 
     override fun onPause() {
+        try { nativeResetInput() } catch (_: Throwable) {}
         pollRunning = false
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         super.onPause()

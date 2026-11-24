@@ -430,11 +430,47 @@ Convergence::value(uint64_t now_ns, float *c)
 {
 	std::lock_guard<std::mutex> lk(mutex_);
 	float x = 0.0f;
-	if (!u_lift_autoconv_filter_step(&filter_, &fparams_, now_ns, &x)) {
+	const bool have = u_lift_autoconv_filter_step(&filter_, &fparams_, now_ns, &x);
+	if (have) {
+		last_value_ = unit_to_conv(x);
+		last_have_ = true;
+	}
+	if (held_ && held_have_) {
+		*c = held_value_;
+		return true;
+	}
+	if (!have) {
 		return false;
 	}
-	*c = unit_to_conv(x);
+	*c = last_value_;
 	return true;
+}
+
+void
+Convergence::hold(bool on)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (on == held_) {
+		return;
+	}
+	held_ = on;
+	if (on) {
+		held_have_ = last_have_;
+		held_value_ = last_value_;
+	} else {
+		force_cut_ = true; // ramp from the held plane to the rule's
+		if (held_have_ && filter_.have) {
+			filter_.x = conv_to_unit(held_value_);
+			filter_.v = 0.0f;
+		}
+	}
+}
+
+bool
+Convergence::held() const
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	return held_;
 }
 
 ConvStatus

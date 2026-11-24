@@ -382,8 +382,8 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
                                    const char *dump_path)
 {
 	VkDevice d = ctx_.device;
-	if (overlay_ != nullptr) {
-		overlay_->prepare(cmd, slot); // uploads: outside any render pass
+	for (EyeOverlay *o : overlays_) {
+		o->prepare(cmd, slot); // uploads: outside any render pass
 	}
 	const Target *t = target_for(image, image_w, image_h);
 	if (t == nullptr) {
@@ -460,22 +460,26 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		vkCmdDraw(cmd, 3, 1, 0, 0);
 	}
 	const bool overlay_in_own_pass = overlay_pass_ != VK_NULL_HANDLE && t->unorm_fb != VK_NULL_HANDLE;
-	if (overlay_ != nullptr && overlay_pass_ == VK_NULL_HANDLE) {
-		for (uint32_t v = 0; v < views; v++) {
-			overlay_->draw_eye(cmd, slot, v, eye_rect[v]);
+	if (overlay_pass_ == VK_NULL_HANDLE) {
+		for (EyeOverlay *o : overlays_) {
+			for (uint32_t v = 0; v < views; v++) {
+				o->draw_eye(cmd, slot, v, eye_rect[v]);
+			}
 		}
 	}
 	vkCmdEndRenderPass(cmd);
 
 	// Pass 2: the overlay through the UNORM view (blends in the encoded space).
-	if (overlay_ != nullptr && overlay_in_own_pass) {
+	if (!overlays_.empty() && overlay_in_own_pass) {
 		rb.renderPass = overlay_pass_;
 		rb.framebuffer = t->unorm_fb;
 		rb.clearValueCount = 0;
 		rb.pClearValues = nullptr;
 		vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-		for (uint32_t v = 0; v < views; v++) {
-			overlay_->draw_eye(cmd, slot, v, eye_rect[v]);
+		for (EyeOverlay *o : overlays_) {
+			for (uint32_t v = 0; v < views; v++) {
+				o->draw_eye(cmd, slot, v, eye_rect[v]);
+			}
 		}
 		vkCmdEndRenderPass(cmd);
 	}

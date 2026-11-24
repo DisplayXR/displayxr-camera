@@ -54,11 +54,12 @@ public:
 		return overlay_target_;
 	}
 
-	//! The overlay drawn after the picture (null = none). Not owned.
+	//! The overlays drawn after the picture, in order (the UI, then any debug
+	//! readout). Not owned.
 	void
-	set_overlay(EyeOverlay *o)
+	set_overlays(std::vector<EyeOverlay *> o)
 	{
-		overlay_ = o;
+		overlays_ = std::move(o);
 	}
 
 	//! Begin a frame: waits for this ring slot's previous use; returns its index.
@@ -118,7 +119,7 @@ private:
 	VkRenderPass render_pass_ = VK_NULL_HANDLE;  //!< picture: clear + both eyes
 	VkRenderPass overlay_pass_ = VK_NULL_HANDLE; //!< UNORM, load (only with a UNORM view)
 	OverlayTarget overlay_target_;
-	EyeOverlay *overlay_ = nullptr;
+	std::vector<EyeOverlay *> overlays_;
 	VkSampler sampler_ = VK_NULL_HANDLE;
 	VkDescriptorSetLayout eye_layout_ = VK_NULL_HANDLE;
 	VkPipelineLayout eye_pl_ = VK_NULL_HANDLE;
