@@ -1,0 +1,68 @@
+# Build output
+build/
+build-deb/
+build-ninja/
+build-*/
+dist/
+out/
+_package/
+cmake-build-*/
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeUserPresets.json
+compile_commands.json
+
+# FetchContent / deps cache
+_deps/
+third_party/**/build/
+
+# Worktrees
+.claude/worktrees/
+
+# vcpkg
+vcpkg_installed/
+
+# Prebuilt FFmpeg dev tree (Windows; downloaded locally, see README build section)
+third_party/ffmpeg-win64/
+# Full shared FFmpeg for local dev/test of network input (#93; the slim tree has no network)
+third_party/ffmpeg-win64-full/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+
+# Media test assets (large; keep out of git unless tiny samples)
+assets/media/
+*.mp4
+*.mkv
+*.mov
+
+# Android leg (Gradle)
+local.properties
+.gradle/
+android/build/
+android/.cxx/
+_android_build.log
+
+# Android signing keystores — never commit (CI uses GitHub secrets)
+*.jks
+*.keystore
+
+# Fetched by android/fetch-client-aar.sh from the pinned runtime release.
+# A binary that is already published elsewhere must not be vendored here: it would
+# drift from dxrClientRuntimeTag silently, which is the whole failure this replaces.
+android/libs/
+__pycache__/
+*.pyc
+
+# Tiny spatial-capture fixtures (#154): a few KB each, made by tools/spatial/
+!tests/fixtures/*.mov

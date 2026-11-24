@@ -1,0 +1,73 @@
+# CLAUDE.md — DisplayXR Camera
+
+The 3D camera app for DisplayXR devices (Android first). It previews in 3D,
+saves rectified, unconverged stereo photos and videos with the suggested
+convergence in metadata, and hands off to the DisplayXR Media Player and the
+DisplayXR Gallery. It replaces the vendor camera app.
+
+Design (approved 2026-11-24): `docs/DESIGN.md`. File format contract:
+`docs/FORMAT.md`. Read both before changing anything.
+
+## The rules
+
+1. **Extension wire protocol only.** The app is an OpenXR client. It never
+   links or includes runtime internals (`xrt_*`, `aux_*`, compositor, driver
+   code) and never a vendor SDK. It consumes the published DisplayXR extension
+   headers (vendored under `third_party/displayxr-openxr/`, pinned).
+   One stated exception: the convergence rule. `third_party/dxr_autoconv/`
+   holds verbatim copies of the runtime's pure C files `u_stereo_auto.{c,h}`,
+   `u_lift_autoconv.{c,h}` and what they include, with a `VENDOR.md` naming the
+   runtime commit. Never edit them here; re-vendor.
+2. **The app never opens a camera.** Every frame comes from the runtime through
+   `XR_DXR_stereo_camera`. No Camera2, no NDK camera, no CameraX in the app.
+   The runtime owns the device so eye tracking keeps working on the front pair.
+   (`tools/` probes may open the REAR pair for measurements; never the front.)
+3. **Recorded pixels are rectified and unconverged.** Convergence, focus and
+   every effect live in metadata. The preview applies them; the file does not.
+4. **Vendor neutral.** No device names, camera ids or vendor strings in app
+   code. Device facts come from the runtime (camera properties, calibration).
+5. **Landscape first; never touch rotation settings** of a device.
+
+## Layout
+
+```
+android/            Gradle app (Kotlin activity + native Vulkan renderer)
+src/                shared C++ (session, camera stream, rectify, preview, convergence, capture)
+libs/dxrmedia/      the format library: writer + reader for docs/FORMAT.md, no Android deps, host-tested
+shaders/            GLSL
+third_party/        pinned vendored code (extension headers, dxr_autoconv, stb)
+tools/              probes and scripts
+branding/           logo sources and generator
+docs/
+```
+
+The Android skeleton is adapted from `displayxr-demo-mediaplayer/android`
+(read, adapt, re-type; do not depend on that repo at build time). Keep its
+git-derived `versionCode` scheme.
+
+## Build
+
+`./gradlew :android:assembleDebug` (NDK 26.3, SDK at `~/Library/Android/sdk`).
+`libs/dxrmedia` also builds and tests on the host: `cmake -S libs/dxrmedia -B
+build-host && cmake --build build-host && ctest --test-dir build-host`.
+
+## Devices (shared hardware — read before any adb command)
+
+- Take the pad lock first and act only if it prints `took:`:
+  `~/Documents/GitHub/displayxr-installer/android-bundle/scripts/pad-lock.sh
+  take|release|status <handle> [reason]` with `ANDROID_SERIAL` set. A refused
+  take does not stop a chained command, so test the output.
+- Tablet NP02J: `ANDROID_SERIAL=327343950099`. Never uninstall or clear
+  `com.leialoft.display.config`, never install a locally built head-tracking
+  service, keep 60 Hz, write no config values, do not change rotation.
+- Anything that needs a person's face or eyes in front of the device: ask the
+  user first.
+- Uninstall or close what you launched when done.
+
+## Working rules
+
+- Branch per change; PRs are opened as drafts; nothing merges to `main`
+  without the user's per-PR go.
+- Logs: one-off lifecycle events at WARN, never per frame.
+- Agents: you were given one workstream. Stay in it; report what you did not
+  verify.

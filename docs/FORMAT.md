@@ -1,0 +1,190 @@
+# DisplayXR stereo media format, version 1
+
+What DisplayXR Camera writes, and what the media player and the gallery read.
+This file is the contract. `libs/dxrmedia` is its reference writer and reader;
+a change here needs a version bump and a round-trip test.
+
+## 0. Rules that hold for stills and video
+
+- **Pixels are rectified and unconverged.** Both views are row-aligned and
+  parallel: a point at infinity has the same x in both eyes. No horizontal
+  shift is ever baked in.
+- **Pixels are upright.** The writer rotates before encoding. EXIF orientation
+  is always 1; the MP4 rotation matrix is identity.
+- **Left is first.** Primary image, or left half, is the camera's own left eye
+  as seen from behind the camera. For a front (selfie) camera the pair is NOT
+  mirrored in the file; a viewer mirrors both eyes and swaps them if it wants a
+  mirror preview.
+- **Disparity sign and unit.** `d = x_left - x_right` of the same scene point,
+  as a fraction of ONE eye's width. Parallel rig: `d >= 0`, 0 at infinity,
+  larger = nearer. This is the media player's and the gallery's convention.
+  (The runtime's `u_stereo_auto` uses the opposite sign; convert at that
+  boundary only.)
+- **Convergence is a suggestion.** `Convergence` is the disparity `d` of the
+  scene depth the camera suggests for the screen plane. A viewer puts it there
+  by shifting the left view by `-Convergence/2` and the right view by
+  `+Convergence/2` (fractions of eye width), or ignores it.
+- Numbers are decimal strings with `.` as separator. Unknown = attribute absent
+  (never 0, never "NaN").
+
+## 1. Stills: `.jpg` with an embedded second view
+
+### 1.1 Container
+
+A baseline JPEG that any viewer shows as the LEFT view, followed by more JPEGs
+in the same file, indexed by a CIPA DC-007 Multi-Picture Format (MPF) APP2
+segment in the first image. Byte-compatible with `.mpo` readers.
+
+| MPF index | Image | Notes |
+|---|---|---|
+| 0 | left view | primary; carries EXIF (APP1), XMP (APP1), MPF index (APP2) |
+| 1 | right view | same size, same quality; carries the MPF attribute IFD (image number 2) |
+| 2 (optional) | disparity map | 8-bit greyscale JPEG, quality >= 95, see 1.4 |
+| 3, 4 (optional) | raw left, raw right | the unrectified lens images ("keep originals") |
+
+MPF index IFD: `MPFVersion` "0100", `NumberOfImages`, `MPEntry` (16 bytes per
+image: attribute, size, offset relative to the MPF header's TIFF header, two
+dependent-image entries = 0). Attributes: image 0 = `0x20020002`
+(representative, multi-view disparity, JPEG), image 1 = `0x00020002`, images
+2+ = `0x00000000` (undefined type). Extension stays `.jpg`.
+
+File name: `DXR_YYYYMMDD_HHMMSS.jpg` (videos: `.mp4`), saved under
+`DCIM/DisplayXR/`.
+
+### 1.2 EXIF (image 0)
+
+`Make`, `Model` (from `Build.MANUFACTURER` / `Build.MODEL`), `Software`
+("DisplayXR Camera <version>"), `DateTimeOriginal` + `OffsetTimeOriginal`,
+`Orientation` = 1, `ExposureTime`, `ISOSpeedRatings`, `FocalLength`,
+`FNumber`, `SubjectDistance` (m, when the lens reports focus), `PixelXDimension`
+/ `PixelYDimension` (one eye). `UserComment` = `DisplayXR stereo v1; <facing>`.
+
+### 1.3 XMP (image 0)
+
+Standard XMP packet in APP1 (`http://ns.adobe.com/xap/1.0/\0`), one
+`rdf:Description` with attributes in the namespace
+`http://ns.displayxr.org/stereo/1.0/`, prefix `dxr`. Packet stays under 64 KB
+(no extended XMP).
+
+| Attribute | Type | Meaning |
+|---|---|---|
+| `dxr:Version` | int | 1 |
+| `dxr:Layout` | string | `mpf-pair` (this section), `sbs-lr` (side-by-side export, video) |
+| `dxr:EyeWidth`, `dxr:EyeHeight` | int | pixels of one view |
+| `dxr:Rectified` | `true` / `false` | always `true` from the camera |
+| `dxr:Alignment` | string | `parallel` |
+| `dxr:Convergence` | float | suggested screen-plane disparity (section 0) |
+| `dxr:ConvergenceDistanceMm` | float | the same plane as a distance from the camera |
+| `dxr:ConvergenceSource` | string | `auto`, `tap`, `manual` |
+| `dxr:DisparityNear`, `dxr:DisparityFar` | float | robust nearest (p95) and farthest (p5) disparity of the scene |
+| `dxr:BaselineMm` | float | measured distance between the two (rectified) camera centres |
+| `dxr:FocalFrac` | float | rectified fx / eye width |
+| `dxr:FocalYFrac` | float | rectified fy / eye width |
+| `dxr:CxFrac` | float | rectified left-eye cx / eye width |
+| `dxr:CyFrac` | float | rectified left-eye cy / eye height |
+| `dxr:Facing` | string | `front`, `rear`, `external` |
+| `dxr:FocusDistanceMm` | float | lens-reported focus distance; absent on fixed-focus lenses |
+| `dxr:CaptureTimeLeftNs`, `dxr:CaptureTimeRightNs` | int | per-lens start-of-exposure, same clock; lets a reader measure sync |
+| `dxr:CalibrationSource` | string | `measured`, `factory`, `none` |
+| `dxr:Calibration` | string | JSON, section 1.5 |
+| `dxr:DisparityMapIndex` | int | MPF index of the disparity map, when present |
+| `dxr:DisparityMapNear`, `dxr:DisparityMapFar` | float | disparity `d` that pixel value 255 / 0 encodes |
+| `dxr:DisparityMapEye` | string | `left` (the map is aligned to the left view) |
+| `dxr:RawIndex` | int | MPF index of the raw left image (raw right = +1), when present |
+
+The gallery columns map directly: `baseline_mm`, `focal_frac`,
+`focal_y_frac`, `cx_frac`, `cy_frac`, `rectified`, `alignment`,
+`convergence`.
+
+### 1.4 Disparity map
+
+Aligned to the left view, any size with the view's aspect (typically 1/4
+linear). `d = Far + (v / 255) * (Near - Far)`. Value 0 with
+`dxr:DisparityMapFar` > the scene's far end never occurs; unknown pixels are
+filled by the writer (no hole value).
+
+### 1.5 Calibration JSON
+
+Everything needed to redo the rectification from the raw lens images.
+
+```json
+{
+  "raw": {
+    "size": [W, H],
+    "left":  {"fx":0,"fy":0,"cx":0,"cy":0,"model":"radtan8","coeffs":[k1,k2,p1,p2,k3,k4,k5,k6]},
+    "right": {"fx":0,"fy":0,"cx":0,"cy":0,"model":"radtan8","coeffs":[...]},
+    "R_right_from_left": [9 numbers, row-major],
+    "T_right_from_left_mm": [x, y, z]
+  },
+  "rectified": {
+    "size": [W, H],
+    "K": {"fx":0,"fy":0,"cx_left":0,"cx_right":0,"cy":0},
+    "R_left": [9 numbers],
+    "R_right": [9 numbers]
+  },
+  "source": "measured | factory",
+  "source_id": "free text: record timestamp or factory block hash"
+}
+```
+
+`raw` intrinsics are stated at `raw.size` in the orientation of the stored raw
+images (when present) or of the lens streams the capture used. `model` is one
+of `none`, `radtan5`, `radtan8`, `kb4` (OpenXR `XR_DXR_stereo_camera` names).
+`x_right = R * x_left + T`.
+
+## 2. Side-by-side still (export)
+
+One JPEG, left | right, full width each, same EXIF and XMP as section 1 with
+`dxr:Layout="sbs-lr"`. No MPF. File name ends `_sbs.jpg`.
+
+## 3. Video: side-by-side HEVC in MP4
+
+### 3.1 Tracks
+
+| Track | Content |
+|---|---|
+| video | HEVC (`hvc1`), full side-by-side, left | right, each eye full resolution; 30 fps; BT.709 limited range |
+| audio | AAC-LC, 48 kHz, stereo (mono source duplicated) |
+| metadata | timed metadata, MIME `application/x-displayxr-stereo`, one sample per video frame, same timestamps |
+
+File name ends `_sbs.mp4` so name-based detectors recognise the layout.
+
+### 3.2 Static metadata
+
+A top-level `uuid` box with the XMP UUID
+(`BE7ACFCB-97A9-42E8-9C71-999491E3AFAC`) holding the same XMP packet as a
+still (section 1.3), `dxr:Layout="sbs-lr"`, with `dxr:Convergence` = the
+median of the clip. Written after `moov`; the writer may patch it in after the
+muxer closes the file.
+
+The video sample entry SHOULD carry an `st3d` box (stereo_mode 2, left-right)
+so other players recognise the packing. A file without it is still valid.
+
+### 3.3 Timed metadata sample (version 1, 32 bytes, little-endian)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u8 | version = 1 |
+| 1 | u8 | convergence source: 0 auto, 1 tap, 2 manual |
+| 2 | u16 | flags: bit 0 = convergence valid, bit 1 = focus valid, bit 2 = scene cut at this frame |
+| 4 | f32 | Convergence (section 0) |
+| 8 | f32 | ConvergenceDistanceMm |
+| 12 | f32 | DisparityNear |
+| 16 | f32 | DisparityFar |
+| 20 | f32 | FocusDistanceMm |
+| 24 | f32 | exposure time, ms |
+| 28 | u16 | ISO |
+| 30 | i16 | right-minus-left capture time, microseconds, saturated |
+
+A reader accepts samples longer than 32 bytes (later versions append). The
+values are the FILTERED convergence the preview showed, so playback is as
+smooth as the viewfinder was.
+
+## 4. Reader rules
+
+- No XMP `dxr:Version`: not our file; fall back to the reader's own detection.
+- `dxr:Version` greater than known: read the attributes you know.
+- Convergence absent: measure it (the player's and the gallery's
+  auto-convergence).
+- A reader never trusts `dxr:BaselineMm` from another field; it is the only
+  source of metric scale.
