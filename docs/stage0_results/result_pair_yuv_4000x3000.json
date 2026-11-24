@@ -1,0 +1,149 @@
+{
+  "test": "pair",
+  "fmt": "yuv",
+  "w": 4000,
+  "h": 3000,
+  "supported_query": true,
+  "configure_ms": 120.503958,
+  "warmup_images": 54,
+  "ok": true,
+  "capture_failures": 0,
+  "stats": {
+    "lens_L_images": {
+      "frames": 273,
+      "fps": 27.38,
+      "interval_ms_mean": 36.519,
+      "interval_ms_std": 9.962,
+      "interval_ms_max": 100.674,
+      "interval_ms_min": 33.558,
+      "interval_abs_dev_ms_p95": 33.783,
+      "long_intervals_gt_1_5x": 23
+    },
+    "lens_R_images": {
+      "frames": 274,
+      "fps": 27.39,
+      "interval_ms_mean": 36.508,
+      "interval_ms_std": 9.945,
+      "interval_ms_max": 100.674,
+      "interval_ms_min": 33.558,
+      "interval_abs_dev_ms_p95": 33.783,
+      "long_intervals_gt_1_5x": 23
+    },
+    "pairs_within_5ms": 273,
+    "pair_rate_fps": 27.48,
+    "image_ts_L_minus_R_ms": {
+      "n": 273,
+      "median": 0,
+      "p95": 0,
+      "max": 0,
+      "min": 0,
+      "mean": 0
+    },
+    "results": 274,
+    "results_with_both_physical": 274,
+    "phys_SOE_L_minus_R_ms": {
+      "n": 274,
+      "median": 0,
+      "p95": 17.227,
+      "max": 50.785,
+      "min": -49.889,
+      "mean": -2.995
+    },
+    "phys_SOE_abs_ms": {
+      "n": 274,
+      "median": 16.331,
+      "p95": 17.227,
+      "max": 50.785,
+      "min": 0,
+      "mean": 9.653
+    },
+    "phys_L_intervals": {
+      "frames": 274,
+      "fps": 27.39,
+      "interval_ms_mean": 36.508,
+      "interval_ms_std": 13.114,
+      "interval_ms_max": 84.343,
+      "interval_ms_min": 16.331,
+      "interval_abs_dev_ms_p95": 33.783,
+      "long_intervals_gt_1_5x": 39
+    },
+    "phys_R_intervals": {
+      "frames": 274,
+      "fps": 27.39,
+      "interval_ms_mean": 36.508,
+      "interval_ms_std": 9.945,
+      "interval_ms_max": 100.674,
+      "interval_ms_min": 33.558,
+      "interval_abs_dev_ms_p95": 33.783,
+      "long_intervals_gt_1_5x": 23
+    },
+    "img_L_ts_equals_phys_L": 120,
+    "img_L_ts_equals_logical": 272,
+    "img_R_ts_equals_phys_R": 273,
+    "img_R_ts_equals_logical": 273,
+    "latency_img_L_ms": {
+      "n": 273,
+      "median": 220.78,
+      "p95": 250.83,
+      "max": 287.1,
+      "min": 164.29,
+      "mean": 219.65
+    },
+    "latency_img_R_ms": {
+      "n": 274,
+      "median": 217.4,
+      "p95": 250.7,
+      "max": 271.15,
+      "min": 167.66,
+      "mean": 218.13
+    },
+    "latency_result_ms": {
+      "n": 274,
+      "median": 191.77,
+      "p95": 228.07,
+      "max": 253.59,
+      "min": 146.08,
+      "mean": 192.58
+    },
+    "exposure_L_ms": {
+      "n": 274,
+      "median": 33.25,
+      "p95": 33.25,
+      "max": 33.25,
+      "min": 33.25,
+      "mean": 33.25
+    },
+    "exposure_R_ms": {
+      "n": 274,
+      "median": 33.25,
+      "p95": 33.25,
+      "max": 33.25,
+      "min": 33.25,
+      "mean": 33.25
+    },
+    "frame_duration_L_ms": {
+      "n": 274,
+      "median": 33.333,
+      "p95": 33.333,
+      "max": 33.333,
+      "min": 33.333,
+      "mean": 33.333
+    },
+    "iso_L": {
+      "n": 274,
+      "median": 725,
+      "p95": 725,
+      "max": 725,
+      "min": 725,
+      "mean": 725
+    },
+    "iso_R": {
+      "n": 274,
+      "median": 775,
+      "p95": 775,
+      "max": 775,
+      "min": 775,
+      "mean": 775
+    }
+  }
+}

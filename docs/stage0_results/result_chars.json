@@ -1,0 +1,45 @@
+{
+  "4": {
+    "facing": 1,
+    "hw_level": 3,
+    "physical_ids": [
+      "0",
+      "2"
+    ],
+    "active_array": "Rect(0, 0 - 4208, 3120)",
+    "min_focus_diopters": 9.090909,
+    "hyperfocal": 0.30938992,
+    "focus_calibration": 1,
+    "sync_type": 0,
+    "fps_ranges": "[15, 15], [24, 24], [15, 30], [30, 30]",
+    "phys_request_keys": [],
+    "max_regions_af": 1,
+    "timestamp_source": 1
+  },
+  "0": {
+    "facing": 1,
+    "hw_level": 3,
+    "physical_ids": [],
+    "active_array": "Rect(0, 0 - 4208, 3120)",
+    "min_focus_diopters": 9.090909,
+    "hyperfocal": 0.30938992,
+    "focus_calibration": 1,
+    "fps_ranges": "[15, 15], [24, 24], [15, 30], [30, 30]",
+    "phys_request_keys": [],
+    "max_regions_af": 1,
+    "timestamp_source": 1
+  },
+  "2": {
+    "facing": 1,
+    "hw_level": 3,
+    "physical_ids": [],
+    "active_array": "Rect(0, 0 - 4208, 3120)",
+    "min_focus_diopters": 14.285714,
+    "hyperfocal": 0.30938992,
+    "focus_calibration": 1,
+    "fps_ranges": "[15, 15], [24, 24], [15, 30], [30, 30]",
+    "phys_request_keys": [],
+    "max_regions_af": 1,
+    "timestamp_source": 1
+  }
+}

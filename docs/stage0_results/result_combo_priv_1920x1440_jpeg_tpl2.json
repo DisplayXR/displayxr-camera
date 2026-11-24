@@ -1,0 +1,180 @@
+{
+  "test": "still_combo",
+  "stream": "priv 1920x1440",
+  "still": "jpeg 4208x3120",
+  "still_template": 2,
+  "supported_query": true,
+  "configured": true,
+  "ok": true,
+  "capture_failures": 0,
+  "reps": [
+    {
+      "request_to_still_L_ms": 1032.50802,
+      "request_to_still_R_ms": 1029.832604,
+      "still_L_bytes": 2712005,
+      "still_R_bytes": 2740640,
+      "still_img_ts_match_result": true,
+      "still_L_minus_R_img_ts_ms": 0,
+      "still_phys_SOE_L_minus_R_ms": 0,
+      "stream_L_max_gap_around_still_ms": 402.69599
+    },
+    {
+      "request_to_still_L_ms": 896.151094,
+      "request_to_still_R_ms": 919.476979,
+      "still_L_bytes": 2626850,
+      "still_R_bytes": 2608364,
+      "still_img_ts_match_result": true,
+      "still_L_minus_R_img_ts_ms": 0,
+      "still_phys_SOE_L_minus_R_ms": 0,
+      "stream_L_max_gap_around_still_ms": 402.696042
+    },
+    {
+      "request_to_still_L_ms": 910.458333,
+      "request_to_still_R_ms": 908.198645,
+      "still_L_bytes": 2648951,
+      "still_R_bytes": 2588715,
+      "still_img_ts_match_result": true,
+      "still_L_minus_R_img_ts_ms": 0,
+      "still_phys_SOE_L_minus_R_ms": 0,
+      "stream_L_max_gap_around_still_ms": 402.696042
+    }
+  ],
+  "stream_stats_during_stills": {
+    "lens_L_images": {
+      "frames": 143,
+      "fps": 23.81,
+      "interval_ms_mean": 41.996,
+      "interval_ms_std": 53.669,
+      "interval_ms_max": 402.696,
+      "interval_ms_min": 9.948,
+      "interval_abs_dev_ms_p95": 23.835,
+      "long_intervals_gt_1_5x": 11
+    },
+    "lens_R_images": {
+      "frames": 146,
+      "fps": 24.27,
+      "interval_ms_mean": 41.195,
+      "interval_ms_std": 53.311,
+      "interval_ms_max": 402.696,
+      "interval_ms_min": 9.948,
+      "interval_abs_dev_ms_p95": 23.835,
+      "long_intervals_gt_1_5x": 11
+    },
+    "pairs_within_5ms": 143,
+    "pair_rate_fps": 23.98,
+    "image_ts_L_minus_R_ms": {
+      "n": 143,
+      "median": 0,
+      "p95": 0,
+      "max": 0,
+      "min": 0,
+      "mean": 0
+    },
+    "results": 146,
+    "results_with_both_physical": 146,
+    "phys_SOE_L_minus_R_ms": {
+      "n": 146,
+      "median": 0,
+      "p95": 0,
+      "max": 0,
+      "min": 0,
+      "mean": 0
+    },
+    "phys_SOE_abs_ms": {
+      "n": 146,
+      "median": 0,
+      "p95": 0,
+      "max": 0,
+      "min": 0,
+      "mean": 0
+    },
+    "phys_L_intervals": {
+      "frames": 146,
+      "fps": 24.27,
+      "interval_ms_mean": 41.195,
+      "interval_ms_std": 53.311,
+      "interval_ms_max": 402.696,
+      "interval_ms_min": 9.948,
+      "interval_abs_dev_ms_p95": 23.835,
+      "long_intervals_gt_1_5x": 11
+    },
+    "phys_R_intervals": {
+      "frames": 146,
+      "fps": 24.27,
+      "interval_ms_mean": 41.195,
+      "interval_ms_std": 53.311,
+      "interval_ms_max": 402.696,
+      "interval_ms_min": 9.948,
+      "interval_abs_dev_ms_p95": 23.835,
+      "long_intervals_gt_1_5x": 11
+    },
+    "img_L_ts_equals_phys_L": 143,
+    "img_L_ts_equals_logical": 143,
+    "img_R_ts_equals_phys_R": 146,
+    "img_R_ts_equals_logical": 146,
+    "latency_img_L_ms": {
+      "n": 143,
+      "median": 91.35,
+      "p95": 103.82,
+      "max": 108.2,
+      "min": 65.64,
+      "mean": 90.54
+    },
+    "latency_img_R_ms": {
+      "n": 146,
+      "median": 108.91,
+      "p95": 126.53,
+      "max": 137.5,
+      "min": 88.72,
+      "mean": 109.46
+    },
+    "latency_result_ms": {
+      "n": 146,
+      "median": 94.62,
+      "p95": 109.4,
+      "max": 119.79,
+      "min": 82.01,
+      "mean": 95.36
+    },
+    "exposure_L_ms": {
+      "n": 146,
+      "median": 33.25,
+      "p95": 33.25,
+      "max": 33.25,
+      "min": 33.25,
+      "mean": 33.25
+    },
+    "exposure_R_ms": {
+      "n": 146,
+      "median": 33.25,
+      "p95": 33.25,
+      "max": 33.25,
+      "min": 33.25,
+      "mean": 33.25
+    },
+    "frame_duration_L_ms": {
+      "n": 146,
+      "median": 33.333,
+      "p95": 33.333,
+      "max": 33.333,
+      "min": 33.333,
+      "mean": 33.333
+    },
+    "iso_L": {
+      "n": 146,
+      "median": 1550,
+      "p95": 1550,
+      "max": 1550,
+      "min": 1550,
+      "mean": 1550
+    },
+    "iso_R": {
+      "n": 146,
+      "median": 1550,
+      "p95": 1550,
+      "max": 1550,
+      "min": 1550,
+      "mean": 1550
+    }
+  }
+}
