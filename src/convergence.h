@@ -88,6 +88,7 @@ struct ConvStatus
 	uint32_t cuts = 0;
 	float comfort_front = 0, comfort_behind = 0, cap = 0;
 	bool comfort_from_runtime = false;
+	bool manual_clamped = false; //!< Manual focus: the focus distance's plane is outside the comfort bounds (clamped)
 };
 
 class Convergence
@@ -122,6 +123,18 @@ public:
 	hold(bool on);
 	bool
 	held() const;
+
+	/*!
+	 * Manual focus: the screen plane follows the focus distance. While on,
+	 * value() eases (first order, 95 % in 0.15 s) to @p c (file sign, eye
+	 * widths) clamped to the comfort bounds and the cap, as the rule's own
+	 * target is (ConvStatus::manual_clamped says when); the rule keeps
+	 * measuring. A Hold still wins. Off: ramps back to the rule like a cut.
+	 */
+	void
+	set_manual(bool on, float c = 0.0f);
+	bool
+	manual() const;
 
 	/*!
 	 * One probe on the two upright eyes' grids (U_STEREO_AUTO_CELLS floats,
@@ -164,6 +177,10 @@ private:
 	float held_value_ = 0.0f;
 	float last_value_ = 0.0f; //!< the last filtered value (what Hold freezes)
 	bool last_have_ = false;
+	bool manual_ = false;     //!< manual focus: the plane follows manual_target_
+	float manual_target_ = 0.0f;
+	float manual_x_ = 0.0f;   //!< the eased value shown
+	uint64_t manual_t_ = 0;
 };
 
 //! Map a convergence to the filter's 0..1 and back.

@@ -107,5 +107,53 @@ main()
 		CHECK_NEAR(cx, 0.3, 1e-5);
 		CHECK_NEAR(cy, 0.7, 1e-5);
 	}
+	std::printf("v8: the stream's size, exposure readout, focus state\n");
+	{
+		UiSources s = base();
+		s.camera.mode.w = 1920;
+		s.camera.mode.h = 1440;
+		s.camera.result.has_exposure = true;
+		s.camera.result.exposure_ns = 33250000;
+		s.camera.result.has_iso = true;
+		s.camera.result.iso = 725;
+		UiInputs u = build_ui_inputs(s);
+		CHECK(u.capture_text == "1920 \xC3\x97 1440 per eye");
+		CHECK(u.exposure_text == "1/30 s \xC2\xB7 ISO 725");
+		CHECK(!u.can_focus); // a camera that does not focus
+		s.focus.camera_focuses = true;
+		s.focus.has_distance = true;
+		s.focus.distance_m = 0.5f;
+		u = build_ui_inputs(s);
+		CHECK(u.can_focus && u.has_focus_distance && u.focus_m == 0.5f);
+		// Another app holds the controls: focus unavailable, said so.
+		s.focus.held_elsewhere = true;
+		u = build_ui_inputs(s);
+		CHECK(!u.can_focus && u.focus_held_elsewhere && !u.has_focus_distance);
+		// Manual focus: the reticle shows the focus distance.
+		s.focus.held_elsewhere = false;
+		s.focus.mode = FocusMode::Manual;
+		s.conv.mode = ConvMode::Tap;
+		s.conv.screen_d = 0.05f;
+		u = build_ui_inputs(s);
+		CHECK_NEAR(u.reticle.distance_m, 0.5, 1e-6);
+		// EV range from the camera's capabilities.
+		s.camera.caps.controls = 0x8;
+		s.camera.caps.ev_min = -2;
+		s.camera.caps.ev_max = 2;
+		s.camera.caps.ev_step = 1.0f / 3;
+		u = build_ui_inputs(s);
+		CHECK(u.has_ev && u.ev_min == -2 && u.ev_max == 2);
+		// An UNCALIBRATED lens: no lens distance (relative slider); the reticle
+		// keeps the stereo distance (that one is metric).
+		s.focus.relative = true;
+		u = build_ui_inputs(s);
+		CHECK(u.focus_relative && !u.has_focus_distance);
+		// Manual plane clamped by the comfort bounds: said in the UI state.
+		s.focus.relative = false;
+		s.conv.manual_clamped = true;
+		CHECK(build_ui_inputs(s).plane_clamped);
+		s.focus.mode = FocusMode::Linked;
+		CHECK(!build_ui_inputs(s).plane_clamped);
+	}
 	return CHECK_DONE();
 }

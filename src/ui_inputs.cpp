@@ -7,6 +7,8 @@
 
 #include "ui_inputs.h"
 
+#include "depth_math.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -48,13 +50,27 @@ build_ui_inputs(const UiSources &s)
 	const CameraStats &cs = s.camera;
 	const ConvStatus &cv = s.conv;
 	u.camera_name = cs.facing == Facing::Front ? "Front camera" : "Rear camera";
-	if (cs.camera.eye_w > 0) {
+	// The size the stream runs at (its mode, spec v8), else the camera's own.
+	const uint32_t sw = cs.mode.w > 0 ? cs.mode.w : cs.camera.eye_w;
+	const uint32_t sh = cs.mode.w > 0 ? cs.mode.h : cs.camera.eye_h;
+	if (sw > 0) {
 		char b[64];
-		std::snprintf(b, sizeof(b), "%u \xC3\x97 %u per eye", cs.camera.eye_w, cs.camera.eye_h);
+		std::snprintf(b, sizeof(b), "%u \xC3\x97 %u per eye", sw, sh);
 		u.capture_text = b;
 	}
+	u.exposure_text = format_exposure(cs.result.has_exposure ? cs.result.exposure_ns : 0,
+	                                  cs.result.has_iso ? cs.result.iso : 0);
 	u.viewer_tracked = s.viewer_tracked;
-	u.can_focus = false;
+	u.focus_held_elsewhere = s.focus.camera_focuses && s.focus.held_elsewhere;
+	u.can_focus = s.focus.camera_focuses && !s.focus.held_elsewhere;
+	u.focus_mode = s.focus.mode;
+	u.focus_relative = s.focus.relative;
+	u.has_focus_distance = u.can_focus && s.focus.has_distance && !s.focus.relative;
+	u.focus_m = s.focus.distance_m;
+	u.plane_clamped = s.focus.mode == FocusMode::Manual && cv.manual_clamped;
+	u.has_ev = cs.caps.has_ev();
+	u.ev_min = cs.caps.ev_min;
+	u.ev_max = cs.caps.ev_max;
 	switch (cs.phase) {
 	case CameraPhase::Streaming: u.camera_status = UiCameraStatus::Live; break;
 	case CameraPhase::Starting:
@@ -90,6 +106,10 @@ build_ui_inputs(const UiSources &s)
 		u.reticle.x = clamp01(u.reticle.x);
 		u.reticle.y = clamp01(u.reticle.y);
 		u.reticle.distance_m = cv.mode == ConvMode::Tap ? distance_of(cv.screen_d) : 0.0f;
+		if (u.can_focus && u.focus_mode == FocusMode::Manual && u.has_focus_distance) {
+			// Manual focus: the plane follows the focus, the label says where it is.
+			u.reticle.distance_m = std::isfinite(u.focus_m) ? u.focus_m : 0.0f;
+		}
 		u.reticle.serial = s.reticle_serial;
 	}
 
@@ -108,11 +128,9 @@ build_ui_inputs(const UiSources &s)
 		const float budget = front + (behind < 1.0f ? behind : 1e6f);
 		if (in_front > front * 1.05f) {
 			u.warning.kind = UiWarning::TooNear;
-			// Back off until the nearest content's disparity is c + front.
-			const float z_now = distance_of(cv.near_d);
-			if (z_now > 0 && c + front > 0) {
-				u.warning.suggest_m = z_now * cv.near_d / (c + front);
-			}
+			// Back off until the nearest content fits in front of the best plane
+			// the far end allows (depth_math.h), metres from the camera.
+			u.warning.suggest_m = step_back_distance_m(cv.near_d, cv.far_d, c, front, behind, cv.cap, cs.calib);
 			u.warning.offer_front_camera = cs.facing == Facing::Rear;
 		} else if (span > budget * 1.05f) {
 			u.warning.kind = UiWarning::TooDeep;

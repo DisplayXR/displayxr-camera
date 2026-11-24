@@ -62,6 +62,10 @@ struct ProState {
 	bool open = false;
 	FocusMode focus_mode = FocusMode::Linked;
 	float focus_m = 1.4f;          // current focus distance; INFINITY allowed
+	// The lens reports no distances (an UNCALIBRATED focus): the slider is a
+	// relative near..far control, with no distance shown and its ends labelled
+	// "Near" / "Far"; the reticle shows no distance either (distance_m 0).
+	bool focus_relative = false;
 	DepthPlaneMode depth_plane = DepthPlaneMode::FollowSubject;
 	float depth_plane_m = 1.4f;    // shown as "Held · 1.4 m" when Hold
 	float ev = 0.0f, ev_min = -3.0f, ev_max = 3.0f;

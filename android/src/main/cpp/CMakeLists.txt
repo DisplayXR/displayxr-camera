@@ -20,13 +20,13 @@ if(NOT GLSLANG)
     message(FATAL_ERROR "glslangValidator is required (the Vulkan SDK or `brew install glslang`)")
 endif()
 set(SHADER_HEADERS "")
-foreach(S fullscreen.vert preview.frag hud.vert hud.frag)
+foreach(S fullscreen.vert preview.frag rectify.frag hud.vert hud.frag)
     string(REPLACE "." "_" VN "${S}")
     set(HDR "${CMAKE_CURRENT_BINARY_DIR}/${S}.h")
     add_custom_command(
         OUTPUT ${HDR}
         COMMAND ${GLSLANG} -V --target-env vulkan1.1 ${REPO_ROOT}/shaders/${S} --vn ${VN}_data -o ${HDR}
-        DEPENDS ${REPO_ROOT}/shaders/${S}
+        DEPENDS ${REPO_ROOT}/shaders/${S} ${REPO_ROOT}/shaders/rectify_map.glsl
         COMMENT "SPIR-V: ${S}")
     list(APPEND SHADER_HEADERS ${HDR})
 endforeach()
@@ -50,15 +50,20 @@ find_package(OpenXR REQUIRED CONFIG)
 add_library(displayxr_camera SHARED
     main.cpp
     ${REPO_ROOT}/src/camera_controller.cpp
+    ${REPO_ROOT}/src/camera_modes.cpp
     ${REPO_ROOT}/src/camera_stream.cpp
     ${REPO_ROOT}/src/camui_overlay.cpp
     ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/convergence.cpp
     ${REPO_ROOT}/src/debug_hud.cpp
+    ${REPO_ROOT}/src/depth_math.cpp
+    ${REPO_ROOT}/src/focus_controller.cpp
     ${REPO_ROOT}/src/frame_layout.cpp
     ${REPO_ROOT}/src/host_intents.cpp
     ${REPO_ROOT}/src/nv12_pair_source.cpp
     ${REPO_ROOT}/src/preview_renderer.cpp
+    ${REPO_ROOT}/src/raw_pair_source.cpp
+    ${REPO_ROOT}/src/stereo_rectify.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/view_math.cpp
     ${REPO_ROOT}/src/vk_util.cpp
@@ -71,10 +76,22 @@ target_include_directories(displayxr_camera PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_BINARY_DIR}
     ${REPO_ROOT}/src
+    ${REPO_ROOT}/shaders
     ${REPO_ROOT}/third_party/stb)
 
 set_target_properties(displayxr_camera PROPERTIES LINK_FLAGS "-u ANativeActivity_onCreate")
 target_compile_options(displayxr_camera PRIVATE -Wall -Wno-unused-function)
+
+# The frame path's CPU loops (the convergence luma remap and grids, the
+# sharpness metric, the rule itself) run optimised in every build type: a
+# Debug build at -O0 measured the luma remap at ~35 ms per probe instead of a
+# few, which is not what the app costs.
+set_source_files_properties(
+    ${REPO_ROOT}/src/stereo_rectify.cpp
+    ${REPO_ROOT}/src/convergence.cpp
+    ${REPO_ROOT}/src/depth_math.cpp
+    PROPERTIES COMPILE_OPTIONS "-O2")
+target_compile_options(dxr_autoconv PRIVATE -O2)
 
 # Debug readout over the UI: ./gradlew :android:assembleDebug -PdxrcamDebugHud=1
 option(DXRCAM_DEBUG_HUD "Draw the debug readout over the UI" OFF)

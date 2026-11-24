@@ -27,8 +27,12 @@ add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/frame_layout.cpp
     ${REPO_ROOT}/src/host_intents.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp
-    ${REPO_ROOT}/src/view_math.cpp)
-target_include_directories(dxrcam_core PUBLIC ${REPO_ROOT}/src)
+    ${REPO_ROOT}/src/view_math.cpp
+    ${REPO_ROOT}/src/stereo_rectify.cpp
+    ${REPO_ROOT}/src/camera_modes.cpp
+    ${REPO_ROOT}/src/depth_math.cpp
+    ${REPO_ROOT}/src/focus_controller.cpp)
+target_include_directories(dxrcam_core PUBLIC ${REPO_ROOT}/src ${REPO_ROOT}/shaders)
 # camui's core (no graphics API) for the UiInputs -> camui::State mapping.
 set(CAMUI_VULKAN OFF CACHE BOOL "" FORCE)
 set(CAMUI_PREVIEW OFF CACHE BOOL "" FORCE)
@@ -39,8 +43,29 @@ target_link_libraries(dxrcam_core PUBLIC dxr_autoconv camui Threads::Threads)
 
 enable_testing()
 foreach(t test_convergence test_view_math test_ui_inputs test_camui_state test_camera_controller
-         test_gate test_frame_layout test_host_intents)
+         test_gate test_frame_layout test_host_intents test_rectify
+         test_camera_modes test_focus test_rate_limit)
     add_executable(${t} ${t}.cpp)
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
+
+# Cross-check against the runtime's own CPU rectifier (HOST TEST ONLY; the app
+# never links runtime code, CLAUDE.md rule 1). Off unless a runtime checkout is
+# named:  cmake -S tests -B build-host-tests -DDXRCAM_RUNTIME_DIR=/path/to/displayxr-runtime
+set(DXRCAM_RUNTIME_DIR "" CACHE PATH "displayxr-runtime checkout for the rectification oracle test (optional)")
+if(DXRCAM_RUNTIME_DIR AND EXISTS "${DXRCAM_RUNTIME_DIR}/src/xrt/auxiliary/util/u_stereo_rectify.c")
+    add_library(rectify_oracle STATIC ${DXRCAM_RUNTIME_DIR}/src/xrt/auxiliary/util/u_stereo_rectify.c)
+    target_include_directories(rectify_oracle PUBLIC
+        ${DXRCAM_RUNTIME_DIR}/src/xrt/auxiliary ${DXRCAM_RUNTIME_DIR}/src/xrt/include)
+    if(NOT MSVC)
+        target_link_libraries(rectify_oracle PUBLIC m)
+    endif()
+    add_executable(test_rectify_oracle test_rectify_oracle.cpp)
+    target_link_libraries(test_rectify_oracle dxrcam_core rectify_oracle)
+    if(EXISTS "${DXRCAM_RUNTIME_DIR}/tests/fixtures/stereo_rectify_fixtures.h")
+        target_include_directories(test_rectify_oracle PRIVATE ${DXRCAM_RUNTIME_DIR}/tests/fixtures)
+        target_compile_definitions(test_rectify_oracle PRIVATE DXRCAM_HAVE_FIXTURES=1)
+    endif()
+    add_test(NAME test_rectify_oracle COMMAND test_rectify_oracle)
+endif()

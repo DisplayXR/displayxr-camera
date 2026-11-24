@@ -51,6 +51,60 @@ vk_create_host_buffer(const VkCtx &c, VkDeviceSize size, VkBufferUsageFlags usag
 	return true;
 }
 
+bool
+vk_create_readback_buffer(const VkCtx &c, VkDeviceSize size, VkBufferUsageFlags usage, VkBufferMem *out)
+{
+	VkBufferCreateInfo bi = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+	bi.size = size;
+	bi.usage = usage;
+	bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (vkCreateBuffer(c.device, &bi, nullptr, &out->buffer) != VK_SUCCESS) {
+		return false;
+	}
+	VkMemoryRequirements req;
+	vkGetBufferMemoryRequirements(c.device, out->buffer, &req);
+	const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+	const VkMemoryPropertyFlags prefs[3] = {hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+	                                        hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+	                                        hv | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT};
+	VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	ai.allocationSize = req.size;
+	ai.memoryTypeIndex = UINT32_MAX;
+	VkMemoryPropertyFlags got = 0;
+	for (VkMemoryPropertyFlags p : prefs) {
+		ai.memoryTypeIndex = vk_find_memory_type(c.phys, req.memoryTypeBits, p);
+		if (ai.memoryTypeIndex != UINT32_MAX) {
+			got = p;
+			break;
+		}
+	}
+	if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(c.device, &ai, nullptr, &out->memory) != VK_SUCCESS) {
+		vk_destroy_buffer(c, out);
+		return false;
+	}
+	vkBindBufferMemory(c.device, out->buffer, out->memory, 0);
+	if (vkMapMemory(c.device, out->memory, 0, VK_WHOLE_SIZE, 0, &out->mapped) != VK_SUCCESS) {
+		vk_destroy_buffer(c, out);
+		return false;
+	}
+	out->size = size;
+	out->coherent = (got & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	return true;
+}
+
+void
+vk_invalidate(const VkCtx &c, const VkBufferMem &b)
+{
+	if (b.coherent || b.memory == VK_NULL_HANDLE) {
+		return;
+	}
+	VkMappedMemoryRange r = {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+	r.memory = b.memory;
+	r.offset = 0;
+	r.size = VK_WHOLE_SIZE;
+	vkInvalidateMappedMemoryRanges(c.device, 1, &r);
+}
+
 void
 vk_destroy_buffer(const VkCtx &c, VkBufferMem *b)
 {
