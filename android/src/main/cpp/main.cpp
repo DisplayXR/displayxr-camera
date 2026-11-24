@@ -881,8 +881,10 @@ run_ui(const UiInputs &inputs, const TileLayout &tl, const WinRect &wr)
 				// The held plane as a distance: Z = f B / disparity.
 				const CameraStats cs = g_camera.stats();
 				const float dpx = c * (float)(cs.calib.valid ? cs.calib.eye_w : cs.camera.eye_w);
-				g_host_ui.depth_plane_m =
-				    (cs.calib.valid && dpx > 0.5f) ? cs.calib.fx * cs.calib.baseline_mm / 1000.0f / dpx : 0.0f;
+				// Zero disparity is infinitely far (a parallel rig): camui shows "∞".
+				g_host_ui.depth_plane_m = (cs.calib.valid && dpx > 0.5f)
+				                              ? cs.calib.fx * cs.calib.baseline_mm / 1000.0f / dpx
+				                              : INFINITY;
 			}
 			LOGW("ui: depth plane %s", hold ? "HOLD" : "follow subject");
 			break;

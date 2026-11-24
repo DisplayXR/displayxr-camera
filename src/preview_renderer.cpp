@@ -289,16 +289,18 @@ PreviewRenderer::destroy()
 void
 PreviewRenderer::collect_dump()
 {
-	// The slot's fence has signalled: the read-back is complete. Copy it out and
-	// encode on a worker; the render thread never waits for a PNG.
-	std::vector<uint8_t> px((size_t)dump_w_ * dump_h_ * 4);
-	std::memcpy(px.data(), dump_buf_.mapped, px.size());
+	// The slot's fence has signalled: the read-back is complete. The worker
+	// copies and encodes straight from the mapped buffer (no 18 MB copy on the
+	// render thread); a new dump waits until it is done (dump_workers_).
+	const uint8_t *src = (const uint8_t *)dump_buf_.mapped;
 	const bool bgra = format_ == VK_FORMAT_B8G8R8A8_SRGB || format_ == VK_FORMAT_B8G8R8A8_UNORM;
 	const uint32_t w = dump_w_, h = dump_h_;
 	const std::string path = dump_path_;
 	dump_slot_ = -1;
 	dump_workers_++;
-	std::thread([this, px = std::move(px), w, h, path, bgra]() mutable {
+	std::thread([this, src, w, h, path, bgra]() {
+		std::vector<uint8_t> px((size_t)w * h * 4);
+		std::memcpy(px.data(), src, px.size());
 		for (size_t i = 0; i < px.size(); i += 4) {
 			if (bgra) {
 				std::swap(px[i], px[i + 2]);
@@ -485,7 +487,7 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 	}
 
 	// Debug dump: read the composed tiles back; collected when this slot comes round.
-	if (dump_path != nullptr && dump_slot_ < 0) {
+	if (dump_path != nullptr && dump_slot_ < 0 && dump_workers_.load() == 0) {
 		const uint32_t w = std::min(image_w, tiles.tile_w * std::max(1u, std::min(views, tiles.cols)));
 		const uint32_t h = std::min(image_h, tiles.tile_h * std::max(1u, tiles.rows));
 		const VkDeviceSize need = (VkDeviceSize)w * h * 4;
