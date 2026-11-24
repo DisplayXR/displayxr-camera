@@ -1,0 +1,32 @@
+{
+  "test": "still_jpeg_only",
+  "still": "jpeg 4208x3120 per lens",
+  "supported_query": true,
+  "ok": true,
+  "capture_failures": 0,
+  "reps": [
+    {
+      "images": 2,
+      "request_to_both_ms": 843.91177,
+      "FL_bytes": 3380919,
+      "FR_bytes": 3140154,
+      "L_minus_R_img_ts_ms": 0,
+      "phys_SOE_L_minus_R_ms": 0,
+      "exposure_L_ms": 8.333333
+    },
+    {
+      "images": 2,
+      "request_to_both_ms": 451.960104,
+      "FL_bytes": 2393747,
+      "FR_bytes": 2339521,
+      "L_minus_R_img_ts_ms": 0
+    },
+    {
+      "images": 2,
+      "request_to_both_ms": 490.786719,
+      "FL_bytes": 2399111,
+      "FR_bytes": 2338092,
+      "L_minus_R_img_ts_ms": 0
+    }
+  ]
+}

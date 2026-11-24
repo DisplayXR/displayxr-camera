@@ -1,0 +1,116 @@
+{
+  "test": "encode",
+  "w": 3840,
+  "h": 1080,
+  "bitrate": 40000000,
+  "frames": 300,
+  "paced": true,
+  "hevc_encoders": [
+    {
+      "name": "c2.qti.hevc.encoder",
+      "hw": true,
+      "vendor": true,
+      "size_supported": true,
+      "size_rate_30_supported": true,
+      "fps_range_for_size": "[1.0, 240.0]",
+      "achievable_fps_for_size": "[42.0, 65.5]",
+      "widths": "[96, 8192]",
+      "heights": "[96, 8192]",
+      "bitrate_range": "[1, 160000000]",
+      "max_instances": 16
+    },
+    {
+      "name": "OMX.qcom.video.encoder.hevc",
+      "hw": true,
+      "vendor": true,
+      "size_supported": true,
+      "size_rate_30_supported": true,
+      "fps_range_for_size": "[1.0, 240.0]",
+      "achievable_fps_for_size": "[42.0, 65.5]",
+      "widths": "[96, 8192]",
+      "heights": "[96, 8192]",
+      "bitrate_range": "[1, 160000000]",
+      "max_instances": 16
+    },
+    {
+      "name": "c2.qti.hevc.encoder.cq",
+      "hw": true,
+      "vendor": true,
+      "size_supported": false,
+      "size_rate_30_supported": false,
+      "widths": "[128, 512]",
+      "heights": "[128, 512]",
+      "bitrate_range": "[1, 160000000]",
+      "max_instances": 16
+    },
+    {
+      "name": "OMX.qcom.video.encoder.hevc.cq",
+      "hw": true,
+      "vendor": true,
+      "size_supported": false,
+      "size_rate_30_supported": false,
+      "widths": "[128, 512]",
+      "heights": "[128, 512]",
+      "bitrate_range": "[1, 160000000]",
+      "max_instances": 16
+    },
+    {
+      "name": "c2.qti.hevc.encoder.hdr",
+      "hw": true,
+      "vendor": true,
+      "size_supported": true,
+      "size_rate_30_supported": true,
+      "fps_range_for_size": "[1.0, 60.0]",
+      "achievable_fps_for_size": "[42.0, 65.5]",
+      "widths": "[128, 4096]",
+      "heights": "[128, 2176]",
+      "bitrate_range": "[1, 160000000]",
+      "max_instances": 16
+    },
+    {
+      "name": "c2.android.hevc.encoder",
+      "hw": false,
+      "vendor": false,
+      "size_supported": false,
+      "size_rate_30_supported": false,
+      "widths": "[2, 512]",
+      "heights": "[2, 512]",
+      "bitrate_range": "[1, 10000000]",
+      "max_instances": 32
+    }
+  ],
+  "encoder": "c2.qti.hevc.encoder",
+  "output_format_initial": "{max-bitrate=40000000, crop-right=3839, mime=video\/hevc, profile=1, bitrate=40000000, priority=0, intra-refresh-period=0, color-standard=130816, feature-secure-playback=0, color-transfer=65791, hdr10-plus-info=java.nio.HeapByteBuffer[pos=0 lim=0 cap=0], crop-bottom=1079, prepend-sps-pps-to-idr-frames=0, crop-left=0, width=3840, bitrate-mode=1, color-range=0, crop-top=0, frame-rate=30, height=1080}",
+  "ok": true,
+  "input_fps": 30.09,
+  "output_frames": 300,
+  "output_fps_over_run": 30.21,
+  "encode_latency_ms": {
+    "n": 300,
+    "median": 41.35,
+    "p95": 50.09,
+    "max": 114.95,
+    "min": 13.28,
+    "mean": 39.49
+  },
+  "swap_ms": {
+    "n": 300,
+    "median": 2.1,
+    "p95": 4.31,
+    "max": 7.98,
+    "min": 0.38,
+    "mean": 2.23
+  },
+  "output_intervals": {
+    "frames": 300,
+    "fps": 30.21,
+    "interval_ms_mean": 33.105,
+    "interval_ms_std": 6.272,
+    "interval_ms_max": 55.739,
+    "interval_ms_min": 10.326,
+    "interval_abs_dev_ms_p95": 13.291,
+    "long_intervals_gt_1_5x": 4
+  },
+  "achieved_bitrate_mbps": 49.38,
+  "dropped_frames": 0
+}
