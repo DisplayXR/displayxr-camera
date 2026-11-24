@@ -4,6 +4,7 @@
 #include "camui/camui.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -80,6 +81,7 @@ public:
 	void mark_dirty(int y0, int y1);
 	void reset();
 	int size() const { return size_; }
+	int used_rows() const { return std::min(size_, shelf_y_ + shelf_h_ + 1); }
 	AtlasView view() const;
 	void clear_dirty() { dirty_y0_ = dirty_y1_ = 0; }
 	uint64_t generation() const { return generation_; }
@@ -125,11 +127,17 @@ public:
 	float ascent(float size) const;
 	void set_scale(float s) { scale_ = s > 0 ? s : 1.0f; }
 
+	// glyph == kGlyphEnd marks the run's total advance; kGlyphMissing a
+	// character no bundled font has (drawn as the fallback mark, see icons.cpp).
+	static constexpr int kGlyphEnd = -1, kGlyphMissing = -2;
 	struct Placed {
 		int font;
 		int glyph;
 		float x;  // pen x, dp, relative to the run start
 	};
+	// The longest prefix of `utf8` that fits `max_w` dp, ending in "…" when
+	// cut; "" when not even the ellipsis fits.
+	std::string ellipsize(const std::string &utf8, const TextStyle &st, float max_w) const;
 	void shape(const std::string &utf8, const TextStyle &st, std::vector<Placed> *out) const;
 	int pick(float size, int weight) const;
 
@@ -166,7 +174,7 @@ private:
 // ─── Icons (vector strokes from the mock-ups' SVG, rasterized to the atlas) ─
 
 enum class Icon {
-	Sliders, Flip, Close, Warning, Lock, Pause, Play, Back, Trash, Player, Upload, Count
+	Sliders, Flip, Close, Warning, Lock, Pause, Play, Back, Trash, Player, Upload, Missing, Count
 };
 
 class Icons {
@@ -187,13 +195,22 @@ private:
 
 // ─── Painter: dp -> pixel prims, plus the hit list ─────────────────────────
 
-enum class HitKind { Button, Slider, Absorb };
+enum class HitKind { Button, Slider, Absorb, Scroll };
 
 struct Hit {
 	int id = 0;
 	HitKind kind = HitKind::Button;
-	Rect r;              // pixels, enlarged to the 44 dp minimum
+	Rect r;                // pixels, the touch target (enlarged to 44 dp, clipped)
+	Rect raw;              // pixels, the control as drawn
 	float x0 = 0, x1 = 0;  // slider track, pixels
+	bool in_scroll = false;  // inside the pro panel's scrolling content
+	bool clipped = false;    // partly scrolled out of view
+};
+
+struct TextRunRec {
+	int owner;   // control id the text labels; 0 chrome; -1 picture overlay
+	Rect rect;   // pixels (line box, clipped)
+	std::string text;
 };
 
 class Painter {
@@ -204,7 +221,14 @@ public:
 	float alpha = 1.0f;          // multiplies every colour
 	float ox = 0, oy = 0;        // dp offset added to every position
 	bool atlas_full = false;
+	bool dry = false;            // measure only: draws and registers nothing
+	int owner = 0;               // owner tag of the text drawn next (TextRunRec)
+	bool in_scroll = false;      // hits registered now are inside a scroll view
 	static float text_gamma_light, text_gamma_dark;
+
+	// Clip everything drawn (and every hit) to `r` dp until clip_off().
+	void clip(Rect r);
+	void clip_off() { clip_on_ = false; }
 
 	void rrect(Rect r, float radius, Color fill, Color stroke = tok::clear, float stroke_w = 0);
 	void rrect4(Rect r, const float radii[4], Color fill, Color stroke, float stroke_w, const Rect *clip = nullptr);
@@ -220,10 +244,16 @@ public:
 	void hit(int id, Rect r_dp, HitKind kind = HitKind::Button, float tx0 = 0, float tx1 = 0);
 	void absorb(Rect r_dp) { hit(-2, r_dp, HitKind::Absorb); }
 	std::vector<Hit> hits;
+	std::vector<TextRunRec> runs;
 
 	Text &txt() { return text_; }
 
 private:
+	bool clip_quad(float q[4], float uv[4]) const;  // false when fully clipped
+	void emit(Prim p);                               // clip + dry, then push
+	void mask(float qx, float qy, const AtlasRect &r, Color c, float alpha, float gamma = 0.0f);
+	bool clip_on_ = false;
+	Rect clip_px_;
 	float px(float dp) const { return dp * s_; }
 	float snap(float dp) const { return std::round(dp * s_); }
 	DrawList &dl_;

@@ -59,6 +59,18 @@ const std::vector<std::vector<Element>> &icon_sources()
 		 {Element::Path, "M10 9.5v5l4.5-2.5-4.5-2.5Z", 0, 0, 0, 0, 0, 2, true}},
 		// Upload (post to gallery) — stroke 2.2
 		{{Element::Path, "M12 15V4M8 8l4-4 4 4M5 13v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5", 0, 0, 0, 0, 0, 2.2f, false}},
+		// Missing: the fallback mark for a character no bundled font has — a
+		// dotted circle (the typographic placeholder for an unrenderable
+		// character, cf. U+25CC), drawn by us so it never depends on the
+		// system's fonts. Not a box, not "?".
+		{{Element::CircleEl, nullptr, 12.0f, 4.5f, 0, 0, 1.7f, 0, true},
+		 {Element::CircleEl, nullptr, 17.3f, 6.7f, 0, 0, 1.7f, 0, true},
+		 {Element::CircleEl, nullptr, 19.5f, 12.0f, 0, 0, 1.7f, 0, true},
+		 {Element::CircleEl, nullptr, 17.3f, 17.3f, 0, 0, 1.7f, 0, true},
+		 {Element::CircleEl, nullptr, 12.0f, 19.5f, 0, 0, 1.7f, 0, true},
+		 {Element::CircleEl, nullptr, 6.7f, 17.3f, 0, 0, 1.7f, 0, true},
+		 {Element::CircleEl, nullptr, 4.5f, 12.0f, 0, 0, 1.7f, 0, true},
+		 {Element::CircleEl, nullptr, 6.7f, 6.7f, 0, 0, 1.7f, 0, true}},
 	};
 	return src;
 }

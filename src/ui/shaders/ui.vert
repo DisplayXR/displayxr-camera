@@ -9,7 +9,9 @@ layout(location = 5) in vec4 i_params;
 layout(location = 6) in vec4 i_uv;
 
 layout(push_constant) uniform PC {
-	vec2 size;  // UI surface size in pixels (DrawList width, height)
+	vec2 size;          // UI surface size in pixels (DrawList width, height)
+	uint target_srgb;   // (used by the fragment stage)
+	uint image_srgb;
 } pc;
 
 layout(location = 0) out vec2 v_px;
@@ -22,7 +24,11 @@ layout(location = 6) flat out vec4 v_params;
 
 void main()
 {
-	vec2 corner = vec2(float(gl_VertexIndex & 1), float((gl_VertexIndex >> 1) & 1));
+	// two triangles per instance (a list, not a strip: no primitive restart
+	// state, which Metal cannot disable)
+	const int idx[6] = int[6](0, 1, 2, 2, 1, 3);
+	int v = idx[gl_VertexIndex % 6];
+	vec2 corner = vec2(float(v & 1), float((v >> 1) & 1));
 	vec2 px = mix(i_quad.xy, i_quad.zw, corner);
 	v_px = px;
 	v_uv = mix(i_uv.xy, i_uv.zw, corner);

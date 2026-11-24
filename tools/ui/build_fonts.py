@@ -13,10 +13,11 @@ table) renders it the way a browser renders `font-feature-settings: 'tnum'`:
     glyph, so figures never jitter as values change; the proportional
     originals stay reachable at private-use code points (see pua_for), for
     text a browser would shape without 'tnum' (inside <button>);
-  * GPOS pair kerning (the 'kern' feature) is flattened into a format-0
-    'kern' table for every pair of glyphs in the subset.
+  * GPOS pair kerning (the 'kern' feature) is flattened into a private
+    'dxKp' table for every pair of base glyphs, with a 'dxKb' table linking
+    each accented letter to its base (see the comment in build()).
 
-GSUB and GPOS are then dropped. Optical size follows CSS
+GSUB, GPOS and GDEF are then dropped. Optical size follows CSS
 `font-optical-sizing: auto` (opsz = font size in px, clamped to 14..32), so
 each UI text size gets the cut a browser would pick.
 
@@ -24,7 +25,9 @@ Needs fontTools (pip install fonttools). Run from anywhere:
   python3 tools/ui/build_fonts.py
 """
 import os
+import struct
 import sys
+import unicodedata
 
 from fontTools.ttLib import TTFont, newTable
 from fontTools.ttLib.tables._k_e_r_n import KernTable_format_0
@@ -47,9 +50,32 @@ INSTANCES = [
 UNICODES = (
     list(range(0x20, 0x7F))
     + list(range(0xA0, 0x100))
+    + list(range(0x100, 0x250))    # Latin Extended-A and -B
+    + list(range(0x370, 0x400))    # Greek and Coptic
+    + list(range(0x400, 0x530))    # Cyrillic + Supplement
+    + list(range(0x1E00, 0x1F00))  # Latin Extended Additional (Vietnamese)
     + [0x2212, 0x221E, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D,
        0x2026, 0x2022, 0x2009, 0x202F, 0x2190, 0x2192]
 )
+
+
+# Letters with no canonical decomposition that still kern like a base letter.
+EXTRA_BASE = {0x0141: 0x4C, 0x0142: 0x6C, 0x0110: 0x44, 0x0111: 0x64, 0x00D8: 0x4F, 0x00F8: 0x6F,
+              0x0126: 0x48, 0x0127: 0x68, 0x0166: 0x54, 0x0167: 0x74, 0x0131: 0x69}
+
+
+def base_of(cp):
+    """The letter `cp` is built on (canonical decomposition, recursively)."""
+    seen = 0
+    while seen < 4:
+        seen += 1
+        if cp in EXTRA_BASE:
+            return EXTRA_BASE[cp]
+        d = unicodedata.decomposition(chr(cp))
+        if not d or d.startswith("<"):
+            return cp
+        cp = int(d.split()[0], 16)
+    return cp
 
 
 def lookups_for_feature(table, tag):
@@ -161,29 +187,47 @@ def build(wght, opsz):
     sub.subset(font)
 
     frozen = freeze_tnum(font)
-    cmap_glyphs = sorted(set(font.getBestCmap().values()))
-    pairs = flatten_kerning(font, cmap_glyphs)
+    cmap = font.getBestCmap()
 
-    kern = newTable("kern")
-    kern.version = 0
-    st = KernTable_format_0()
-    st.version = 0
-    st.coverage = 1
-    st.format = 0
-    st.kernTable = pairs
-    kern.kernTables = [st]
-    if len(pairs) > 10920:
-        raise SystemExit(f"too many kern pairs for one subtable: {len(pairs)}")
-    font["kern"] = kern
-    for tag in ("GSUB", "GPOS", "GDEF"):
+    # Kerning. Accented letters kern like their base letter (Inter's own
+    # kerning classes group them that way), so pairs are flattened only among
+    # base glyphs and every other glyph carries a pointer to its base. This
+    # keeps the table small enough to include Latin Extended, Greek and
+    # Cyrillic without dropping a single pair a browser would apply.
+    base_cp = {}
+    for cp in cmap:
+        b_ = base_of(cp)
+        if b_ != cp and b_ in cmap and cmap[b_] != cmap[cp]:
+            base_cp[cp] = b_
+    base_names = sorted({cmap[cp] for cp in cmap if cp not in base_cp})
+    pairs = flatten_kerning(font, base_names)
+    base_glyph = {cmap[cp]: cmap[b_] for cp, b_ in base_cp.items()}
+
+    for tag in ("GSUB", "GPOS", "GDEF", "kern"):
         if tag in font:
             del font[tag]
 
     # Re-subset to the glyphs the cmap now reaches (drops the unused
     # proportional figures the frozen cmap no longer points at).
     sub2 = subset.Subsetter(opts)
-    sub2.populate(unicodes=sorted(font.getBestCmap().keys()))
+    sub2.populate(unicodes=sorted(cmap.keys()))
     sub2.subset(font)
+
+    # Private tables, read by src/ui/text.cpp (glyph ids after the subset):
+    #   'dxKp': uint32 count, then count x (uint16 left, uint16 right, int16
+    #           value in font units), sorted by (left, right)
+    #   'dxKb': uint32 count, then count x (uint16 glyph, uint16 base glyph),
+    #           sorted by glyph
+    gid = font.getGlyphID
+    names = set(font.getGlyphOrder())
+    kp = sorted((gid(l), gid(r), v) for (l, r), v in pairs.items() if l in names and r in names)
+    kb = sorted((gid(g), gid(b_)) for g, b_ in base_glyph.items() if g in names and b_ in names)
+    t = newTable("dxKp")
+    t.data = struct.pack(">I", len(kp)) + b"".join(struct.pack(">HHh", l, r, v) for l, r, v in kp)
+    font["dxKp"] = t
+    t = newTable("dxKb")
+    t.data = struct.pack(">I", len(kb)) + b"".join(struct.pack(">HH", g, b_) for g, b_ in kb)
+    font["dxKb"] = t
 
     os.makedirs(OUT, exist_ok=True)
     path = os.path.join(OUT, f"Inter-{wght}-{opsz}.ttf")
@@ -191,7 +235,7 @@ def build(wght, opsz):
     hhea = font["hhea"]
     print(f"{os.path.relpath(path, REPO)}: {os.path.getsize(path)} B, "
           f"{len(font.getGlyphOrder())} glyphs, {frozen} cmap->tnum, "
-          f"{len(pairs)} kern pairs, upm {font['head'].unitsPerEm}, "
+          f"{len(kp)} kern pairs + {len(kb)} base links, upm {font['head'].unitsPerEm}, "
           f"hhea {hhea.ascent}/{hhea.descent}/{hhea.lineGap}")
 
 

@@ -135,7 +135,9 @@ enum class IntentKind {
 	CameraCardAction,   // the paused / unavailable card's button
 };
 
-enum class Phase { None, Begin, Change, End };
+// Slider gestures: Begin, Change..., then End (commit) or Cancel (the touch
+// was cancelled by the system: restore `value`, the value before the drag).
+enum class Phase { None, Begin, Change, End, Cancel };
 
 struct Intent {
 	IntentKind kind;
@@ -182,6 +184,7 @@ struct AtlasView {
 	// Rows [dirty_y0, dirty_y1) changed since the last take_atlas_dirty().
 	int dirty_y0 = 0, dirty_y1 = 0;
 	uint64_t generation = 0;  // bumps when the atlas is reset (all rows dirty)
+	int used_rows = 0;        // rows [0, used_rows) hold glyphs; the rest is never sampled
 };
 
 struct DrawList {
@@ -217,6 +220,12 @@ public:
 	// thread that calls update(), or serialise.
 	void touch(const TouchEvent &e);
 
+	// Drop any gesture in progress (and queued touches) as if cancelled: a
+	// slider being dragged emits Phase::Cancel with its value from before the
+	// drag. Call on pause, focus loss and surface changes; set_viewport()
+	// calls it when the size or density changes.
+	void reset_input();
+
 	// One frame: process queued touches, advance animations to `time_s`
 	// (seconds, monotonic, any epoch), lay out and paint. Returns the frame's
 	// draw data, valid until the next update().
@@ -242,6 +251,22 @@ public:
 	int hit_test(float x, float y) const;
 	// The rect (pixels) of control `id` in the last frame, or false.
 	bool control_rect(int id, Rect *out) const;
+
+	// The last frame's layout, for tests and tools: every touch target and
+	// every text run, in pixels.
+	struct LayoutItem {
+		int id;
+		Rect drawn;       // the control as drawn
+		Rect target;      // its touch target (>= 44 dp, clipped by a scroll view)
+		bool clipped;     // partly scrolled out of view
+	};
+	struct TextItem {
+		int owner;  // the control the text labels; 0 chrome; -1 picture overlay (meter, reticle)
+		Rect rect;  // line box
+		std::string text;
+	};
+	std::vector<LayoutItem> layout_controls() const;
+	std::vector<TextItem> layout_texts() const;
 
 	struct Impl;
 

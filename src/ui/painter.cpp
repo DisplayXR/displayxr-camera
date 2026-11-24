@@ -37,7 +37,7 @@ void Painter::rrect(Rect r, float radius, Color fill, Color stroke, float stroke
 
 void Painter::rrect4(Rect r, const float radii[4], Color fill, Color stroke, float stroke_w, const Rect *clip)
 {
-	if (alpha <= 0.0f) return;
+	if (dry || alpha <= 0.0f) return;
 	Prim p{};
 	float x0 = snap(r.x + ox), y0 = snap(r.y + oy);
 	float x1 = snap(r.x + r.w + ox), y1 = snap(r.y + r.h + oy);
@@ -67,7 +67,7 @@ void Painter::rrect4(Rect r, const float radii[4], Color fill, Color stroke, flo
 	p.params[1] = (float)PrimKind::RRect;
 	p.params[2] = 1.0f;
 	p.image = kSlotAtlas;
-	dl_.prims.push_back(p);
+	emit(p);
 }
 
 void Painter::circle(float cx, float cy, float d, Color fill, Color stroke, float stroke_w)
@@ -85,9 +85,42 @@ void Painter::line_v(float x, float y0, float y1, float thickness, Color c)
 	rrect({x, y0, thickness, y1 - y0}, 0, c);
 }
 
-static void push_mask(DrawList &dl, int atlas_size, float qx, float qy, const AtlasRect &r, Color c, float alpha,
-                      float gamma = 0.0f)
+void Painter::clip(Rect r)
 {
+	clip_on_ = true;
+	clip_px_ = {std::round((r.x + ox) * s_), std::round((r.y + oy) * s_), 0, 0};
+	clip_px_.w = std::round((r.x + r.w + ox) * s_) - clip_px_.x;
+	clip_px_.h = std::round((r.y + r.h + oy) * s_) - clip_px_.y;
+}
+
+bool Painter::clip_quad(float q[4], float uv[4]) const
+{
+	float c[4] = {clip_px_.x, clip_px_.y, clip_px_.x + clip_px_.w, clip_px_.y + clip_px_.h};
+	float n[4] = {std::max(q[0], c[0]), std::max(q[1], c[1]), std::min(q[2], c[2]), std::min(q[3], c[3])};
+	if (n[2] <= n[0] || n[3] <= n[1]) return false;
+	if (uv) {  // keep the texture mapping: move uv with the cut
+		float du = (uv[2] - uv[0]) / (q[2] - q[0]), dv = (uv[3] - uv[1]) / (q[3] - q[1]);
+		float u0 = uv[0] + (n[0] - q[0]) * du, u1 = uv[0] + (n[2] - q[0]) * du;
+		float v0 = uv[1] + (n[1] - q[1]) * dv, v1 = uv[1] + (n[3] - q[1]) * dv;
+		uv[0] = u0;
+		uv[1] = v0;
+		uv[2] = u1;
+		uv[3] = v1;
+	}
+	for (int i = 0; i < 4; i++) q[i] = n[i];
+	return true;
+}
+
+void Painter::emit(Prim p)
+{
+	if (dry) return;
+	if (clip_on_ && !clip_quad(p.quad, (PrimKind)(uint32_t)p.params[1] == PrimKind::RRect ? nullptr : p.uv)) return;
+	dl_.prims.push_back(p);
+}
+
+void Painter::mask(float qx, float qy, const AtlasRect &r, Color c, float alpha, float gamma)
+{
+	int atlas_size = atlas_.size();
 	Prim p{};
 	p.quad[0] = qx;
 	p.quad[1] = qy;
@@ -104,7 +137,7 @@ static void push_mask(DrawList &dl, int atlas_size, float qx, float qy, const At
 	p.params[2] = 1.0f;
 	p.params[3] = gamma;
 	p.image = kSlotAtlas;
-	dl.prims.push_back(p);
+	emit(p);
 }
 
 float Painter::text(float x, float y, const std::string &s, const TextStyle &st, bool shadow)
@@ -113,11 +146,17 @@ float Painter::text(float x, float y, const std::string &s, const TextStyle &st,
 	text_.shape(s, st, &run);
 	if (run.empty()) return 0;
 	float advance = run.back().x;
-	if (alpha <= 0.0f) return advance;
+	if (dry || alpha <= 0.0f) return advance;
 	float px_size = st.size * s_;
 	float pen_x = (x + ox) * s_;
 	// Browser-style: the line box top and the ascent are each snapped to pixels.
 	float base_y = std::round((y + oy) * s_) + std::round(text_.ascent(st.size) * s_);
+	{
+		// Record the run's line box for the layout checks (tests, tools).
+		float q[4] = {pen_x, std::round((y + oy) * s_), pen_x + advance * s_,
+		              std::round((y + oy) * s_) + text_.line_height(st.size) * s_};
+		if (!clip_on_ || clip_quad(q, nullptr)) runs.push_back({owner, {q[0], q[1], q[2] - q[0], q[3] - q[1]}, s});
+	}
 
 	if (shadow) {
 		// CSS text-shadow: 0 1px 3px rgba(0,0,0,.8) — the run's coverage,
@@ -196,7 +235,7 @@ float Painter::text(float x, float y, const std::string &s, const TextStyle &st,
 			}
 		}
 		if (have)
-			push_mask(dl_, atlas_.size(), fx + (float)sh.ox, base_y + std::round(s_) + (float)sh.oy, sh.r,
+			mask(fx + (float)sh.ox, base_y + std::round(s_) + (float)sh.oy, sh.r,
 			          rgb(0x000000, 0.8f), alpha * (st.color.a));
 	}
 
@@ -208,6 +247,17 @@ float Painter::text(float x, float y, const std::string &s, const TextStyle &st,
 	// grows with size; calibrated on 12..34 px against the mock-ups).
 	gamma *= std::pow(12.0f / std::max(12.0f, px_size), 0.22f);
 	for (const auto &g : run) {
+		if (g.glyph == Text::kGlyphMissing) {
+			// Fallback mark: an x-height dotted circle in the text colour.
+			int box = (int)std::lround(0.6f * px_size);
+			AtlasRect r;
+			if (!icons_.get(atlas_, Icon::Missing, box, &r)) {
+				atlas_full = true;
+				return advance;
+			}
+			mask(std::round(pen_x + g.x * s_) - 1, base_y - (float)box - 1, r, st.color, alpha);
+			continue;
+		}
 		if (g.glyph < 0) continue;
 		float gx = pen_x + g.x * s_;
 		float fx = std::floor(gx);
@@ -222,26 +272,26 @@ float Painter::text(float x, float y, const std::string &s, const TextStyle &st,
 			return advance;
 		}
 		if (gl.empty) continue;
-		push_mask(dl_, atlas_.size(), fx + (float)gl.ox, base_y + (float)gl.oy, gl.r, st.color, alpha, gamma);
+		mask(fx + (float)gl.ox, base_y + (float)gl.oy, gl.r, st.color, alpha, gamma);
 	}
 	return advance;
 }
 
 void Painter::icon(Icon id, float x, float y, float size, Color c)
 {
-	if (alpha <= 0.0f) return;
+	if (dry || alpha <= 0.0f) return;
 	int px = (int)std::lround(size * s_);
 	AtlasRect r;
 	if (!icons_.get(atlas_, id, px, &r)) {
 		atlas_full = true;
 		return;
 	}
-	push_mask(dl_, atlas_.size(), snap(x + ox) - 1, snap(y + oy) - 1, r, c, alpha);
+	mask(snap(x + ox) - 1, snap(y + oy) - 1, r, c, alpha);
 }
 
 void Painter::image(uint32_t slot, Rect r, float radius, float aspect)
 {
-	if (alpha <= 0.0f) return;
+	if (dry || alpha <= 0.0f) return;
 	Prim p{};
 	float x0 = snap(r.x + ox), y0 = snap(r.y + oy), x1 = snap(r.x + r.w + ox), y1 = snap(r.y + r.h + oy);
 	p.shape[0] = x0;
@@ -270,7 +320,7 @@ void Painter::image(uint32_t slot, Rect r, float radius, float aspect)
 	p.params[1] = (float)PrimKind::Image;
 	p.params[2] = 1.0f;
 	p.image = slot;
-	dl_.prims.push_back(p);
+	emit(p);
 }
 
 Prim make_image_prim(uint32_t slot, float x0, float y0, float x1, float y1, float aspect)
@@ -304,8 +354,11 @@ Prim make_image_prim(uint32_t slot, float x0, float y0, float x1, float y1, floa
 
 void Painter::hit(int id, Rect r, HitKind kind, float tx0, float tx1)
 {
-	Rect px{(r.x + ox) * s_, (r.y + oy) * s_, r.w * s_, r.h * s_};
-	if (kind != HitKind::Absorb) {
+	if (dry) return;
+	Rect raw{(r.x + ox) * s_, (r.y + oy) * s_, r.w * s_, r.h * s_};
+	Rect px = raw;
+	bool clipped = false;
+	if (kind == HitKind::Button || kind == HitKind::Slider) {
 		float min = 44.0f * s_;
 		if (px.w < min) {
 			px.x -= (min - px.w) * 0.5f;
@@ -316,12 +369,28 @@ void Painter::hit(int id, Rect r, HitKind kind, float tx0, float tx1)
 			px.h = min;
 		}
 	}
+	if (clip_on_) {
+		// Inside a scroll view only the visible part of a control is a target.
+		auto cut = [&](Rect &q) {
+			float x0 = std::max(q.x, clip_px_.x), y0 = std::max(q.y, clip_px_.y);
+			float x1 = std::min(q.x + q.w, clip_px_.x + clip_px_.w), y1 = std::min(q.y + q.h, clip_px_.y + clip_px_.h);
+			q = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+		};
+		Rect before = raw;
+		cut(px);
+		cut(raw);
+		if (px.w <= 0 || px.h <= 0) return;
+		clipped = raw.w < before.w - 0.5f || raw.h < before.h - 0.5f;
+	}
 	Hit h;
 	h.id = id;
 	h.kind = kind;
 	h.r = px;
+	h.raw = raw;
 	h.x0 = (tx0 + ox) * s_;
 	h.x1 = (tx1 + ox) * s_;
+	h.in_scroll = in_scroll;
+	h.clipped = clipped;
 	hits.push_back(h);
 }
 

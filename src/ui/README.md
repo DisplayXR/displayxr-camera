@@ -68,9 +68,13 @@ camui::VkRenderer ui_vk;
 camui::VkRenderer::Config cfg;
 cfg.physical_device = phys; cfg.device = dev;
 cfg.render_pass = pass; cfg.subpass = 0;
+cfg.color_attachment_count = 1;       // of that subpass; the UI writes attachment 0
+cfg.samples = VK_SAMPLE_COUNT_1_BIT;  // the subpass's sample count
+cfg.target_srgb = false;              // true only if attachment 0's VIEW is *_SRGB (see below)
 cfg.frames_in_flight = 2;            // frame_slot in [0, 2)
 ui_vk.init(cfg);                      // false: log once at WARN and run without UI
-ui_vk.set_image(camui::kSlotThumbnail, last_capture_view);  // when the thumbnail changes
+ui_vk.set_image(camui::kSlotThumbnail, last_capture_view,  // when the thumbnail changes
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, /*srgb_view=*/false);
 ```
 
 `State` (see `camui.h` for every field): screen, mode, recording state +
@@ -86,8 +90,11 @@ Intents (`IntentKind`): `Shutter`, `PhotoWhileRecording`, `PauseResume`,
 `SetDepthGuide`, `TapPicture`, `DoubleTapPicture`, `OpenReview`, `Back`,
 `Toggle2D`, `Delete`, `OpenInPlayer`, `PostToGallery`, `SetBlur`,
 `SetReviewDepthPlane`, `Scrub`, `WarningAction`, `CameraCardAction`.
-Slider intents carry `phase` (`Begin`/`Change`/`End`): preview on `Change`,
-commit on `End`. Units: focus in metres (`INFINITY` at the end), exposure in
+Slider intents carry `phase` (`Begin`/`Change`/`End`/`Cancel`): preview on
+`Change`, commit on `End`; on `Cancel` (the system cancelled the touch, or the
+host called `reset_input()`) restore the intent's `value`, which is the value
+from before the drag — and a focus drag that had switched the mode to Manual
+is followed by `SetFocusMode` back to the original mode. Units: focus in metres (`INFINITY` at the end), exposure in
 EV, the review sliders 0..1; `focus_to_slider` / `slider_to_focus` /
 `format_distance` / `format_ev` / `format_clock` are public so the host and UI
 agree.
@@ -101,12 +108,26 @@ Rules the host can rely on:
 - `TapPicture` fires on release; a second tap within 300 ms and 48 dp fires
   `DoubleTapPicture` instead (so the host sees tap then double tap; double
   tap = automatic overrides the tap's target). Taps longer than 500 ms or
-  moving more than 8 dp are not taps.
-- One pointer drives the UI; further fingers are ignored until it lifts.
+  moving more than 8 dp are not taps. A clock that went backwards between
+  two taps counts as "long ago": no double tap.
+- One pointer drives the UI. A second finger going down cancels the first
+  finger's pending tap or button press (a pinch never focuses); a slider drag
+  carries on. A `Cancel` naming any pointer ends the gesture (Android's
+  ACTION_CANCEL is gesture-wide).
+- Stale gestures cannot block input: a `Down` from the tracked pointer id
+  (its `Up` was lost) or from any pointer after the tracked one has been
+  silent for 2 s starts a fresh gesture; `update()` drops a gesture silent
+  for 30 s; `reset_input()` drops one at once (call it on pause and focus
+  loss; `set_viewport()` calls it on every size or density change).
+- Inside the pro panel, a vertical drag that starts anywhere but on a slider
+  scrolls the content (when it is taller than the panel) and cancels the
+  press it started on.
 - Pressing a control and sliding off it cancels the press. Sliders jump to
   the touch and drag; a switch row is tappable along its whole width.
-- Every touch target is at least 44 dp (enforced in `Painter::hit`, asserted
-  by the tests for every control of every scene at 1x and 2x).
+- Every touch target is at least 44 dp and no two targets overlap: the tests
+  measure the targets the layout produced (and that each is reachable at its
+  centre) for every scene on every supported surface (see Tests). The one
+  exception is a control partly scrolled out of the pro panel's view.
 - Toggles emit the *new* value (`SetGrid 0` when the grid is on).
 - Dragging the focus slider while focus is Linked or Lock first emits
   `SetFocusMode Manual`.
@@ -138,11 +159,22 @@ vkCmdEndRenderPass(cmd);
   (Alternatively draw it once into a window-space layer swapchain at panel
   resolution, as `displayxr-demo-mediaplayer/android` does for its HUD; the
   runtime then composites it at zero disparity. Same calls, one `draw()`.)
-- **Blending happens in the target's encoding.** The mock-ups were blended in
-  sRGB-encoded space (a browser). Draw camui through a **UNORM view** of the
-  target (as mediaplayer does on its `_SRGB` HUD) so scrims and text weights
-  match the references; through an `_SRGB` view text reads thinner and scrims
-  darker.
+- **Colour encoding — exact fidelity needs a UNORM view.** camui's colours
+  are sRGB-encoded values and the mock-ups blend in sRGB-encoded space (a
+  browser). Draw through a **UNORM view** of the target; on an OpenXR
+  swapchain whose format is `_SRGB` that means creating it with
+  `XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT` and making a `_UNORM` view (what
+  mediaplayer does for its HUD). If the host can only draw into an `_SRGB`
+  view, it must set `Config::target_srgb`: without it every colour is
+  encoded twice and the whole UI washes out (measured: the rail scrim over
+  black reads (84,90,107) instead of (22,26,37)). With it, opaque colours
+  match exactly (the backend test checks the 3D chip and shutter disc), but
+  every translucent pixel — scrims, anti-aliased edges, all text — blends in
+  linear light: the 72 % rail scrim over the test scene reads (30,36,55)
+  instead of (23,26,38), so scrims look lighter and text thinner than the
+  approved renders (mean difference 1.7/255 over the whole Main frame, up to
+  66/255 on edges). A thumbnail bound through an `_SRGB` view is flagged
+  with `set_image(..., srgb_view = true)` and comes out identical either way.
 - **Touch coordinates** are pixels of the UI's own space (the size given to
   `set_viewport`). When that is the SurfaceView's size, pass MotionEvent
   coordinates as they are; when the UI is laid out at an eye tile's size,
@@ -151,19 +183,92 @@ vkCmdEndRenderPass(cmd);
   and times give the same frame (tested). Use a monotonic clock in seconds.
   `settle()` jumps animations to their end (first frame, screenshots).
 - **Thumbnail.** Bind the last capture's view to `kSlotThumbnail` and set
-  `state.thumbnail_aspect`; it is cropped to fill (object-fit: cover). The
-  view must stay valid while frames using it are in flight; call
-  `set_image` again when it changes (a fresh descriptor set is made, so the
-  in-flight frame keeps the old one).
+  `state.thumbnail_aspect`; it is cropped to fill (object-fit: cover). A new
+  binding takes effect for each frame slot at that slot's next `prepare()`
+  (its descriptor sets are updated then, never while a submission uses
+  them). Keep a replaced view alive until every frame slot has been
+  prepared once more. `set_image(slot, VK_NULL_HANDLE)` unbinds: image prims
+  for that slot are skipped, so the thumbnail's own placeholder fill shows;
+  atlas contents are never drawn in its place. For "no capture yet", set
+  `state.thumbnail_available = false` (the dim empty frame).
+- **Render-pass assumptions.** `draw()` is recorded in the `render_pass` /
+  `subpass` given at init, writes colour attachment 0 only (others get write
+  mask 0; give `color_attachment_count`), at `samples`. Changing any of
+  these (new format, MSAA, a recreated pass) needs `set_render_pass(...)`;
+  the old pipeline is destroyed once every frame slot has been prepared
+  again. `draw()` leaves its pipeline, vertex buffer, descriptor set, push
+  constants, viewport and scissor (= the target rect) bound; a host that
+  draws after it re-binds its own pipeline and re-sets viewport/scissor.
+- **Frame slots.** `prepare(cmd, slot, ...)` for slot N only after the
+  previous submission that used slot N has completed (the host's per-frame
+  fence). Everything per slot — the instance buffer, the staging rows, the
+  descriptor sets — relies on it; nothing is ever freed or reset while
+  recording.
 - **Logging.** The module does not log. `init()` / `prepare()` return false on
   failure; log that once at WARN in the host.
-- **Rotation / resize:** call `set_viewport` again. A density change drops the
-  glyph cache (re-rasterized at the new size on the next frame).
+- **Rotation / resize:** call `set_viewport` again (it resets input). A
+  density change drops the glyph cache (re-rasterized at the new size on the
+  next frame).
 - **Threading:** one thread calls `touch`/`update`/`take_intents`.
 
 The host decides what the meter and reticle show; the UI only draws them. In
 the approved Pro mock-up neither is visible while the panel is open — the
 canned `Pro` scene hides them through the state, the UI itself does not.
+
+## Layout on other surfaces
+
+The approved layout is the 1280x800 dp landscape. Elsewhere:
+
+- **Short landscape (phones).** The rail compacts in a fixed order until its
+  contents fit its height, nothing overlapping and every target >= 44 dp:
+  (0) the approved layout; (1) rail padding and gaps 24/22 -> 12; (2) the
+  thumbnail 60 -> 48 dp; (3) the pro button leaves the rail for the
+  picture's top-right corner (scrim disc); (4) the thumbnail leaves it for
+  the picture's bottom-right corner. 2400x1080 @2.625 (914x411 dp) uses
+  stage 2; 800x480 @1.5 (533x320 dp) stage 4. The meter shrinks to fit
+  (min 120 dp tall, else hidden). In-picture rail controls hide under an
+  open pro panel.
+- **Portrait (docs/UI.md "Phone").** The rail runs along the bottom edge,
+  132 dp tall, the mode switch horizontal, the same stages along its width
+  (a 411 dp-wide phone uses stage 3); the meter stays on the left of the
+  picture; the timer pill drops under the chips when they would meet; the
+  pro panel sits above the rail, as tall as its content, under the chips.
+- **Pro panel content scrolls** when taller than the panel: the header (title,
+  close) stays, the content scrolls under it with a 3 dp position bar.
+- **Warning card placement**: the first spot clear of the chips, the meter
+  (and its labels), the reticle (and its label), the timer pill and any
+  in-picture rail control, trying top centre (the mock-up), under the chips,
+  under the timer, then the bottom of the picture; at each height centred,
+  then beside the meter, then short of an in-picture thumbnail. With no
+  clear spot, the least-covering bottom position. It takes taps only within
+  its own bounds. When its title would not fit beside the button, the card
+  stacks: text over button, advice on up to two lines.
+- **Long and translated strings** end in "…" instead of running under
+  anything: chips (the name keeps at least 55 % of the row; a chip with no
+  room for a few characters is left out), the review top bar's centre group
+  (info gives way, then the date), pill and card texts, panel labels and
+  values, segment and button labels. The review bottom bar keeps a slider's
+  label and value side by side: one row [sliders][actions] when that fits,
+  else the actions take a second row, else each slider its own row.
+
+## Fonts
+
+Inter 4.1 instances at the weights and optical sizes used (8 files, 2.41 MB
+embedded in total), covering Basic Latin, Latin-1, Latin Extended-A/B and
+Extended Additional (Vietnamese), Greek and Cyrillic. Kerning is flattened
+from GPOS into a private table among base letters (31-37 k pairs per
+instance), and accented letters link to their base letter; text widths
+match Chrome within 0.05 px for Latin, Greek, Cyrillic and Vietnamese
+samples. Glyphs are rasterized lazily into one 2048x2048 R8 atlas (4 MiB CPU
++ 4 MiB GPU; only the rows in use are uploaded, by dirty band, through a
+per-slot staging buffer sized to the band — the churn test peaks at 486 KiB
+for 3 slots, where the first version allocated 4 MiB per slot).
+
+A character no bundled font has (CJK, Arabic, emoji, ...) draws as camui's
+own **fallback mark**: an x-height dotted circle (eight dots, the
+typographic placeholder of U+25CC), 0.6 em wide, in the text's colour. It is
+rasterized by camui like an icon, so it never depends on system fonts, and
+it reads as "a character we cannot show" rather than a box or a "?".
 
 ## Motion (docs/UI.md: 120–180 ms, ease-out)
 
@@ -198,6 +303,10 @@ supported).
 ```sh
 cmake -S src/ui -B build-ui -G Ninja && cmake --build build-ui
 ctest --test-dir build-ui          # or ./build-ui/camui_tests
+# under the Vulkan validation layers (Homebrew's, incl. synchronization validation):
+export DYLD_LIBRARY_PATH=/opt/homebrew/lib VK_LAYER_PATH=/opt/homebrew/share/vulkan/explicit_layer.d
+./build-ui/uipreview --validate --backend-test   # frames in flight + churn; exits 1 on any message
+./build-ui/uipreview --validate                  # every render, validated
 ./build-ui/uipreview               # -> docs/ui/native/ (needs MoltenVK / a Vulkan driver)
 ./build-ui/uipreview --only Pro --diff --out /tmp/ui
 ```
@@ -205,9 +314,11 @@ ctest --test-dir build-ui          # or ./build-ui/camui_tests
 `uipreview` renders every canned scene (`tools/scenes.cpp`: the five
 mock-ups with the mock-ups' values, plus viewer lost, camera paused /
 unavailable, front camera, front camera pro, video idle, recording paused, too
-deep, review video / 2D / no depth map) at 1280x800 @1 and 2560x1600 @2, the
-mock-up screens also at 1280x720, 1024x768 and 1920x1200 @1.5, over the
-mock-ups' own scene as the stand-in camera picture, and writes:
+deep, review video / 2D / no depth map, and long / translated strings) at
+1280x800 @1, 2560x1600 @2 and the phone surfaces 2400x1080 @2.625, 800x480 @1
+and 1080x2400 @2.625 (portrait), the mock-up screens also at 1280x720,
+1024x768 and 1920x1200 @1.5, over the mock-ups' own scene as the stand-in
+camera picture, and writes:
 
 | file | contents |
 |---|---|
@@ -215,7 +326,32 @@ mock-ups' own scene as the stand-in camera picture, and writes:
 | `contact_<Screen>_2x.png` | the same at 2560x1600, one sheet per screen (crispness) |
 | `contact_states_1x.png` | the "states not drawn" |
 | `contact_aspects.png` | the mock-up screens at 16:9, 4:3 and 16:10 @1.5 |
+| `contact_phone.png` | every scene at 2400x1080 @2.625, 800x480 @1 and 1080x2400 @2.625 |
 | `contact_motion.png` | three transitions at 0/60/120/180 ms |
+
+`--backend-test` exercises the Vulkan backend the way a host does: 3 frame
+slots in flight with no wait-idle per frame, 240 frames drawn into both eyes
+of a 2560x800 target, the thumbnail rebound every other frame (UNORM view,
+_SRGB view, unbound), density changes (atlas resets), scene changes and a
+`set_render_pass`. It fails if anything grows (descriptor sets, retired
+objects, pipelines, staging), if the two eyes differ by one pixel value, or if
+an `_SRGB` target changes an opaque colour, and prints the sRGB-vs-UNORM
+probes quoted above. With `--validate` any validation message fails it.
+
+## Tests
+
+`camui_tests` (host ctest): positions against rects measured in Chrome;
+the layout grid — every scene on 1280x800, 2560x1600, 1920x1080, 2400x1080,
+800x480 and 1080x2400 at densities 1, 1.5, 2 and 2.625 (skipping the
+combinations whose short side is under 320 dp, the supported floor) —
+asserting targets >= 44 dp, no overlapping targets, each reachable at its
+centre and on-screen, no shape or text partly off-screen, no text over a
+control it does not label, no two chrome texts overlapping; hit-testing;
+intents; sliders incl. Cancel; input robustness (Cancel from any pointer,
+mismatched pointer, lost Up, stale pointer, reset, rotation, pinch, clock
+regression, 30 s timeout); the scrolling pro panel; compact rail; portrait;
+warning-card placement; ellipsis, UTF-8-safe cuts, script coverage and the
+fallback mark; motion determinism; formatting.
 
 Only the contact sheets are committed. References: `docs/ui/ref/` (rendered
 by `docs/ui/ref/render_refs.py` with headless Chrome, defaults substituted

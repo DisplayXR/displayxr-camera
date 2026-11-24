@@ -66,6 +66,17 @@ bool save_png(const std::string &path, const Image &img)
 
 // ─── Vulkan off-screen context ─────────────────────────────────────────────
 
+// Validation messages (warnings and errors) seen while --validate is on.
+static int g_validation_messages = 0;
+static VKAPI_ATTR VkBool32 VKAPI_CALL on_validation(VkDebugUtilsMessageSeverityFlagBitsEXT sev,
+                                                     VkDebugUtilsMessageTypeFlagsEXT, const VkDebugUtilsMessengerCallbackDataEXT *d,
+                                                     void *)
+{
+	if (sev < VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) return VK_FALSE;
+	if (g_validation_messages++ < 20) std::fprintf(stderr, "VALIDATION: %s\n", d->pMessage);
+	return VK_FALSE;
+}
+
 struct Gpu {
 	VkInstance inst = VK_NULL_HANDLE;
 	VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -75,7 +86,7 @@ struct Gpu {
 	VkCommandPool pool = VK_NULL_HANDLE;
 	VkCommandBuffer cmd = VK_NULL_HANDLE;
 	VkFence fence = VK_NULL_HANDLE;
-	VkRenderPass pass = VK_NULL_HANDLE;
+	VkRenderPass pass = VK_NULL_HANDLE, pass_srgb = VK_NULL_HANDLE;
 	VkPhysicalDeviceMemoryProperties mp{};
 
 	uint32_t mem(uint32_t bits, VkMemoryPropertyFlags f)
@@ -86,7 +97,9 @@ struct Gpu {
 		std::exit(1);
 	}
 
-	void init()
+	VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;
+
+	void init(bool validate)
 	{
 		uint32_t n = 0;
 		vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
@@ -102,10 +115,45 @@ struct Gpu {
 		app.apiVersion = VK_API_VERSION_1_1;
 		VkInstanceCreateInfo ii{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 		ii.pApplicationInfo = &app;
+		const char *layer = "VK_LAYER_KHRONOS_validation";
+		VkValidationFeatureEnableEXT feats[] = {VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT};
+		VkValidationFeaturesEXT vf{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+		VkDebugUtilsMessengerCreateInfoEXT mi{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+		if (validate) {
+			uint32_t ln = 0;
+			vkEnumerateInstanceLayerProperties(&ln, nullptr);
+			std::vector<VkLayerProperties> layers(ln);
+			vkEnumerateInstanceLayerProperties(&ln, layers.data());
+			bool have = false;
+			for (auto &l : layers)
+				if (!std::strcmp(l.layerName, layer)) have = true;
+			if (!have) {
+				std::fprintf(stderr, "uipreview: %s not found (DYLD_LIBRARY_PATH=/opt/homebrew/lib, "
+				                     "VK_LAYER_PATH=/opt/homebrew/share/vulkan/explicit_layer.d)\n", layer);
+				std::exit(1);
+			}
+			ii.enabledLayerCount = 1;
+			ii.ppEnabledLayerNames = &layer;
+			want.push_back("VK_EXT_debug_utils");
+			want.push_back("VK_EXT_validation_features");
+			vf.enabledValidationFeatureCount = 1;
+			vf.pEnabledValidationFeatures = feats;
+			mi.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+			mi.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
+			                 VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+			mi.pfnUserCallback = on_validation;
+			vf.pNext = &mi;
+			ii.pNext = &vf;
+		}
 		ii.enabledExtensionCount = (uint32_t)want.size();
 		ii.ppEnabledExtensionNames = want.data();
 		if (portability) ii.flags |= 0x00000001;  // VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR
 		CHECK(vkCreateInstance(&ii, nullptr, &inst));
+		if (validate) {
+			auto create = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(inst, "vkCreateDebugUtilsMessengerEXT");
+			mi.pNext = nullptr;
+			if (create) create(inst, &mi, nullptr, &messenger);
+		}
 		uint32_t pc = 0;
 		vkEnumeratePhysicalDevices(inst, &pc, nullptr);
 		if (!pc) {
@@ -156,9 +204,17 @@ struct Gpu {
 		VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
 		CHECK(vkCreateFence(dev, &fi, nullptr, &fence));
 
-		// The host's pass, as the app would have it: one RGBA8 colour attachment.
+		pass = make_pass(VK_FORMAT_R8G8B8A8_UNORM);
+		pass_srgb = make_pass(VK_FORMAT_R8G8B8A8_SRGB);
+	}
+
+	// The host's pass, as the app would have it: one RGBA8 colour attachment,
+	// cleared, then read back by a transfer (explicit external dependencies
+	// on both sides, so the readback is ordered after the UI's writes).
+	VkRenderPass make_pass(VkFormat fmt)
+	{
 		VkAttachmentDescription a{};
-		a.format = VK_FORMAT_R8G8B8A8_UNORM;
+		a.format = fmt;
 		a.samples = VK_SAMPLE_COUNT_1_BIT;
 		a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
 		a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -171,12 +227,29 @@ struct Gpu {
 		sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
 		sp.colorAttachmentCount = 1;
 		sp.pColorAttachments = &ref;
+		VkSubpassDependency dep[2] = {};
+		dep[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+		dep[0].dstSubpass = 0;
+		dep[0].srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		dep[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		dep[0].srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+		dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+		dep[1].srcSubpass = 0;
+		dep[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+		dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		dep[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+		dep[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 		VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
 		rp.attachmentCount = 1;
 		rp.pAttachments = &a;
 		rp.subpassCount = 1;
 		rp.pSubpasses = &sp;
-		CHECK(vkCreateRenderPass(dev, &rp, nullptr, &pass));
+		rp.dependencyCount = 2;
+		rp.pDependencies = dep;
+		VkRenderPass out;
+		CHECK(vkCreateRenderPass(dev, &rp, nullptr, &out));
+		return out;
 	}
 
 	void begin()
@@ -204,14 +277,14 @@ struct Gpu {
 		int w = 0, h = 0;
 	};
 
-	Tex texture(const Image &src)
+	Tex texture(const Image &src, VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM)
 	{
 		Tex t;
 		t.w = src.w;
 		t.h = src.h;
 		VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 		ii.imageType = VK_IMAGE_TYPE_2D;
-		ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+		ii.format = fmt;
 		ii.extent = {(uint32_t)src.w, (uint32_t)src.h, 1};
 		ii.mipLevels = 1;
 		ii.arrayLayers = 1;
@@ -295,12 +368,12 @@ struct Gpu {
 };
 
 // Render one frame of `ui` (already updated) over `bg` into an RGBA image.
-Image render(Gpu &g, VkRenderer &r, Ui &ui, const DrawList &dl, float bg_aspect)
+Image render(Gpu &g, VkRenderer &r, Ui &ui, const DrawList &dl, float bg_aspect, bool srgb = false)
 {
 	int w = dl.width, h = dl.height;
 	VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
 	ii.imageType = VK_IMAGE_TYPE_2D;
-	ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+	ii.format = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
 	ii.extent = {(uint32_t)w, (uint32_t)h, 1};
 	ii.mipLevels = 1;
 	ii.arrayLayers = 1;
@@ -325,7 +398,7 @@ Image render(Gpu &g, VkRenderer &r, Ui &ui, const DrawList &dl, float bg_aspect)
 	VkImageView view;
 	CHECK(vkCreateImageView(g.dev, &vi, nullptr, &view));
 	VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-	fi.renderPass = g.pass;
+	fi.renderPass = srgb ? g.pass_srgb : g.pass;
 	fi.attachmentCount = 1;
 	fi.pAttachments = &view;
 	fi.width = (uint32_t)w;
@@ -349,7 +422,7 @@ Image render(Gpu &g, VkRenderer &r, Ui &ui, const DrawList &dl, float bg_aspect)
 	VkClearValue clear{};
 	clear.color = {{0, 0, 0, 1}};
 	VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-	bi.renderPass = g.pass;
+	bi.renderPass = srgb ? g.pass_srgb : g.pass;
 	bi.framebuffer = fb;
 	bi.renderArea = {{0, 0}, {(uint32_t)w, (uint32_t)h}};
 	bi.clearValueCount = 1;
@@ -470,6 +543,252 @@ Image diff(const Image &a, const Image &b)
 
 std::string size_tag(int w, int h) { return std::to_string(w) + "x" + std::to_string(h); }
 
+// ─── Backend test: frames in flight, churn, zero disparity, sRGB ───────────
+//
+// Several frame slots in flight (no wait-idle per frame), the UI drawn twice
+// per frame into a two-eye target, thumbnail views swapped (UNORM, sRGB,
+// unbound) every other frame, densities and scenes changed, the render pass
+// re-set: then checks that nothing grew, that both eyes are identical, and
+// how an _SRGB target compares with the UNORM one. Run it with --validate.
+int backend_test(Gpu &g, const std::string &repo, const std::string &out)
+{
+	const uint32_t kFrames = 3;
+	const int kW = 1280, kH = 800;
+	VkRenderer r;
+	VkRenderer::Config cfg;
+	cfg.physical_device = g.phys;
+	cfg.device = g.dev;
+	cfg.render_pass = g.pass;
+	cfg.frames_in_flight = kFrames;
+	if (!r.init(cfg)) {
+		std::fprintf(stderr, "backend-test: init failed\n");
+		return 1;
+	}
+	std::string ref = repo + "/docs/ui/ref";
+	Image thumb, bg;
+	load_png(ref + "/bg/thumb.png", &thumb);
+	load_png(ref + "/bg/Main.png", &bg);
+	Gpu::Tex t_unorm = g.texture(thumb), t_srgb = g.texture(thumb, VK_FORMAT_R8G8B8A8_SRGB), t_bg = g.texture(bg);
+	r.set_image(kSlotUser, t_bg.view);
+
+	struct FrameRes {
+		VkCommandBuffer cmd;
+		VkFence fence;
+		VkImage img;
+		VkDeviceMemory mem;
+		VkImageView view;
+		VkFramebuffer fb;
+	} fr[kFrames];
+	for (FrameRes &f : fr) {
+		VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+		ai.commandPool = g.pool;
+		ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+		ai.commandBufferCount = 1;
+		CHECK(vkAllocateCommandBuffers(g.dev, &ai, &f.cmd));
+		VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+		fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+		CHECK(vkCreateFence(g.dev, &fi, nullptr, &f.fence));
+		VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+		ii.imageType = VK_IMAGE_TYPE_2D;
+		ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+		ii.extent = {(uint32_t)kW * 2, (uint32_t)kH, 1};
+		ii.mipLevels = 1;
+		ii.arrayLayers = 1;
+		ii.samples = VK_SAMPLE_COUNT_1_BIT;
+		ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+		ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		CHECK(vkCreateImage(g.dev, &ii, nullptr, &f.img));
+		VkMemoryRequirements req;
+		vkGetImageMemoryRequirements(g.dev, f.img, &req);
+		VkMemoryAllocateInfo mi{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+		mi.allocationSize = req.size;
+		mi.memoryTypeIndex = g.mem(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		CHECK(vkAllocateMemory(g.dev, &mi, nullptr, &f.mem));
+		vkBindImageMemory(g.dev, f.img, f.mem, 0);
+		VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+		vi.image = f.img;
+		vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		vi.format = ii.format;
+		vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+		CHECK(vkCreateImageView(g.dev, &vi, nullptr, &f.view));
+		VkFramebufferCreateInfo fbi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+		fbi.renderPass = g.pass;
+		fbi.attachmentCount = 1;
+		fbi.pAttachments = &f.view;
+		fbi.width = (uint32_t)kW * 2;
+		fbi.height = (uint32_t)kH;
+		fbi.layers = 1;
+		CHECK(vkCreateFramebuffer(g.dev, &fbi, nullptr, &f.fb));
+	}
+
+	const char *names[] = {"Main", "Recording", "Pro", "Review", "DepthHint", "ReviewVideo", "Translated"};
+	const float dens[] = {1.0f, 1.5f, 2.0f};
+	Ui ui;
+	ui.set_viewport(kW, kH, 1.0f);
+	VkRenderer::Stats first{};
+	const int kIters = 240;
+	int failures = 0;
+	for (int i = 0; i < kIters; i++) {
+		FrameRes &f = fr[i % kFrames];
+		CHECK(vkWaitForFences(g.dev, 1, &f.fence, VK_TRUE, UINT64_MAX));
+		vkResetFences(g.dev, 1, &f.fence);
+		// churn
+		if (i % 2 == 0) {
+			int k = (i / 2) % 3;
+			r.set_image(kSlotThumbnail, k == 0 ? t_unorm.view : k == 1 ? t_srgb.view : VK_NULL_HANDLE,
+			            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, k == 1);
+		}
+		if (i % 40 == 20) {
+			float d = dens[(i / 40) % 3];
+			ui.set_viewport(kW, kH, d);  // density churn, same surface
+		}
+		if (i % 60 == 59) r.set_render_pass(g.pass, 0, 1, VK_SAMPLE_COUNT_1_BIT, false);
+		State st = find_scene(names[(i / 10) % 7])->state;
+		st.rec_elapsed_s += i * 0.033;
+		st.reticle.serial = (uint32_t)(i / 25);
+		const DrawList &dl = ui.update(st, 100.0 + i * 0.016);
+		DrawList frame;
+		frame.width = dl.width;
+		frame.height = dl.height;
+		frame.prims.push_back(make_image_prim(kSlotUser, 0, 0, (float)dl.width, (float)dl.height, (float)bg.w / bg.h));
+		frame.prims.insert(frame.prims.end(), dl.prims.begin(), dl.prims.end());
+
+		vkResetCommandBuffer(f.cmd, 0);
+		VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+		bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		CHECK(vkBeginCommandBuffer(f.cmd, &bi));
+		if (!r.prepare(f.cmd, (uint32_t)(i % kFrames), frame, ui)) failures++;
+		VkClearValue clear{};
+		VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+		rb.renderPass = g.pass;
+		rb.framebuffer = f.fb;
+		rb.renderArea = {{0, 0}, {(uint32_t)kW * 2, (uint32_t)kH}};
+		rb.clearValueCount = 1;
+		rb.pClearValues = &clear;
+		vkCmdBeginRenderPass(f.cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+		r.draw(f.cmd, (uint32_t)(i % kFrames), {{0, 0}, {(uint32_t)kW, (uint32_t)kH}});
+		r.draw(f.cmd, (uint32_t)(i % kFrames), {{kW, 0}, {(uint32_t)kW, (uint32_t)kH}});
+		vkCmdEndRenderPass(f.cmd);
+		CHECK(vkEndCommandBuffer(f.cmd));
+		VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+		si.commandBufferCount = 1;
+		si.pCommandBuffers = &f.cmd;
+		CHECK(vkQueueSubmit(g.queue, 1, &si, f.fence));
+		if (i == kFrames * 2) first = r.stats();
+	}
+	vkDeviceWaitIdle(g.dev);
+	VkRenderer::Stats last = r.stats();
+	std::printf("backend-test: %d frames, %u in flight; descriptor sets %u -> %u, retired pending %u -> %u, "
+	            "pipelines %u -> %u, staging %llu -> %llu bytes, prepare failures %d\n",
+	            kIters, kFrames, first.descriptor_sets, last.descriptor_sets, first.retired_pending,
+	            last.retired_pending, first.pipelines, last.pipelines, (unsigned long long)first.staging_bytes,
+	            (unsigned long long)last.staging_bytes, failures);
+	bool ok = failures == 0 && last.descriptor_sets == first.descriptor_sets && last.retired_pending <= 2 &&
+	          last.pipelines <= 2 && last.staging_bytes <= 3ull * 2048 * 2048;
+
+	// Read back the last frame: both eyes must be the same pixels.
+	{
+		FrameRes &f = fr[(kIters - 1) % kFrames];
+		VkBuffer rbuf;
+		VkDeviceMemory rmem;
+		g.buffer((VkDeviceSize)kW * 2 * kH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rbuf, &rmem);
+		g.begin();
+		VkBufferImageCopy c{};
+		c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+		c.imageExtent = {(uint32_t)kW * 2, (uint32_t)kH, 1};
+		vkCmdCopyImageToBuffer(g.cmd, f.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbuf, 1, &c);
+		g.submit();
+		Image img;
+		img.w = kW * 2;
+		img.h = kH;
+		img.px.resize((size_t)img.w * img.h * 4);
+		void *pm;
+		vkMapMemory(g.dev, rmem, 0, VK_WHOLE_SIZE, 0, &pm);
+		std::memcpy(img.px.data(), pm, img.px.size());
+		vkUnmapMemory(g.dev, rmem);
+		vkDestroyBuffer(g.dev, rbuf, nullptr);
+		vkFreeMemory(g.dev, rmem, nullptr);
+		long diff = 0;
+		for (int y = 0; y < kH; y++)
+			for (int x = 0; x < kW; x++)
+				for (int k = 0; k < 3; k++)
+					diff += img.px[((size_t)y * img.w + x) * 4 + k] != img.px[((size_t)y * img.w + x + kW) * 4 + k];
+		for (size_t k = 3; k < img.px.size(); k += 4) img.px[k] = 255;
+		save_png(out + "/backend_test_eyes.png", img);
+		std::printf("backend-test: left vs right eye: %ld differing channel values (zero disparity: want 0)\n", diff);
+		ok = ok && diff == 0;
+	}
+
+	// sRGB target vs UNORM target, same frame (Main @1).
+	{
+		VkRenderer rs;
+		VkRenderer::Config c2 = cfg;
+		c2.render_pass = g.pass_srgb;
+		c2.target_srgb = true;
+		c2.frames_in_flight = 1;
+		VkRenderer ru;
+		VkRenderer::Config c1 = cfg;
+		c1.frames_in_flight = 1;
+		if (!rs.init(c2) || !ru.init(c1)) return 1;
+		for (VkRenderer *x : {&rs, &ru}) {
+			x->set_image(kSlotUser, t_bg.view);
+			x->set_image(kSlotThumbnail, t_srgb.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
+		}
+		Ui u1, u2;
+		for (Ui *u : {&u1, &u2}) {
+			u->set_viewport(kW, kH, 1);
+			u->settle();
+		}
+		State st = find_scene("Main")->state;
+		Image a = render(g, ru, u1, u1.update(st, 1.0), (float)bg.w / bg.h, false);
+		Image b = render(g, rs, u2, u2.update(st, 1.0), (float)bg.w / bg.h, true);
+		vkDeviceWaitIdle(g.dev);
+		auto px = [&](const Image &im, int x, int y, int k) { return (int)im.px[((size_t)y * im.w + x) * 4 + k]; };
+		double mean = 0;
+		int maxd = 0;
+		for (size_t k = 0; k < a.px.size(); k++)
+			if (k % 4 != 3) {
+				int d = std::abs((int)a.px[k] - (int)b.px[k]);
+				mean += d;
+				maxd = std::max(maxd, d);
+			}
+		mean /= (double)a.w * a.h * 3;
+		// probes: an opaque white (3D chip), the shutter disc, the rail scrim, the thumbnail
+		struct Probe {
+			const char *what;
+			int x, y;
+		} probes[] = {{"3D chip (opaque white)", 33, 30}, {"shutter disc (opaque)", 1214, 420},
+		              {"rail scrim (72 %)", 1214, 150}, {"thumbnail via _SRGB view", 1205, 760}};
+		for (const Probe &pr : probes)
+			std::printf("backend-test: sRGB vs UNORM target at %-28s UNORM (%3d,%3d,%3d)  SRGB (%3d,%3d,%3d)\n", pr.what,
+			            px(a, pr.x, pr.y, 0), px(a, pr.x, pr.y, 1), px(a, pr.x, pr.y, 2), px(b, pr.x, pr.y, 0),
+			            px(b, pr.x, pr.y, 1), px(b, pr.x, pr.y, 2));
+		std::printf("backend-test: sRGB vs UNORM target overall: mean |d| %.2f, max %d (translucent pixels blend in "
+		            "linear light on the _SRGB target)\n",
+		            mean, maxd);
+		save_png(out + "/backend_test_srgb.png", b);
+		for (const Probe &pr : {probes[0], probes[1], probes[3]})
+			for (int k = 0; k < 3; k++)
+				if (std::abs(px(a, pr.x, pr.y, k) - px(b, pr.x, pr.y, k)) > 2) ok = false;
+		rs.destroy();
+		ru.destroy();
+	}
+
+	for (FrameRes &f : fr) {
+		vkDestroyFramebuffer(g.dev, f.fb, nullptr);
+		vkDestroyImageView(g.dev, f.view, nullptr);
+		vkDestroyImage(g.dev, f.img, nullptr);
+		vkFreeMemory(g.dev, f.mem, nullptr);
+		vkDestroyFence(g.dev, f.fence, nullptr);
+	}
+	r.destroy();
+	g.free_tex(t_unorm);
+	g.free_tex(t_srgb);
+	g.free_tex(t_bg);
+	std::printf("backend-test: %s\n", ok ? "PASS" : "FAIL");
+	return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char **argv)
@@ -477,7 +796,7 @@ int main(int argc, char **argv)
 	std::string repo = CAMUI_REPO;
 	std::string out = repo + "/docs/ui/native";
 	std::string only;
-	bool want_diff = false;
+	bool want_diff = false, validate = false, backend = false;
 	for (int i = 1; i < argc; i++) {
 		std::string a = argv[i];
 		if (a == "--out" && i + 1 < argc)
@@ -486,8 +805,12 @@ int main(int argc, char **argv)
 			only = argv[++i];
 		else if (a == "--diff")
 			want_diff = true;
+		else if (a == "--validate")
+			validate = true;
+		else if (a == "--backend-test")
+			backend = true;
 		else {
-			std::fprintf(stderr, "usage: uipreview [--out DIR] [--only SCENE] [--diff]\n");
+			std::fprintf(stderr, "usage: uipreview [--out DIR] [--only SCENE] [--diff] [--validate] [--backend-test]\n");
 			return 2;
 		}
 	}
@@ -495,7 +818,12 @@ int main(int argc, char **argv)
 	std::string ref = repo + "/docs/ui/ref";
 
 	Gpu g;
-	g.init();
+	g.init(validate);
+	if (backend) {
+		int rc = backend_test(g, repo, out);
+		if (validate) std::printf("validation messages: %d\n", g_validation_messages);
+		return rc != 0 || g_validation_messages ? 1 : 0;
+	}
 	VkRenderer r;
 	VkRenderer::Config cfg;
 	cfg.physical_device = g.phys;
@@ -516,8 +844,9 @@ int main(int argc, char **argv)
 		float d;
 		bool all;  // every scene, or the mock-up screens only
 	};
-	const Size sizes[] = {{1280, 800, 1, true},  {2560, 1600, 2, true}, {1280, 720, 1, false},
-	                      {1024, 768, 1, false}, {1920, 1200, 1.5f, false}};
+	const Size sizes[] = {{1280, 800, 1, true},   {2560, 1600, 2, true},      {1280, 720, 1, false},
+	                      {1024, 768, 1, false},  {1920, 1200, 1.5f, false}, {2400, 1080, 2.625f, true},
+	                      {800, 480, 1, true},    {1080, 2400, 2.625f, true}};
 
 	std::vector<std::pair<std::string, Image>> natives;  // name_size -> image
 	auto find_native = [&](const std::string &key) -> const Image * {
@@ -644,6 +973,36 @@ int main(int argc, char **argv)
 			std::printf("wrote %s/contact_states_1x.png\n", out.c_str());
 		}
 	}
+	// Phone surfaces: landscape 2400x1080 @2.625 (shown at 1/2), 800x480 @1,
+	// portrait 1080x2400 @2.625 (shown at 1/3) — every scene.
+	{
+		std::vector<std::string> names;
+		for (const Scene &sc : scenes())
+			if (find_native(sc.name + "_800x480")) names.push_back(sc.name);
+		struct P {
+			const char *tag;
+			int div;
+		} cols[] = {{"2400x1080", 2}, {"800x480", 1}, {"1080x2400", 3}};
+		int width = 16 + 1200 + 16 + 800 + 16 + 360 + 16, rowh = 800 + kHead;
+		if (!names.empty()) {
+			Image sheet = blank(width, (int)names.size() * rowh + 16, 24);
+			int y = 8;
+			for (const std::string &n : names) {
+				int x = 16;
+				for (const P &c : cols) {
+					const Image *img = find_native(n + "_" + c.tag);
+					if (!img) continue;
+					std::string t = n + " " + c.tag + (c.div > 1 ? " @2.625 (1/" + std::to_string(c.div) + ")" : " @1");
+					label.draw(sheet, x, y + 10, t, 20, 230);
+					blit(sheet, *img, x, y + kHead, c.div);
+					x += img->w / c.div + 16;
+				}
+				y += rowh;
+			}
+			save_png(out + "/contact_phone.png", sheet);
+			std::printf("wrote %s/contact_phone.png\n", out.c_str());
+		}
+	}
 	// Other aspect ratios, shown at their own pixel size (1920x1200 halved).
 	{
 		const char *mocks[] = {"Main", "DepthHint", "Recording", "Pro", "Review"};
@@ -675,5 +1034,6 @@ int main(int argc, char **argv)
 	vkDeviceWaitIdle(g.dev);
 	r.destroy();
 	g.free_tex(thumb_tex);
-	return 0;
+	if (validate) std::printf("validation messages: %d\n", g_validation_messages);
+	return validate && g_validation_messages ? 1 : 0;
 }

@@ -138,6 +138,7 @@ AtlasView Atlas::view() const
 	v.dirty_y0 = dirty_y0_;
 	v.dirty_y1 = dirty_y1_;
 	v.generation = generation_;
+	v.used_rows = used_rows();
 	return v;
 }
 
@@ -148,7 +149,31 @@ struct Text::Font {
 	int weight = 400, opsz = 14;
 	int upm = 2048;
 	int ascent = 0, descent = 0, gap = 0;  // hhea, font units
+	// Kerning from the private tables tools/ui/build_fonts.py writes:
+	// pairs among base glyphs, sorted by (left << 16 | right), and each
+	// accented glyph's base (0 = itself).
+	std::vector<uint32_t> kern_keys;
+	std::vector<int16_t> kern_vals;
+	std::vector<uint16_t> base;
+
+	int pair(int a, int b) const
+	{
+		uint32_t key = ((uint32_t)a << 16) | (uint32_t)b;
+		auto it = std::lower_bound(kern_keys.begin(), kern_keys.end(), key);
+		return it != kern_keys.end() && *it == key ? kern_vals[(size_t)(it - kern_keys.begin())] : 0;
+	}
+	int kern(int a, int b) const
+	{
+		int v = pair(a, b);
+		if (v) return v;
+		int ba = (size_t)a < base.size() && base[(size_t)a] ? base[(size_t)a] : a;
+		int bb = (size_t)b < base.size() && base[(size_t)b] ? base[(size_t)b] : b;
+		return (ba != a || bb != b) ? pair(ba, bb) : 0;
+	}
 };
+
+static uint32_t be32(const unsigned char *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+static uint16_t be16(const unsigned char *p) { return (uint16_t)((p[0] << 8) | p[1]); }
 
 Text::Text()
 {
@@ -165,6 +190,26 @@ Text::Text()
 		// unitsPerEm from 'head' (offset 18)
 		const unsigned char *head = f->info.data + f->info.head;
 		f->upm = (head[18] << 8) | head[19];
+		const unsigned char *d = f->info.data;
+		if (uint32_t off = stbtt__find_table((stbtt_uint8 *)d, (stbtt_uint32)f->info.fontstart, "dxKp")) {
+			uint32_t n = be32(d + off);
+			f->kern_keys.resize(n);
+			f->kern_vals.resize(n);
+			for (uint32_t k = 0; k < n; k++) {
+				const unsigned char *r = d + off + 4 + 6 * k;
+				f->kern_keys[k] = ((uint32_t)be16(r) << 16) | be16(r + 2);
+				f->kern_vals[k] = (int16_t)be16(r + 4);
+			}
+		}
+		if (uint32_t off = stbtt__find_table((stbtt_uint8 *)d, (stbtt_uint32)f->info.fontstart, "dxKb")) {
+			uint32_t n = be32(d + off);
+			f->base.assign((size_t)f->info.numGlyphs, 0);
+			for (uint32_t k = 0; k < n; k++) {
+				const unsigned char *r = d + off + 4 + 4 * k;
+				uint16_t g = be16(r), b = be16(r + 2);
+				if (g < f->base.size()) f->base[g] = b;
+			}
+		}
 		fonts_.push_back(f);
 	}
 }
@@ -230,15 +275,21 @@ void Text::shape(const std::string &utf8, const TextStyle &st, std::vector<Place
 			if (pua) g = stbtt_FindGlyphIndex(&f->info, (int)pua);
 		}
 		if (!g) g = stbtt_FindGlyphIndex(&f->info, (int)cp);
-		if (prev) pen += sc * (float)stbtt_GetGlyphKernAdvance(&f->info, prev, g);
+		if (!g && cp != 0) {
+			// Not in the bundled fonts: the fallback mark, 0.6 em wide.
+			out->push_back({fi, kGlyphMissing, pen});
+			pen += 0.6f * st.size + st.tracking * st.size;
+			prev = 0;
+			continue;
+		}
+		if (prev) pen += sc * (float)f->kern(prev, g);
 		out->push_back({fi, g, pen});
 		int adv, lsb;
 		stbtt_GetGlyphHMetrics(&f->info, g, &adv, &lsb);
 		pen += sc * (float)adv + st.tracking * st.size;
 		prev = g;
 	}
-	// Sentinel: the run's total advance (glyph -1).
-	out->push_back({fi, -1, pen});
+	out->push_back({fi, kGlyphEnd, pen});
 }
 
 float Text::measure(const std::string &utf8, const TextStyle &st) const
@@ -246,6 +297,29 @@ float Text::measure(const std::string &utf8, const TextStyle &st) const
 	std::vector<Placed> p;
 	shape(utf8, st, &p);
 	return p.empty() ? 0.0f : p.back().x;
+}
+
+std::string Text::ellipsize(const std::string &utf8, const TextStyle &st, float max_w) const
+{
+	if (measure(utf8, st) <= max_w + 0.01f) return utf8;
+	static const char *kEllipsis = "\xE2\x80\xA6";
+	if (measure(kEllipsis, st) > max_w) return std::string();
+	// Code point boundaries, then the longest prefix that fits with "…".
+	std::vector<size_t> cuts;
+	for (size_t i = 0; i < utf8.size(); i++)
+		if (((unsigned char)utf8[i] & 0xC0) != 0x80) cuts.push_back(i);
+	auto prefix = [&](size_t k) { return k < cuts.size() ? utf8.substr(0, cuts[k]) : utf8; };
+	size_t lo = 0, hi = cuts.size();  // number of code points kept
+	while (lo < hi) {
+		size_t mid = (lo + hi + 1) / 2;
+		if (measure(prefix(mid) + kEllipsis, st) <= max_w)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+	std::string keep = prefix(lo);
+	while (!keep.empty() && keep.back() == ' ') keep.pop_back();  // no "word …"
+	return keep + kEllipsis;
 }
 
 bool Text::glyph_bitmap(int f, int g, float px, float shift, std::vector<uint8_t> *out, int *x0, int *y0, int *w,

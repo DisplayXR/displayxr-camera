@@ -167,6 +167,37 @@ std::vector<Scene> scenes()
 		s.review.hint_visible = false;
 		v.push_back({"ReviewNoDepthMap", "", "Review", s});
 	}
+	// ── long and translated strings (truncation, Latin Ext / Greek / Cyrillic,
+	// and characters outside the bundled fonts: CJK draws the fallback mark) ──
+	{
+		State s = main_state();
+		s.hint_visible = true;
+		s.camera_name = "R\xC3\xBC" "ckw\xC3\xA4rtige Kamera mit einem au\xC3\x9F" "ergew\xC3\xB6hnlich langen Namen";
+		s.capture_text = "4096 \xC3\x97 3072 pro Auge \xC2\xB7 30 Bilder pro Sekunde \xC2\xB7 HDR";
+		s.warning.kind = Warning::TooNear;
+		s.reticle.x = 0.5f;
+		s.reticle.y = 0.2f;
+		v.push_back({"LongStrings", "", "Main", s});
+	}
+	{
+		State s = main_state();
+		s.camera_name = "\xD0\x97\xD0\xB0\xD0\xB4\xD0\xBD\xD1\x8F\xD1\x8F \xD0\xBA\xD0\xB0\xD0\xBC\xD0\xB5\xD1\x80\xD0\xB0 "
+		                "\xC2\xB7 \xCE\xA0\xCE\xAF\xCF\x83\xCF\x89 \xCE\xBA\xCE\xAC\xCE\xBC\xCE\xB5\xCF\x81\xCE\xB1";
+		s.capture_text = "\xC5\x81\xC3\xB3" "d\xC5\xBA \xC2\xB7 \xC8\x98" "tef\xC4\x83" "nescu \xC2\xB7 \xE7\x9B\xB8\xE6\x9C\xBA";
+		s.mode = Mode::Video;
+		s.rec = RecState::Recording;
+		s.rec_elapsed_s = 3725;
+		s.clip_target_s = 10;
+		s.hint_visible = false;
+		v.push_back({"Translated", "", "Recording", s});
+	}
+	{
+		State s;
+		s.screen = Screen::Review;
+		s.review.when = "Mittwoch, 24. November 2026, 10:42";
+		s.review.info = "R\xC3\xBC" "ckw\xC3\xA4rtige Kamera \xC2\xB7 4096 \xC3\x97 3072 pro Auge \xC2\xB7 Tiefenkarte";
+		v.push_back({"ReviewLongStrings", "", "Review", s});
+	}
 	return v;
 }
 

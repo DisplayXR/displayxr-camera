@@ -140,7 +140,7 @@ const TextStyle card_action{15, 600, 0, tok::ground, false};
 // ─── Layout constants (dp) ─────────────────────────────────────────────────
 
 namespace lay {
-constexpr float kRail = 132, kRailPad = 24, kRound = 48, kShutter = 84, kThumb = 60, kGroupGap = 22;
+constexpr float kRail = 132, kRound = 48, kShutter = 84;  // the rail's paddings / gaps: RailLayout stages
 constexpr float kEdge = 28, kChipTop = 24, kChipGap = 8;
 constexpr float kMeterH = 420, kMeterW = 6;
 constexpr float kReticle = 140, kArm = 26, kBracket = 2.5f;
@@ -150,6 +150,41 @@ constexpr float kSlop = 8;  // drag slop
 constexpr double kDoubleTap = 0.30, kTapMax = 0.50;
 constexpr double kReticleIdle = 2.0;
 }  // namespace lay
+
+// ─── Geometry helpers ──────────────────────────────────────────────────────
+
+namespace {
+bool overlaps(const Rect &a, const Rect &b, float inflate = 0)
+{
+	return a.x - inflate < b.x + b.w && b.x - inflate < a.x + a.w && a.y - inflate < b.y + b.h &&
+	       b.y - inflate < a.y + a.h;
+}
+struct Pt {
+	float x = 0, y = 0;
+};
+}  // namespace
+
+// The viewfinder's arrangement for one surface: where the rail is, how
+// compact it has to be, and where each rail control sits. Landscape puts the
+// rail on the right edge; portrait (height > width) on the bottom edge
+// (docs/UI.md "Phone"). Compaction stages, applied in order until the rail's
+// contents fit its length (nothing overlaps, every target stays >= 44 dp):
+//   0  the approved layout: padding 24, gaps 22, 60 dp thumbnail
+//   1  padding and gaps 12
+//   2  thumbnail 48
+//   3  the pro button leaves the rail for the picture's top-right corner
+//   4  the thumbnail leaves the rail for the picture's bottom-right corner
+struct RailLayout {
+	bool portrait = false;
+	int stage = 0;
+	Rect rail, pic;
+	float pad = 24, gap = 22, thumb = 60;
+	bool pro_in_rail = true, thumb_in_rail = true;
+	Rect pro, thumb_r;
+	Rect seg;           // segmented mode switch container
+	float seg_bw = 0;   // one segment button's length along the switch
+	Pt shutter_idle, shutter_rec, flip, pwr, pause;
+};
 
 // ─── Impl ──────────────────────────────────────────────────────────────────
 
@@ -161,29 +196,35 @@ struct Ui::Impl {
 	Icons icons;
 	DrawList dl;
 	std::vector<Hit> hits;  // the last frame's, in paint order
+	std::vector<TextRunRec> runs;
 	Rect picture;           // px
 	std::vector<TouchEvent> queue;
 	std::vector<Intent> intents;
 	bool settle_next = true;
 	double now = 0;
 
-	// gesture
+	// gesture (one tracked pointer)
 	bool g_active = false;
 	int g_pointer = 0;
 	float g_x0 = 0, g_y0 = 0;
-	double g_t0 = 0;
-	int g_target = 0;  // control id, -1 picture, -2 absorbed
+	double g_t0 = 0, g_seen = 0;
+	int g_target = 0;  // control id, -1 picture, -2 chrome
 	HitKind g_kind = HitKind::Button;
-	bool g_moved = false;
+	bool g_moved = false, g_multi = false;
 	float g_tx0 = 0, g_tx1 = 0;
+	bool g_scroll_ok = false, g_scrolling = false;
+	float g_scroll0 = 0;
 	double last_tap_t = -1e9;
 	float last_tap_x = 0, last_tap_y = 0;
 	int pressed = 0;
 	int drag_ctl = 0;
 	float drag_value = 0;
+	float drag_orig = 0;          // intent value before the drag (Cancel restores it)
+	int drag_orig_focus = -1;     // focus mode to restore when the drag switched it
+	float pro_scroll = 0, pro_scroll_max = 0;  // dp
 
 	// motion
-	Anim pro_open, rec_on, video, warn_on, reticle_on, reticle_pop, reticle_relax, hint_on, review_hint_on, card_on;
+	Anim pro_open, rec_on, video, warn_on, reticle_on, reticle_pop, hint_on, review_hint_on, card_on;
 	std::unordered_map<int, Anim> press;   // per control
 	std::unordered_map<int, Anim> toggles; // switch knobs / segment highlights
 	uint32_t reticle_serial = 0;
@@ -194,6 +235,13 @@ struct Ui::Impl {
 	std::string last_hint;
 	float last_rx = 0.5f, last_ry = 0.5f;
 
+	// per-frame layout facts shared by the pieces
+	RailLayout L;
+	std::vector<Rect> chip_rects;  // dp
+	float chips_bottom = 0;
+	Rect meter_rect, reticle_rect, rec_pill_rect, panel_rect;
+	bool reticle_shown = false, rec_shown = false;
+
 	Impl()
 	{
 		pro_open.dur = 0.18f;
@@ -202,7 +250,6 @@ struct Ui::Impl {
 		warn_on.dur = 0.16f;
 		reticle_on.dur = 0.15f;
 		reticle_pop.dur = 0.15f;
-		reticle_relax.dur = 0.18f;
 		hint_on.dur = 0.15f;
 		review_hint_on.dur = 0.15f;
 		card_on.dur = 0.16f;
@@ -233,15 +280,15 @@ struct Ui::Impl {
 		return it->second;
 	}
 
-	// ── hit testing ──
 	int hit_test(float x, float y, const Hit **out = nullptr) const
 	{
 		for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
 			if (it->r.contains(x, y)) {
 				if (out) *out = &*it;
-				return it->kind == HitKind::Absorb ? -2 : it->id;
+				return (it->kind == HitKind::Absorb || it->kind == HitKind::Scroll) ? -2 : it->id;
 			}
 		}
+		if (out) *out = nullptr;
 		return picture.contains(x, y) ? -1 : -2;
 	}
 
@@ -258,25 +305,29 @@ struct Ui::Impl {
 
 	void fire(int id, const State &st);
 	void slider(int id, float t, Phase ph, const State &st);
+	float slider_value_now(int id, const State &st) const;
+	void cancel_gesture();
+	void start_gesture(const TouchEvent &e, const State &st);
 	void process_touch(const TouchEvent &e, const State &st);
 	void animate(const State &st, double t);
 	void paint(Painter &p, const State &st, double t);
 	void paint_viewfinder(Painter &p, const State &st, double t);
 	void paint_review(Painter &p, const State &st, double t);
 
-	// pieces
-	float chips(Painter &p, const State &st, float x, float y);
+	RailLayout rail_layout(const State &st) const;
+	void chips(Painter &p, const State &st, float x, float y, float limit);
 	void meter(Painter &p, const State &st);
 	void reticle(Painter &p, const State &st, double t, Rect pic);
-	void pill(Painter &p, float cx, float bottom, const std::string &text, float alpha);
-	void warning_card(Painter &p, const State &st, float pic_w, float chips_right, float chips_bottom);
-	void record_pill(Painter &p, const State &st, float pic_w);
+	void pill(Painter &p, float cx, float bottom, const std::string &text, float alpha, float max_w);
+	void warning_card(Painter &p, const State &st);
+	void record_pill(Painter &p, const State &st);
 	void camera_card(Painter &p, const State &st, Rect pic);
 	void rail(Painter &p, const State &st, double t);
 	void pro_panel(Painter &p, const State &st, double t);
+	float pro_content(Painter &p, const State &st, float x, float y, float w, bool live);
 	float slider_ui(Painter &p, int id, Rect r, float value, bool fill, float mark, Color mark_color, bool enabled = true);
-	void segmented(Painter &p, Rect r, const char *const *labels, const int *ids, int n, int selected, float radius_outer,
-	               float radius_inner, Color bg);
+	void segmented(Painter &p, Rect r, const char *const *labels, const int *ids, int n, int selected,
+	               float radius_outer, float radius_inner, Color bg);
 	void toggle(Painter &p, int id, float x, float y, bool on);
 	void slider_header(Painter &p, float x, float y, float w, const char *label, const std::string &value,
 	                   const TextStyle &ls, const TextStyle &vs);
@@ -285,6 +336,10 @@ struct Ui::Impl {
 	// A border width as laid out: whole device pixels, min 1 (1.5 dp is
 	// 1 px at 1x, 3 px at 2x), matching what the Painter strokes.
 	float border(float dp) const { return std::max(1.0f, std::floor(dp * s + 0.001f)) / s; }
+	std::string fit(const std::string &str, const TextStyle &st, float max_w) const
+	{
+		return text.ellipsize(str, st, max_w);
+	}
 };
 
 // ─── Touch ─────────────────────────────────────────────────────────────────
@@ -320,13 +375,38 @@ void Ui::Impl::fire(int id, const State &st)
 	}
 }
 
+static IntentKind slider_kind(int id)
+{
+	switch (id) {
+	case kCtlFocusSlider: return IntentKind::SetFocusDistance;
+	case kCtlExposureSlider: return IntentKind::SetExposure;
+	case kCtlBlurSlider: return IntentKind::SetBlur;
+	case kCtlReviewPlaneSlider: return IntentKind::SetReviewDepthPlane;
+	default: return IntentKind::Scrub;
+	}
+}
+
+// The value a slider's intent carries before any drag (what Cancel restores).
+float Ui::Impl::slider_value_now(int id, const State &st) const
+{
+	switch (id) {
+	case kCtlFocusSlider: return st.pro.focus_m;
+	case kCtlExposureSlider: return st.pro.ev;
+	case kCtlBlurSlider: return st.review.blur;
+	case kCtlReviewPlaneSlider: return st.review.depth_plane;
+	default: return st.review.position;
+	}
+}
+
 void Ui::Impl::slider(int id, float t, Phase ph, const State &st)
 {
 	t = std::min(1.0f, std::max(0.0f, t));
 	switch (id) {
 	case kCtlFocusSlider:
-		if (ph == Phase::Begin && st.pro.focus_mode != FocusMode::Manual)
+		if (ph == Phase::Begin && st.pro.focus_mode != FocusMode::Manual) {
+			drag_orig_focus = (int)st.pro.focus_mode;
 			emit(IntentKind::SetFocusMode, (float)FocusMode::Manual);
+		}
 		emit(IntentKind::SetFocusDistance, slider_to_focus(t), ph);
 		break;
 	case kCtlExposureSlider: {
@@ -347,59 +427,113 @@ void Ui::Impl::slider(int id, float t, Phase ph, const State &st)
 	drag_value = t;
 }
 
-void Ui::Impl::process_touch(const TouchEvent &e, const State &st)
+// End the tracked gesture without committing anything: a slider drag
+// reports Phase::Cancel with its value from before the drag.
+void Ui::Impl::cancel_gesture()
 {
-	if (e.type == TouchType::Down) {
-		if (g_active) return;  // one pointer drives the UI; others are ignored
-		const Hit *hit = nullptr;
-		int id = hit_test(e.x, e.y, &hit);
-		g_active = true;
-		g_pointer = e.pointer_id;
-		g_x0 = e.x;
-		g_y0 = e.y;
-		g_t0 = e.t;
-		g_target = id;
-		g_moved = false;
-		g_kind = hit ? hit->kind : HitKind::Absorb;
-		if (id > 0 && g_kind == HitKind::Slider) {
-			g_tx0 = hit->x0;
-			g_tx1 = hit->x1;
-			drag_ctl = id;
-			slider(id, (e.x - g_tx0) / std::max(1.0f, g_tx1 - g_tx0), Phase::Begin, st);
-		} else if (id > 0) {
-			pressed = id;
-		}
-		return;
-	}
-	if (!g_active || e.pointer_id != g_pointer) return;
-	float dist = std::hypot(e.x - g_x0, e.y - g_y0);
-	if (dist > lay::kSlop * s) g_moved = true;
-	if (e.type == TouchType::Move) {
-		if (drag_ctl)
-			slider(drag_ctl, (e.x - g_tx0) / std::max(1.0f, g_tx1 - g_tx0), Phase::Change, st);
-		else if (pressed && hit_test(e.x, e.y) != pressed)
-			pressed = 0;  // slid off the control: the press is cancelled
-		return;
-	}
-	if (e.type == TouchType::Up) {
-		if (drag_ctl) {
-			slider(drag_ctl, (e.x - g_tx0) / std::max(1.0f, g_tx1 - g_tx0), Phase::End, st);
-		} else if (pressed && hit_test(e.x, e.y) == pressed) {
-			fire(pressed, st);
-		} else if (g_target == -1 && !g_moved && e.t - g_t0 <= lay::kTapMax && picture.w > 0 && picture.h > 0) {
-			float nx = (e.x - picture.x) / picture.w, ny = (e.y - picture.y) / picture.h;
-			bool dbl = e.t - last_tap_t <= lay::kDoubleTap &&
-			           std::hypot(e.x - last_tap_x, e.y - last_tap_y) <= 48.0f * s;
-			emit(dbl ? IntentKind::DoubleTapPicture : IntentKind::TapPicture, 0, Phase::None, nx, ny);
-			last_tap_t = dbl ? -1e9 : e.t;
-			last_tap_x = e.x;
-			last_tap_y = e.y;
-		}
-	} else if (e.type == TouchType::Cancel) {
-		if (drag_ctl) slider(drag_ctl, drag_value, Phase::End, st);
+	if (g_active && drag_ctl) {
+		emit(slider_kind(drag_ctl), drag_orig, Phase::Cancel);
+		if (drag_ctl == kCtlFocusSlider && drag_orig_focus >= 0)
+			emit(IntentKind::SetFocusMode, (float)drag_orig_focus);
 	}
 	g_active = false;
+	g_multi = false;
+	g_scrolling = false;
 	drag_ctl = 0;
+	drag_orig_focus = -1;
+	pressed = 0;
+}
+
+void Ui::Impl::start_gesture(const TouchEvent &e, const State &st)
+{
+	const Hit *hit = nullptr;
+	int id = hit_test(e.x, e.y, &hit);
+	g_active = true;
+	g_pointer = e.pointer_id;
+	g_x0 = e.x;
+	g_y0 = e.y;
+	g_t0 = e.t;
+	g_seen = e.t;
+	g_target = id;
+	g_moved = false;
+	g_multi = false;
+	g_kind = hit ? hit->kind : HitKind::Absorb;
+	g_scroll_ok = hit && (hit->in_scroll || hit->kind == HitKind::Scroll) && hit->kind != HitKind::Slider;
+	g_scrolling = false;
+	g_scroll0 = pro_scroll;
+	drag_orig_focus = -1;
+	if (id > 0 && g_kind == HitKind::Slider) {
+		g_tx0 = hit->x0;
+		g_tx1 = hit->x1;
+		drag_ctl = id;
+		drag_orig = slider_value_now(id, st);
+		slider(id, (e.x - g_tx0) / std::max(1.0f, g_tx1 - g_tx0), Phase::Begin, st);
+	} else if (id > 0) {
+		pressed = id;
+	}
+}
+
+void Ui::Impl::process_touch(const TouchEvent &e, const State &st)
+{
+	if (e.type == TouchType::Cancel) {
+		// ACTION_CANCEL ends the whole gesture, whichever pointer it names.
+		cancel_gesture();
+		return;
+	}
+	if (e.type == TouchType::Down) {
+		if (g_active) {
+			bool same = e.pointer_id == g_pointer;              // its Up was lost
+			bool stale = e.t - g_seen > 2.0 || e.t < g_seen;    // not seen for 2 s, or the clock jumped back
+			if (same || stale) {
+				cancel_gesture();
+			} else {
+				// A second finger: no tap, no button press from this gesture
+				// (a pinch must not focus); a slider drag carries on.
+				g_multi = true;
+				pressed = 0;
+				return;
+			}
+		}
+		start_gesture(e, st);
+		return;
+	}
+	if (!g_active || e.pointer_id != g_pointer) return;  // other fingers' moves / lifts
+	g_seen = e.t;
+	float dx = e.x - g_x0, dy = e.y - g_y0;
+	if (std::hypot(dx, dy) > lay::kSlop * s) g_moved = true;
+	if (e.type == TouchType::Move) {
+		if (drag_ctl) {
+			slider(drag_ctl, (e.x - g_tx0) / std::max(1.0f, g_tx1 - g_tx0), Phase::Change, st);
+		} else if (g_scroll_ok && (g_scrolling || std::abs(dy) > lay::kSlop * s)) {
+			g_scrolling = true;
+			pressed = 0;
+			pro_scroll = std::min(pro_scroll_max, std::max(0.0f, g_scroll0 - dy / s));
+		} else if (pressed && hit_test(e.x, e.y) != pressed) {
+			pressed = 0;  // slid off the control: the press is cancelled
+		}
+		return;
+	}
+	// Up of the tracked pointer
+	if (drag_ctl) {
+		slider(drag_ctl, (e.x - g_tx0) / std::max(1.0f, g_tx1 - g_tx0), Phase::End, st);
+	} else if (g_scrolling || g_multi) {
+		// a scroll or a pinch: no tap
+	} else if (pressed && hit_test(e.x, e.y) == pressed) {
+		fire(pressed, st);
+	} else if (g_target == -1 && !g_moved && e.t - g_t0 <= lay::kTapMax && picture.w > 0 && picture.h > 0) {
+		float nx = (e.x - picture.x) / picture.w, ny = (e.y - picture.y) / picture.h;
+		double dt = e.t - last_tap_t;  // negative: the clock went back, "long ago"
+		bool dbl = dt >= 0 && dt <= lay::kDoubleTap && std::hypot(e.x - last_tap_x, e.y - last_tap_y) <= 48.0f * s;
+		emit(dbl ? IntentKind::DoubleTapPicture : IntentKind::TapPicture, 0, Phase::None, nx, ny);
+		last_tap_t = dbl ? -1e9 : e.t;
+		last_tap_x = e.x;
+		last_tap_y = e.y;
+	}
+	g_active = false;
+	g_multi = false;
+	g_scrolling = false;
+	drag_ctl = 0;
+	drag_orig_focus = -1;
 	pressed = 0;
 }
 
@@ -409,7 +543,9 @@ void Ui::Impl::animate(const State &st, double t)
 {
 	bool vf = st.screen == Screen::Viewfinder;
 	bool live = st.camera_status == CameraStatus::Live;
-	pro_open.set(vf && st.pro.open && st.rec == RecState::Idle ? 1.0f : 0.0f, t);
+	bool open = vf && st.pro.open && st.rec == RecState::Idle;
+	if (!open && pro_open.to > 0) pro_scroll = 0;  // a re-opened panel starts at the top
+	pro_open.set(open ? 1.0f : 0.0f, t);
 	rec_on.set(st.rec != RecState::Idle ? 1.0f : 0.0f, t);
 	video.set(st.mode == Mode::Video ? 1.0f : 0.0f, t);
 	if (st.warning.kind != Warning::None) last_warning = st.warning.kind;
@@ -445,8 +581,8 @@ void Ui::Impl::animate(const State &st, double t)
 	}
 
 	if (settle_next) {
-		for (Anim *a : {&pro_open, &rec_on, &video, &warn_on, &reticle_on, &reticle_pop, &reticle_relax, &hint_on,
-		                &review_hint_on, &card_on})
+		for (Anim *a : {&pro_open, &rec_on, &video, &warn_on, &reticle_on, &reticle_pop, &hint_on, &review_hint_on,
+		                &card_on})
 			a->snap(a->to);
 		for (auto &kv : press) kv.second.snap(kv.second.to);
 		for (auto &kv : toggles) kv.second.snap(kv.second.to);
@@ -454,44 +590,151 @@ void Ui::Impl::animate(const State &st, double t)
 	}
 }
 
+// ─── Rail layout ───────────────────────────────────────────────────────────
+
+RailLayout Ui::Impl::rail_layout(const State &st) const
+{
+	(void)st;
+	RailLayout r;
+	float W_ = W(), H_ = H();
+	r.portrait = H_ > W_;
+	r.rail = r.portrait ? Rect{0, H_ - lay::kRail, W_, lay::kRail} : Rect{W_ - lay::kRail, 0, lay::kRail, H_};
+	r.pic = r.portrait ? Rect{0, 0, W_, H_ - lay::kRail} : Rect{0, 0, W_ - lay::kRail, H_};
+	r.seg_bw = std::max(text.measure(str::kPhoto, ts::seg_rail_on), text.measure(str::kVideo, ts::seg_rail_off)) + 28;
+	float len = r.portrait ? W_ : H_;
+	// the mode switch's length along the rail: vertical in landscape,
+	// horizontal in portrait
+	float seg_len = r.portrait ? 4 + r.seg_bw + 4 + r.seg_bw + 4 : 4 + 44 + 4 + 44 + 4;
+
+	struct Stage {
+		float pad, gap, thumb;
+		bool pro_in, thumb_in;
+	} stages[5] = {{24, 22, 60, true, true}, {12, 12, 60, true, true}, {12, 12, 48, true, true},
+	               {12, 12, 48, false, true}, {12, 12, 48, false, false}};
+	for (int i = 0; i < 5; i++) {
+		const Stage &sg = stages[i];
+		float group = std::max(seg_len + sg.gap + lay::kShutter + sg.gap + lay::kRound,
+		                       lay::kRound + sg.gap + lay::kShutter + sg.gap + lay::kRound);
+		float need = 2 * sg.pad + (sg.pro_in ? lay::kRound + sg.gap : 0) + group + (sg.thumb_in ? sg.gap + sg.thumb : 0);
+		r.stage = i;
+		r.pad = sg.pad;
+		r.gap = sg.gap;
+		r.thumb = sg.thumb;
+		r.pro_in_rail = sg.pro_in;
+		r.thumb_in_rail = sg.thumb_in;
+		if (need <= len) break;
+	}
+
+	// Positions along the rail ("main") and across it ("cross" centre).
+	float cross = r.portrait ? r.rail.y + lay::kRail * 0.5f : r.rail.x + lay::kRail * 0.5f;
+	auto at = [&](float main_centre) {
+		return r.portrait ? Pt{main_centre, cross} : Pt{cross, main_centre};
+	};
+	float a = r.pad + (r.pro_in_rail ? lay::kRound + r.gap : 0);
+	float b = len - r.pad - (r.thumb_in_rail ? r.thumb + r.gap : 0);
+	float g_idle = seg_len + r.gap + lay::kShutter + r.gap + lay::kRound;
+	float g_rec = lay::kRound + r.gap + lay::kShutter + r.gap + lay::kRound;
+	// Stage 0 is the mock-up's space-between: the group centred between the
+	// pro button and the thumbnail.
+	float s_idle = a - (r.pro_in_rail ? r.gap : 0) + ((b + (r.thumb_in_rail ? r.gap : 0)) - (a - (r.pro_in_rail ? r.gap : 0)) - g_idle) * 0.5f;
+	float s_rec = a - (r.pro_in_rail ? r.gap : 0) + ((b + (r.thumb_in_rail ? r.gap : 0)) - (a - (r.pro_in_rail ? r.gap : 0)) - g_rec) * 0.5f;
+	if (r.portrait) {
+		r.seg = {s_idle, cross - 26, seg_len, 52};
+	} else {
+		float sw = r.seg_bw + 8;
+		r.seg = {cross - sw * 0.5f, s_idle, sw, seg_len};
+	}
+	r.shutter_idle = at(s_idle + seg_len + r.gap + lay::kShutter * 0.5f);
+	r.flip = at(s_idle + seg_len + r.gap + lay::kShutter + r.gap + lay::kRound * 0.5f);
+	r.pwr = at(s_rec + lay::kRound * 0.5f);
+	r.shutter_rec = at(s_rec + lay::kRound + r.gap + lay::kShutter * 0.5f);
+	r.pause = at(s_rec + lay::kRound + r.gap + lay::kShutter + r.gap + lay::kRound * 0.5f);
+
+	if (r.pro_in_rail) {
+		Pt c = at(r.pad + lay::kRound * 0.5f);
+		r.pro = {c.x - 24, c.y - 24, 48, 48};
+	} else {
+		r.pro = {r.pic.x + r.pic.w - 16 - 48, r.pic.y + 16, 48, 48};
+	}
+	if (r.thumb_in_rail) {
+		Pt c = at(len - r.pad - r.thumb * 0.5f);
+		r.thumb_r = {c.x - r.thumb * 0.5f, c.y - r.thumb * 0.5f, r.thumb, r.thumb};
+	} else {
+		r.thumb_r = {r.pic.x + r.pic.w - 16 - r.thumb, r.pic.y + r.pic.h - 16 - r.thumb, r.thumb, r.thumb};
+	}
+	return r;
+}
+
 // ─── Shared pieces ─────────────────────────────────────────────────────────
 
-float Ui::Impl::chips(Painter &p, const State &st, float x, float y)
+void Ui::Impl::chips(Painter &p, const State &st, float x, float y, float limit)
 {
 	// Main: 3D chip (white, 12/700 +.04em, pad 5 9, r 6), then scrim-light
 	// chips (12/500, pad 5 10). Viewer lost: the chip reads 2D, dim style.
+	// Chips never pass `limit` (dp): long names end in an ellipsis, and a chip
+	// with no room for at least a few characters is left out.
+	chip_rects.clear();
 	float ch = lh(12) + 10;
+	chips_bottom = y + ch;
 	bool tracked = st.viewer_tracked;
 	const char *dim = tracked ? str::k3D : str::k2D;
 	TextStyle s3 = ts::chip3d;
 	if (!tracked) s3.color = tok::ink_dim;
 	float w3 = text.measure(dim, s3) + 18;
+	if (x + w3 > limit) return;
 	p.rrect({x, y, w3, ch}, 6, tracked ? tok::ink : tok::scrim_light);
 	p.text(x + 9, y + 5, dim, s3);
+	chip_rects.push_back({x, y, w3, ch});
 	x += w3 + lay::kChipGap;
-	for (const std::string *s : {&st.camera_name, &st.capture_text}) {
-		if (s->empty()) continue;
-		float cw = text.measure(*s, ts::chip) + 20;
-		p.rrect({x, y, cw, ch}, 6, tok::scrim_light);
-		p.text(x + 10, y + 5, *s, ts::chip);
-		x += cw + lay::kChipGap;
+	const std::string &name = st.camera_name, &cap = st.capture_text;
+	float nw = name.empty() ? 0 : text.measure(name, ts::chip) + 20;
+	float cw = cap.empty() ? 0 : text.measure(cap, ts::chip) + 20;
+	float avail = limit - x;
+	const float kMinChip = 20 + 36;  // padding + a few characters
+	if (nw + (cw > 0 ? lay::kChipGap + cw : 0) > avail) {
+		// Share the row: the name keeps at least 55 %, the size chip the rest.
+		if (cw > 0) {
+			float name_max = std::max(avail * 0.55f, avail - cw - lay::kChipGap);
+			nw = std::min(nw, name_max);
+			cw = std::min(cw, avail - nw - lay::kChipGap);
+			if (cw < kMinChip) {
+				cw = 0;
+				nw = std::min(text.measure(name, ts::chip) + 20, avail);
+			}
+		} else {
+			nw = std::min(nw, avail);
+		}
 	}
-	return x - lay::kChipGap;
+	struct C {
+		const std::string *s;
+		float w;
+	} list[2] = {{&name, nw}, {&cap, cw}};
+	for (const C &c : list) {
+		if (c.w < kMinChip || c.s->empty()) continue;
+		std::string t = fit(*c.s, ts::chip, c.w - 20);
+		if (t.empty()) continue;
+		float ww = text.measure(t, ts::chip) + 20;
+		p.rrect({x, y, ww, ch}, 6, tok::scrim_light);
+		p.text(x + 10, y + 5, t, ts::chip);
+		chip_rects.push_back({x, y, ww, ch});
+		x += ww + lay::kChipGap;
+	}
 }
 
-void Ui::Impl::pill(Painter &p, float cx, float bottom, const std::string &s, float alpha)
+void Ui::Impl::pill(Painter &p, float cx, float bottom, const std::string &str_, float alpha, float max_w)
 {
 	if (alpha <= 0) return;
+	std::string s_ = fit(str_, ts::hint, max_w - 28);
+	if (s_.empty()) return;
 	float pa = p.alpha;
 	p.alpha *= alpha;
-	float tw = text.measure(s, ts::hint);
+	float tw = text.measure(s_, ts::hint);
 	float ph = lh(13) + 16;
 	Rect r{cx - (tw + 28) * 0.5f, bottom - ph, tw + 28, ph};
 	p.rrect(r, ph * 0.5f, tok::scrim_light);
-	p.text(r.x + 14, r.y + 8, s, ts::hint);
+	p.text(r.x + 14, r.y + 8, s_, ts::hint);
 	p.alpha = pa;
 }
-
 
 float Ui::Impl::slider_ui(Painter &p, int id, Rect r, float value, bool fill, float mark, Color mark_color, bool enabled)
 {
@@ -531,8 +774,11 @@ void Ui::Impl::segmented(Painter &p, Rect r, const char *const *labels, const in
 		st.color = mix(tok::ink, tok::ground, on);
 		float pr = press_anim(ids[i]).value(now);
 		if (i != selected && pr > 0) p.rrect(b, radius_inner, rgb(0xFFFFFF, 0.08f * pr));
-		float tw = text.measure(labels[i], st);
-		p.text(b.x + (b.w - tw) * 0.5f, b.y + (b.h - lh(st.size)) * 0.5f, labels[i], st);
+		std::string l = fit(labels[i], st, b.w - 12);
+		float tw = text.measure(l, st);
+		p.owner = ids[i];
+		p.text(b.x + (b.w - tw) * 0.5f, b.y + (b.h - lh(st.size)) * 0.5f, l, st);
+		p.owner = 0;
 		p.hit(ids[i], b);
 	}
 }
@@ -551,27 +797,31 @@ void Ui::Impl::toggle(Painter &p, int id, float x, float y, bool on)
 void Ui::Impl::slider_header(Painter &p, float x, float y, float w, const char *label, const std::string &value,
                              const TextStyle &ls, const TextStyle &vs)
 {
-	// Label left, value right, baselines aligned (align-items: baseline).
-	float row = std::max(lh(ls.size), lh(vs.size));
+	// Label left, value right, baselines aligned (align-items: baseline);
+	// the value keeps its width, the label gives way.
 	float base = y + std::max(text.ascent(ls.size), text.ascent(vs.size));
-	p.text(x, base - text.ascent(ls.size), label, ls);
-	float vw = text.measure(value, vs);
-	p.text(x + w - vw, base - text.ascent(vs.size), value, vs);
-	(void)row;
+	std::string v = fit(value, vs, w * 0.6f);
+	float vw = text.measure(v, vs);
+	std::string l = fit(label, ls, w - vw - 12);
+	p.text(x, base - text.ascent(ls.size), l, ls);
+	p.text(x + w - vw, base - text.ascent(vs.size), v, vs);
 }
 
 // ─── Viewfinder pieces ─────────────────────────────────────────────────────
 
 void Ui::Impl::meter(Painter &p, const State &st)
 {
-	// Left edge, 420 tall (shrinks on short screens), vertically centred.
+	// Left edge of the picture, 420 tall (shrinks on short screens), centred.
 	const DepthMeterState &m = st.meter;
-	float H_ = H();
-	float mh = std::min(lay::kMeterH, H_ - 220.0f);
+	Rect pic = L.pic;
+	float mh = std::min(lay::kMeterH, pic.h - 140.0f);
+	meter_rect = {};
 	if (mh < 120) return;
-	float mt = (H_ - mh) * 0.5f, mx = lay::kEdge;
+	float mt = pic.y + (pic.h - mh) * 0.5f, mx = lay::kEdge;
 	auto Y = [&](float f) { return mt + std::min(1.0f, std::max(0.0f, f)) * mh; };
 	Warning wk = st.warning.kind;
+	int po = p.owner;
+	p.owner = -1;
 
 	p.rrect({mx, mt, lay::kMeterW, mh}, 3, tok::scrim_light);
 	// comfortable box: 12 wide, 1.5 px rgba(255,255,255,.75) border, r6
@@ -593,7 +843,6 @@ void Ui::Impl::meter(Painter &p, const State &st)
 		float rr[4] = {4, 4, 0, 0};
 		p.rrect4({mx - 2, Y(m.scene_far), 10, Y(m.comfort_far) - Y(m.scene_far)}, rr, tok::warn, tok::clear, 0);
 	}
-	// screen-plane tick: 20x3 accent, centred on the bar
 	float tick = Y(m.screen) - 1.5f;
 	p.rrect({mx - 7, tick, 20, 3}, 1.5f, tok::accent);
 
@@ -604,30 +853,36 @@ void Ui::Impl::meter(Painter &p, const State &st)
 	acc.color = tok::accent;
 	TextStyle wrn = ts::meter;
 	wrn.color = tok::warn;
+	float label_w = text.measure(str::kScreen, acc);
 	p.text(lx, screen_top, str::kScreen, acc, true);
 	if (near) {
 		float c = (Y(m.comfort_near) + Y(m.scene_near)) * 0.5f;
 		p.text(lx, std::max(screen_top + l11 + 2, c - 10), str::kTooNear, wrn, true);
+		label_w = std::max(label_w, text.measure(str::kTooNear, wrn));
 	} else if (screen_top + l11 + 2 < mt + mh - l11) {
 		p.text(lx, mt + mh - l11, str::kNear, ts::meter, true);
 	}
 	if (deep) {
 		float c = (Y(m.scene_far) + Y(m.comfort_far)) * 0.5f;
 		p.text(lx, std::min(screen_top - l11 - 2, c - 10), str::kTooDeep, wrn, true);
+		label_w = std::max(label_w, text.measure(str::kTooDeep, wrn));
 	} else if (screen_top > mt + l11 + 2) {
 		p.text(lx, mt, str::kFar, ts::meter, true);
 	}
+	p.owner = po;
+	meter_rect = {mx - 7, mt, lx + label_w - (mx - 7), mh};
 }
 
 void Ui::Impl::reticle(Painter &p, const State &st, double t, Rect pic)
 {
 	float on = reticle_on.value(t);
+	reticle_shown = false;
 	if (on <= 0) return;
 	// Relaxes to the idle size 2 s after it was set (a pure function of
 	// time, so a frame at any t is the same however frames were spaced);
 	// held while locked or warning.
 	bool hold = st.reticle.locked || st.warning.kind != Warning::None;
-	float relax = hold ? 0.0f : ease_out((float)((t - reticle_t0 - lay::kReticleIdle) / reticle_relax.dur));
+	float relax = hold ? 0.0f : ease_out((float)((t - reticle_t0 - lay::kReticleIdle) / 0.18));
 	float scale = reticle_pop.value(t) * (1.0f - 0.28f * relax);
 	float size = lay::kReticle * scale, arm = lay::kArm * (0.75f + 0.25f * scale);
 	float cx = pic.x + last_rx * pic.w, cy = pic.y + last_ry * pic.h;
@@ -636,11 +891,13 @@ void Ui::Impl::reticle(Painter &p, const State &st, double t, Rect pic)
 	bool warn = st.warning.kind != Warning::None;
 	Color c = warn ? tok::warn : tok::accent;
 	float pa = p.alpha;
+	int po = p.owner;
+	p.owner = -1;
 	p.alpha *= on;
 	float x0 = cx - size * 0.5f, y0 = cy - size * 0.5f, x1 = x0 + size, y1 = y0 + size;
 	// Four corner brackets: a 6-radius rounded box stroked 2.5 inside,
 	// clipped to each arm-sized corner (CSS one-sided borders + radius).
-	const float k = 30;  // how far the hidden sides extend past the clip
+	const float k = 30;
 	{
 		float r[4] = {6, 0, 0, 0};
 		Rect clip{x0, y0, arm, arm};
@@ -661,6 +918,8 @@ void Ui::Impl::reticle(Painter &p, const State &st, double t, Rect pic)
 		Rect clip{x0, y1 - arm, arm, arm};
 		p.rrect4({x0, y1 - arm - k, arm + k, arm + k}, r, tok::clear, c, lay::kBracket, &clip);
 	}
+	reticle_rect = {x0, y0, size, size};
+	reticle_shown = true;
 	// Label chip, 12 below the box: 12/600, pad 4 9, r6, scrim .72.
 	std::string d = st.reticle.distance_m > 0 ? format_distance(st.reticle.distance_m) : std::string();
 	std::string label;
@@ -673,12 +932,14 @@ void Ui::Impl::reticle(Painter &p, const State &st, double t, Rect pic)
 		const char *what = st.can_focus ? str::kFocusAndDepth : str::kDepth;
 		label = d.empty() ? std::string(what) : d + str::kDot + what;
 	}
+	TextStyle ls = ts::reticle;
+	ls.color = c;
+	label = fit(label, ls, pic.w - 24 - 18 - (lock ? 18 : 0));
 	if (!label.empty()) {
-		TextStyle ls = ts::reticle;
-		ls.color = c;
 		float tw = text.measure(label, ls) + (lock ? 18 : 0);
 		float lhh = lh(12) + 8;
-		Rect r{cx - (tw + 18) * 0.5f, y1 + 12, tw + 18, lhh};
+		float lx = std::min(pic.x + pic.w - 12 - (tw + 18), std::max(pic.x + 12, cx - (tw + 18) * 0.5f));
+		Rect r{lx, y1 + 12, tw + 18, lhh};
 		p.rrect(r, 6, tok::scrim);
 		float tx = r.x + 9;
 		if (lock) {
@@ -686,14 +947,19 @@ void Ui::Impl::reticle(Painter &p, const State &st, double t, Rect pic)
 			tx += 18;
 		}
 		p.text(tx, r.y + 4, label, ls);
+		reticle_rect.h = r.y + r.h - y0;
+		reticle_rect.x = std::min(x0, r.x);
+		reticle_rect.w = std::max(x1, r.x + r.w) - reticle_rect.x;
 	}
 	p.alpha = pa;
+	p.owner = po;
 }
 
-void Ui::Impl::warning_card(Painter &p, const State &st, float pic_w, float chips_right, float chips_bottom)
+void Ui::Impl::warning_card(Painter &p, const State &st)
 {
 	float a = warn_on.value(now);
 	if (a <= 0) return;
+	Rect pic = L.pic;
 	Warning kind = last_warning;
 	std::string title = kind == Warning::TooDeep ? str::kTooDeepTitle : str::kTooNearTitle;
 	std::string body;
@@ -710,55 +976,160 @@ void Ui::Impl::warning_card(Painter &p, const State &st, float pic_w, float chip
 	// DepthHint card: bg .82, 1.5 warn border, pad 12 18, r14, gap 12; icon 22;
 	// title 15/600 over advice 13/400 (gap 2); one white button (r10, 13/600,
 	// pad 0 14, min-height 44, margin-left 8).
-	float tw = std::max(text.measure(title, ts::card_title), text.measure(body, ts::card_body));
-	float th = lh(15) + 2 + lh(13);
-	float bw = action ? text.measure(str::kUseFront, ts::card_button) + 28 : 0;
-	float content_h = std::max(22.0f, std::max(th, action ? 44.0f : 0.0f));
 	float bd = border(1.5f);
-	float cw = bd * 2 + 18 * 2 + 22 + 12 + tw + (action ? 20 + bw : 0);
-	float ch = bd * 2 + 12 * 2 + content_h;
-	float x = (pic_w - cw) * 0.5f, y = 28;
-	// Never cover the chips (the mock-up's card overlaps the size chip at
-	// 1280 wide; the native card drops below them instead).
-	if (x < chips_right + 12 && y < chips_bottom + 12) y = chips_bottom + 12;
-	y -= (1 - a) * 8;
+	float bw = action ? text.measure(str::kUseFront, ts::card_button) + 28 : 0;
+	// Two arrangements. Wide (the mock-up): [icon][title / advice][button] in
+	// one row. Stacked, when the title would not fit beside the button: the
+	// button goes under the text and the advice may take two lines.
+	float fixed_row = bd * 2 + 18 * 2 + 22 + 12 + (action ? 20 + bw : 0);
+	float fixed_col = bd * 2 + 18 * 2 + 22 + 12;
+	float title_w = text.measure(title, ts::card_title);
+	bool stacked = action && pic.w - 32 - fixed_row < title_w;
+	struct Shape {
+		float w = 0, h = 0, tw = 0;
+		std::string title;
+		std::vector<std::string> body;
+	};
+	auto shape = [&](float room) {
+		Shape sh;
+		float tw_max = std::max(40.0f, room - (stacked ? fixed_col : fixed_row));
+		sh.title = fit(title, ts::card_title, tw_max);
+		if (stacked) {
+			// greedy word wrap, two lines at most, the last one cut with "…"
+			std::string line, rest = body;
+			while (!rest.empty() && sh.body.size() < 2) {
+				if (sh.body.size() == 1 || text.measure(rest, ts::card_body) <= tw_max) {
+					sh.body.push_back(fit(rest, ts::card_body, tw_max));
+					break;
+				}
+				size_t cut = 0;
+				for (size_t i = 0; i < rest.size(); i++)
+					if (rest[i] == ' ' && text.measure(rest.substr(0, i), ts::card_body) <= tw_max) cut = i;
+				if (!cut) {
+					sh.body.push_back(fit(rest, ts::card_body, tw_max));
+					break;
+				}
+				sh.body.push_back(rest.substr(0, cut));
+				rest = rest.substr(cut + 1);
+			}
+		} else {
+			sh.body.push_back(fit(body, ts::card_body, tw_max));
+		}
+		sh.tw = text.measure(sh.title, ts::card_title);
+		for (const std::string &l : sh.body) sh.tw = std::max(sh.tw, text.measure(l, ts::card_body));
+		float th = lh(15) + 2 + lh(13) * (float)sh.body.size();
+		if (stacked) {
+			sh.tw = std::max(sh.tw, bw);
+			sh.w = fixed_col + sh.tw;
+			sh.h = bd * 2 + 12 * 2 + th + 12 + 44;
+		} else {
+			sh.w = fixed_row + sh.tw;
+			sh.h = bd * 2 + 12 * 2 + std::max(22.0f, std::max(th, action ? 44.0f : 0.0f));
+		}
+		return sh;
+	};
+
+	// Placement: the first spot clear of the chips, the meter, the reticle,
+	// the timer and any rail control living in the picture, trying in order
+	// top centre (the mock-up), under the chips, under the timer, the bottom
+	// of the picture; at each height centred first, then beside the meter
+	// (narrower, texts cut). With no clear spot, the least-covering one at
+	// the bottom.
+	std::vector<Rect> avoid = chip_rects;
+	if (meter_rect.w > 0) avoid.push_back(meter_rect);
+	if (reticle_shown) avoid.push_back(reticle_rect);
+	if (rec_shown) avoid.push_back(rec_pill_rect);
+	if (!L.pro_in_rail) avoid.push_back(L.pro);
+	if (!L.thumb_in_rail) avoid.push_back(L.thumb_r);
+	float beside = meter_rect.w > 0 ? meter_rect.x + meter_rect.w + 12 : pic.x + 16;
+	float right_of_thumb = L.thumb_in_rail ? pic.x + pic.w - 16 : L.thumb_r.x - 12;
+	// horizontal spans to centre the card in: the whole picture, beside the
+	// meter, and both again stopping short of a thumbnail living in the picture
+	struct Span {
+		float l, r;
+	} spans[4] = {{pic.x + 16, pic.x + pic.w - 16}, {beside, pic.x + pic.w - 16}, {pic.x + 16, right_of_thumb},
+	              {beside, right_of_thumb}};
+	float best = 1e30f;
+	Shape card_shape;
+	Rect card{};
+	for (int slot = 0; slot < 4 && best > 0; slot++) {
+		for (int mode = 0; mode < 4; mode++) {
+			float room = spans[mode].r - spans[mode].l;
+			if (room < 200) continue;
+			Shape sh = shape(room);
+			float cy = slot == 0 ? pic.y + 28
+			           : slot == 1 ? chips_bottom + 12
+			           : slot == 2 ? (rec_shown ? rec_pill_rect.y + rec_pill_rect.h + 12 : -1)
+			                       : pic.y + pic.h - 16 - sh.h;
+			if (cy < 0 || cy + sh.h > pic.y + pic.h - 8) continue;
+			Rect r{spans[mode].l + (room - sh.w) * 0.5f, cy, sh.w, sh.h};
+			float cover = 0;
+			for (const Rect &o : avoid) {
+				if (o.w <= 0 || !overlaps(r, o, 6)) continue;
+				float ix = std::min(r.x + r.w, o.x + o.w) - std::max(r.x, o.x);
+				float iy = std::min(r.y + r.h, o.y + o.h) - std::max(r.y, o.y);
+				cover += std::max(1.0f, std::max(0.0f, ix) * std::max(0.0f, iy));
+			}
+			float score = cover == 0 ? 0 : cover + (slot == 3 ? 0 : 1e6f);
+			if (score < best) {
+				best = score;
+				card = r;
+				card_shape = sh;
+			}
+			if (cover == 0) break;
+		}
+	}
+	if (card.w <= 0) {
+		card_shape = shape(pic.w - 32);
+		card = {pic.x + (pic.w - card_shape.w) * 0.5f, pic.y + 28, card_shape.w, card_shape.h};
+	}
+	card.y -= (1 - a) * 8;
 	float pa = p.alpha;
 	p.alpha *= a;
-	Rect card{x, y, cw, ch};
 	p.rrect(card, 14, tok::scrim_card, tok::warn, 1.5f);
-	p.absorb(card);
-	float cy = y + ch * 0.5f, cx = x + bd + 18;
-	p.icon(Icon::Warning, cx, cy - 11, 22, tok::warn);
+	if (a >= 1) p.absorb(card);  // only its own bounds: the reticle around it stays tappable
+	float th = lh(15) + 2 + lh(13) * (float)card_shape.body.size();
+	float text_top = stacked ? card.y + bd + 12 : card.y + card.h * 0.5f - th * 0.5f;
+	float cx = card.x + bd + 18;
+	p.icon(Icon::Warning, cx, stacked ? text_top + (lh(15) - 22) * 0.5f : card.y + card.h * 0.5f - 11, 22, tok::warn);
 	cx += 22 + 12;
-	p.text(cx, cy - th * 0.5f, title, ts::card_title);
-	p.text(cx, cy - th * 0.5f + lh(15) + 2, body, ts::card_body);
+	p.text(cx, text_top, card_shape.title, ts::card_title);
+	float ly = text_top + lh(15) + 2;
+	for (const std::string &l : card_shape.body) {
+		p.text(cx, ly, l, ts::card_body);
+		ly += lh(13);
+	}
 	if (action) {
-		Rect b{cx + tw + 20, cy - 22, bw, 44};
+		Rect b = stacked ? Rect{cx, ly + 12, bw, 44} : Rect{cx + card_shape.tw + 20, card.y + card.h * 0.5f - 22, bw, 44};
 		p.rrect(b, 10, tok::ink);
 		float pr = press_anim(kCtlWarningAction).value(now);
 		if (pr > 0) p.rrect(b, 10, rgb(0x0B0C0F, 0.12f * pr));
-		p.text(b.x + 14, cy - lh(13) * 0.5f, str::kUseFront, ts::card_button);
+		p.owner = kCtlWarningAction;
+		p.text(b.x + 14, b.y + 22 - lh(13) * 0.5f, str::kUseFront, ts::card_button);
+		p.owner = 0;
 		if (a >= 1) p.hit(kCtlWarningAction, b);
 	}
 	p.alpha = pa;
 }
 
-void Ui::Impl::record_pill(Painter &p, const State &st, float pic_w)
+void Ui::Impl::record_pill(Painter &p, const State &st)
 {
 	float a = rec_on.value(now);
+	rec_shown = false;
 	if (a <= 0) return;
+	Rect pic = L.pic;
 	float pa = p.alpha;
 	p.alpha *= a;
 	// 4 px progress line along the top of the picture, mark at the clip target.
 	if (st.clip_target_s > 0) {
 		double scale = std::max(st.rec_elapsed_s, st.clip_target_s);
 		float f = (float)(st.rec_elapsed_s / scale), m = (float)(st.clip_target_s / scale);
-		p.rrect({0, 0, pic_w, 4}, 0, rgb(0x0A0B0E, 0.5f));
-		p.rrect({0, 0, pic_w * f, 4}, 0, tok::record);
-		p.rrect({std::min(pic_w - 2, pic_w * m), -3, 2, 10}, 0, tok::ink);
+		p.rrect({pic.x, pic.y, pic.w, 4}, 0, rgb(0x0A0B0E, 0.5f));
+		p.rrect({pic.x, pic.y, pic.w * f, 4}, 0, tok::record);
+		p.rrect({pic.x + std::min(pic.w - 2, pic.w * m), pic.y, 2, 7}, 0, tok::ink);
 	}
 	// Timer pill: bg .78, pad 9 16, r999, gap 10: 10 px dot, 17/600 time,
-	// 13/500 clip target.
+	// 13/500 clip target. Top centre; under the chips when they would meet.
 	std::string time = format_clock(st.rec_elapsed_s);
 	std::string target;
 	if (st.clip_target_s > 0) {
@@ -766,10 +1137,20 @@ void Ui::Impl::record_pill(Painter &p, const State &st, float pic_w)
 		std::snprintf(b, sizeof b, "%.0f s", st.clip_target_s);
 		target = std::string(str::kGalleryClip) + str::kDot + b;
 	}
-	float w1 = text.measure(time, ts::timer), w2 = target.empty() ? 0 : text.measure(target, ts::timer_target);
+	float w1 = text.measure(time, ts::timer);
+	float room = pic.w - 32 - (16 + 20 + w1 + 16);
+	if (!target.empty()) target = fit(target, ts::timer_target, room - 10);
+	float w2 = target.empty() ? 0 : text.measure(target, ts::timer_target);
 	float pw = 16 + 10 + 10 + w1 + (target.empty() ? 0 : 10 + w2) + 16;
 	float ph = lh(17) + 18;
-	Rect r{(pic_w - pw) * 0.5f, 22, pw, ph};
+	Rect r{pic.x + (pic.w - pw) * 0.5f, pic.y + 22, pw, ph};
+	bool clash = false;
+	for (const Rect &c : chip_rects)
+		if (overlaps(r, c, 8)) clash = true;
+	if (!L.pro_in_rail && overlaps(r, L.pro, 8)) clash = true;
+	if (clash) r.y = std::max(chips_bottom, L.pro_in_rail ? 0.0f : L.pro.y + L.pro.h) + 10;
+	rec_pill_rect = r;
+	rec_shown = true;
 	p.rrect(r, ph * 0.5f, tok::scrim_rec);
 	float cy = r.y + ph * 0.5f, x = r.x + 16;
 	bool paused = st.rec == RecState::Paused;
@@ -779,10 +1160,7 @@ void Ui::Impl::record_pill(Painter &p, const State &st, float pic_w)
 	if (paused) tst.color = tok::ink_dim;
 	p.text(x, cy - lh(17) * 0.5f, time, tst);
 	x += w1 + 10;
-	if (!target.empty()) {
-		// baseline-aligned with the time (align-items: center on boxes)
-		p.text(x, cy - lh(13) * 0.5f, target, ts::timer_target);
-	}
+	if (!target.empty()) p.text(x, cy - lh(13) * 0.5f, target, ts::timer_target);
 	p.alpha = pa;
 }
 
@@ -795,7 +1173,8 @@ void Ui::Impl::camera_card(Painter &p, const State &st, Rect pic)
 	const char *act = last_status == CameraStatus::Paused ? str::kResume : str::kTryAgain;
 	// Panel style (UI.md "States not drawn"): .92 panel, 1 px border, r20;
 	// one sentence (15/500) and one white action (44 tall, r12, 15/600).
-	float tw = text.measure(msg, ts::row_label);
+	std::string m = fit(msg, ts::row_label, pic.w - 32 - 48);
+	float tw = text.measure(m, ts::row_label);
 	float bw = text.measure(act, ts::card_action) + 36;
 	float cw = std::max(tw, bw) + 48;
 	float ch = 24 + lh(15) + 16 + 44 + 24;
@@ -803,53 +1182,50 @@ void Ui::Impl::camera_card(Painter &p, const State &st, Rect pic)
 	float pa = p.alpha;
 	p.alpha *= a;
 	p.rrect(r, 20, tok::panel, tok::panel_border, 1);
-	p.absorb(r);
-	p.text(r.x + (cw - tw) * 0.5f, r.y + 24, msg, ts::row_label);
+	if (a >= 1) p.absorb(r);
+	p.text(r.x + (cw - tw) * 0.5f, r.y + 24, m, ts::row_label);
 	Rect b{r.x + (cw - bw) * 0.5f, r.y + 24 + lh(15) + 16, bw, 44};
 	p.rrect(b, 12, tok::ink);
 	float pr = press_anim(kCtlCameraCardAction).value(now);
 	if (pr > 0) p.rrect(b, 12, rgb(0x0B0C0F, 0.12f * pr));
+	p.owner = kCtlCameraCardAction;
 	p.text(b.x + 18, b.y + (44 - lh(15)) * 0.5f, act, ts::card_action);
+	p.owner = 0;
 	if (a >= 1) p.hit(kCtlCameraCardAction, b);
 	p.alpha = pa;
 }
 
 void Ui::Impl::rail(Painter &p, const State &st, double t)
 {
-	float W_ = W(), H_ = H();
-	float rx = W_ - lay::kRail, cx = rx + lay::kRail * 0.5f;
-	p.rrect({rx, 0, lay::kRail, H_}, 0, tok::scrim);
-	p.absorb({rx, 0, lay::kRail, H_});
+	const RailLayout &R = L;
+	p.rrect(R.rail, 0, tok::scrim);
+	p.absorb(R.rail);
 	float rec = rec_on.value(t), vid = video.value(t);
 	bool idle = st.rec == RecState::Idle;
 	float pa = p.alpha;
+	// Rail controls living in the picture hide under an open pro panel
+	// (landscape: it spans the picture's right side top to bottom).
+	bool panel_covers_pro = !R.pro_in_rail && !R.portrait && pro_open.value(t) > 0;
+	bool panel_covers_thumb = !R.thumb_in_rail && !R.portrait && pro_open.value(t) > 0;
 
-	// flex column, space-between, padding 24: [pro 48] [group] [thumb 60]
-	float seg_bw = std::max(text.measure(str::kPhoto, ts::seg_rail_on), text.measure(str::kVideo, ts::seg_rail_off)) + 28;
-	float seg_w = seg_bw + 8, seg_h = 4 + 44 + 4 + 44 + 4;
-	float g_idle = seg_h + lay::kGroupGap + lay::kShutter + lay::kGroupGap + lay::kRound;
-	float g_rec = lay::kRound + lay::kGroupGap + lay::kShutter + lay::kGroupGap + lay::kRound;
-	float inner = H_ - 2 * lay::kRailPad;
-	float y_idle = lay::kRailPad + lay::kRound + (inner - lay::kRound - g_idle - lay::kThumb) * 0.5f;
-	float y_rec = lay::kRailPad + lay::kRound + (inner - lay::kRound - g_rec - lay::kThumb) * 0.5f;
-
-	// Pro button (top): control fill, white while the panel is open.
-	{
+	// Pro button: control fill (scrim when it sits on the picture), white
+	// while the panel is open.
+	if (!panel_covers_pro) {
 		float open = pro_open.value(t), pr = press_anim(kCtlPro).value(t);
 		p.alpha = pa * (1 - rec);
-		float cy = lay::kRailPad + 24;
-		Color bg = mix(rgb(0xFFFFFF, 0.12f + 0.12f * pr), tok::ink, open);
-		p.circle(cx, cy, lay::kRound, bg);
+		float cx = R.pro.x + 24, cy = R.pro.y + 24;
+		Color base = R.pro_in_rail ? rgb(0xFFFFFF, 0.12f + 0.12f * pr) : mix(tok::scrim, rgb(0x2A2B30, 0.9f), pr);
+		p.circle(cx, cy, lay::kRound, mix(base, tok::ink, open));
 		p.icon(Icon::Sliders, cx - 11, cy - 11, 22, mix(tok::ink, tok::ground, open));
-		if (idle) p.hit(kCtlPro, {cx - 24, cy - 24, 48, 48});
+		if (idle) p.hit(kCtlPro, R.pro);
 	}
-	// Thumbnail (bottom): 60, r14, 2 px white border over the last capture.
-	{
+	// Thumbnail: r14, 2 px white border over the last capture.
+	if (!panel_covers_thumb) {
 		p.alpha = pa * (1 - rec);
-		Rect r{cx - 30, H_ - lay::kRailPad - lay::kThumb, lay::kThumb, lay::kThumb};
+		Rect r = R.thumb_r;
 		float pr = press_anim(kCtlThumbnail).value(t);
 		if (st.thumbnail_available) {
-			p.rrect(r, 14, rgb(0x33395A));
+			p.rrect(r, 14, rgb(0xFFFFFF, 0.06f));
 			p.image(kSlotThumbnail, {r.x + 2, r.y + 2, r.w - 4, r.h - 4}, 12, st.thumbnail_aspect);
 			if (pr > 0) p.rrect(r, 14, rgb(0x000000, 0.25f * pr));
 			p.rrect(r, 14, tok::clear, tok::ink, 2);
@@ -858,25 +1234,30 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 			p.rrect(r, 14, rgb(0xFFFFFF, 0.06f), rgb(0xFFFFFF, 0.35f), 2);
 		}
 	}
-	// Mode switch (vertical segmented): rgba(.1) r14 pad 4 gap 4; buttons
-	// 44 tall r10; PHOTO/VIDEO 12 caps +.06em, 700 on white / 600 off.
+	// Mode switch: rgba(.1) r14 pad 4 gap 4; buttons 44 r10; PHOTO/VIDEO 12
+	// caps +.06em, 700 on white / 600 off. Vertical in landscape.
 	{
 		p.alpha = pa * (1 - rec);
-		float y = y_idle;
-		Rect r{cx - seg_w * 0.5f, y, seg_w, seg_h};
+		Rect r = R.seg;
 		p.rrect(r, 14, tok::segment_bg_rail);
-		p.rrect({r.x + 4, r.y + 4 + vid * 48, seg_bw, 44}, 10, tok::ink);
+		auto seg_btn = [&](float i) {
+			return R.portrait ? Rect{r.x + 4 + i * (R.seg_bw + 4), r.y + 4, R.seg_bw, 44}
+			                  : Rect{r.x + 4, r.y + 4 + i * 48, R.seg_bw, 44};
+		};
+		p.rrect(seg_btn(vid), 10, tok::ink);
 		const char *labels[2] = {str::kPhoto, str::kVideo};
 		int ids[2] = {kCtlModePhoto, kCtlModeVideo};
 		for (int i = 0; i < 2; i++) {
-			Rect b{r.x + 4, r.y + 4 + 48 * (float)i, seg_bw, 44};
+			Rect b = seg_btn((float)i);
 			float on = 1.0f - std::abs(vid - (float)i);
-			TextStyle s = (i == (int)st.mode) ? ts::seg_rail_on : ts::seg_rail_off;
-			s.color = mix(tok::ink, tok::ground, std::max(0.0f, on));
+			TextStyle sty = (i == (int)st.mode) ? ts::seg_rail_on : ts::seg_rail_off;
+			sty.color = mix(tok::ink, tok::ground, std::max(0.0f, on));
 			float pr = press_anim(ids[i]).value(t);
 			if (pr > 0 && i != (int)st.mode) p.rrect(b, 10, rgb(0xFFFFFF, 0.08f * pr));
-			float tw = text.measure(labels[i], s);
-			p.text(b.x + (b.w - tw) * 0.5f, b.y + (44 - lh(12)) * 0.5f, labels[i], s);
+			float tw = text.measure(labels[i], sty);
+			p.owner = ids[i];
+			p.text(b.x + (b.w - tw) * 0.5f, b.y + (44 - lh(12)) * 0.5f, labels[i], sty);
+			p.owner = 0;
 			if (idle) p.hit(ids[i], b);
 		}
 	}
@@ -884,9 +1265,8 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 	// disc; recording = 32 r8 record square (stop).
 	{
 		p.alpha = pa;
-		float cy_idle = y_idle + seg_h + lay::kGroupGap + lay::kShutter * 0.5f;
-		float cy_rec = y_rec + lay::kRound + lay::kGroupGap + lay::kShutter * 0.5f;
-		float cy = cy_idle + (cy_rec - cy_idle) * rec;
+		float cx = R.shutter_idle.x + (R.shutter_rec.x - R.shutter_idle.x) * rec;
+		float cy = R.shutter_idle.y + (R.shutter_rec.y - R.shutter_idle.y) * rec;
 		p.circle(cx, cy, lay::kShutter, tok::clear, tok::ink, 4);
 		float pr = press_anim(kCtlShutter).value(t);
 		float d = (66.0f + (32.0f - 66.0f) * rec) * (1.0f - 0.1f * pr);
@@ -895,61 +1275,33 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 		p.rrect({cx - d * 0.5f, cy - d * 0.5f, d, d}, rad, c);
 		p.hit(kCtlShutter, {cx - 42, cy - 42, 84, 84});
 	}
-	// Flip camera (idle) / pause (recording) share the bottom slot; the
-	// photo-while-recording button appears above the shutter.
 	{
 		p.alpha = pa * (1 - rec);
-		float cy = y_idle + seg_h + lay::kGroupGap + lay::kShutter + lay::kGroupGap + 24;
 		float pr = press_anim(kCtlFlip).value(t);
-		p.circle(cx, cy, lay::kRound, rgb(0xFFFFFF, 0.12f + 0.12f * pr));
-		p.icon(Icon::Flip, cx - 11, cy - 11, 22, tok::ink);
-		if (idle) p.hit(kCtlFlip, {cx - 24, cy - 24, 48, 48});
+		p.circle(R.flip.x, R.flip.y, lay::kRound, rgb(0xFFFFFF, 0.12f + 0.12f * pr));
+		p.icon(Icon::Flip, R.flip.x - 11, R.flip.y - 11, 22, tok::ink);
+		if (idle) p.hit(kCtlFlip, {R.flip.x - 24, R.flip.y - 24, 48, 48});
 	}
 	if (rec > 0) {
 		p.alpha = pa * rec;
-		float cy = y_rec + 24;
 		float pr = press_anim(kCtlPhotoWhileRec).value(t);
-		p.circle(cx, cy, lay::kRound, tok::clear, tok::ink, 2);
-		float d = 36 * (1.0f - 0.1f * pr);
-		p.circle(cx, cy, d, tok::ink);
-		if (!idle) p.hit(kCtlPhotoWhileRec, {cx - 24, cy - 24, 48, 48});
-		cy = y_rec + lay::kRound + lay::kGroupGap + lay::kShutter + lay::kGroupGap + 24;
+		p.circle(R.pwr.x, R.pwr.y, lay::kRound, tok::clear, tok::ink, 2);
+		p.circle(R.pwr.x, R.pwr.y, 36 * (1.0f - 0.1f * pr), tok::ink);
+		if (!idle) p.hit(kCtlPhotoWhileRec, {R.pwr.x - 24, R.pwr.y - 24, 48, 48});
 		pr = press_anim(kCtlPause).value(t);
-		p.circle(cx, cy, lay::kRound, rgb(0xFFFFFF, 0.12f + 0.12f * pr));
-		p.icon(st.rec == RecState::Paused ? Icon::Play : Icon::Pause, cx - 10, cy - 10, 20, tok::ink);
-		if (!idle) p.hit(kCtlPause, {cx - 24, cy - 24, 48, 48});
+		p.circle(R.pause.x, R.pause.y, lay::kRound, rgb(0xFFFFFF, 0.12f + 0.12f * pr));
+		p.icon(st.rec == RecState::Paused ? Icon::Play : Icon::Pause, R.pause.x - 10, R.pause.y - 10, 20, tok::ink);
+		if (!idle) p.hit(kCtlPause, {R.pause.x - 24, R.pause.y - 24, 48, 48});
 	}
 	p.alpha = pa;
 }
 
-void Ui::Impl::pro_panel(Painter &p, const State &st, double t)
+// The panel's scrolling content (focus, depth plane, exposure, switches),
+// from (x, y) dp, `w` wide. Returns its height. Painted for real or in a
+// dry pass that only measures.
+float Ui::Impl::pro_content(Painter &p, const State &st, float x, float y0, float w, bool live)
 {
-	float a = pro_open.value(t);
-	if (a <= 0) return;
-	float W_ = W(), H_ = H();
-	float pa = p.alpha, pox = p.ox;
-	p.alpha *= a;
-	p.ox += (1 - a) * 24;
-	// 340 wide, 16 from the rail and the edges; .92 panel, 1 px border, r20,
-	// padding 22, sections 22 apart.
-	Rect panel{W_ - lay::kRail - lay::kPanelGap - lay::kPanelW, lay::kPanelGap, lay::kPanelW, H_ - 2 * lay::kPanelGap};
-	p.rrect(panel, 20, tok::panel, tok::panel_border, 1);
-	p.absorb(panel);
-	bool live = a >= 1;
-	float x = panel.x + 1 + lay::kPanelPad, w = panel.w - 2 - 2 * lay::kPanelPad;
-	float y = panel.y + 1 + lay::kPanelPad;
-
-	// Header: 17/600 title; 44 close button with -10 margins.
-	{
-		float row = 24;
-		p.text(x, y + (row - lh(17)) * 0.5f, str::kProControls, ts::panel_title);
-		Rect b{x + w + 10 - 44, y - 10, 44, 44};
-		float pr = press_anim(kCtlProClose).value(t);
-		if (pr > 0) p.circle(b.x + 22, b.y + 22, 36, rgb(0xFFFFFF, 0.10f * pr));
-		p.icon(Icon::Close, b.x + 12, b.y + 12, 20, tok::ink);
-		if (live) p.hit(kCtlProClose, b);
-		y += row + 22;
-	}
+	float y = y0;
 	float hdr = lh(15);
 	if (st.can_focus) {
 		TextStyle v = ts::section_value;
@@ -965,11 +1317,12 @@ void Ui::Impl::pro_panel(Painter &p, const State &st, double t)
 		const char *cap = st.pro.focus_mode == FocusMode::Linked ? str::kCapLinked
 		                  : st.pro.focus_mode == FocusMode::Lock ? str::kCapLock
 		                                                         : str::kCapManual;
-		float w0 = text.measure(str::kMinFocus, ts::caption), w1 = text.measure(cap, ts::caption),
-		      w2 = text.measure(str::kInf, ts::caption);
+		float w0 = text.measure(str::kMinFocus, ts::caption), w2 = text.measure(str::kInf, ts::caption);
+		std::string c = fit(cap, ts::caption, w - w0 - w2 - 16);
+		float w1 = text.measure(c, ts::caption);
 		float gap = (w - w0 - w1 - w2) * 0.5f;
 		p.text(x, y, str::kMinFocus, ts::caption);
-		p.text(x + w0 + gap, y, cap, ts::caption);
+		p.text(x + w0 + gap, y, c, ts::caption);
 		p.text(x + w - w2, y, str::kInf, ts::caption);
 		y += lh(11) + 22;
 	}
@@ -995,7 +1348,6 @@ void Ui::Impl::pro_panel(Painter &p, const State &st, double t)
 		          rgb(0xFFFFFF, 0.5f), live);
 		y += 28 + 22;
 	}
-	// Switch list: top divider, 52-tall rows each with a bottom divider.
 	{
 		p.line_h(x, x + w, y, 1, tok::divider);
 		y += 1;
@@ -1009,15 +1361,18 @@ void Ui::Impl::pro_panel(Painter &p, const State &st, double t)
 		for (int i = 0; i < 3; i++) {
 			const Row &r = rows[i];
 			float rh = 52, cy = y + rh * 0.5f;
-			float pr = press_anim(r.id).value(t);
+			float pr = press_anim(r.id).value(now);
 			if (pr > 0) p.rrect({x - 8, y, w + 16, rh}, 8, rgb(0xFFFFFF, 0.05f * pr));
+			float lw = w - 50 - 12;
+			p.owner = r.id;
 			if (r.sub) {
 				float th = lh(15) + 2 + lh(12);
-				p.text(x, cy - th * 0.5f, r.label, ts::row_label);
-				p.text(x, cy - th * 0.5f + lh(15) + 2, r.sub, ts::row_sub);
+				p.text(x, cy - th * 0.5f, fit(r.label, ts::row_label, lw), ts::row_label);
+				p.text(x, cy - th * 0.5f + lh(15) + 2, fit(r.sub, ts::row_sub, lw), ts::row_sub);
 			} else {
-				p.text(x, cy - lh(15) * 0.5f, r.label, ts::row_label);
+				p.text(x, cy - lh(15) * 0.5f, fit(r.label, ts::row_label, lw), ts::row_label);
 			}
+			p.owner = 0;
 			toggle(p, r.id, x + w - 50, cy - 15, r.on);
 			if (live) p.hit(r.id, {x, y, w, rh});
 			y += rh;
@@ -1027,36 +1382,112 @@ void Ui::Impl::pro_panel(Painter &p, const State &st, double t)
 			}
 		}
 	}
+	return y - y0;
+}
+
+void Ui::Impl::pro_panel(Painter &p, const State &st, double t)
+{
+	float a = pro_open.value(t);
+	panel_rect = {};
+	if (a <= 0) return;
+	Rect pic = L.pic;
+	float pa = p.alpha, pox = p.ox;
+	p.alpha *= a;
+	p.ox += (1 - a) * 24;
+	bool live = a >= 1;
+	// 340 wide, 16 from the rail and the picture's edges; .92 panel, 1 px
+	// border, r20, padding 22, sections 22 apart. Landscape: full height (the
+	// mock-up). Portrait: above the rail, as tall as its content allows.
+	float pw = std::min(lay::kPanelW, pic.w - 32);
+	float inner_w = pw - 2 - 2 * lay::kPanelPad;
+	float header = 24 + 22;
+	Painter dry = p;
+	dry.dry = true;
+	float content_h = pro_content(dry, st, 0, 0, inner_w, false);
+	Rect panel;
+	if (L.portrait) {
+		float top_min = std::max(chips_bottom, L.pro_in_rail ? 0.0f : L.pro.y + L.pro.h) + 12;
+		float want = 1 + lay::kPanelPad + header + content_h + lay::kPanelPad + 1;
+		float bottom = pic.y + pic.h - lay::kPanelGap;
+		float top = std::max(top_min, bottom - want);
+		panel = {pic.x + pic.w - lay::kPanelGap - pw, top, pw, bottom - top};
+	} else {
+		panel = {pic.x + pic.w - lay::kPanelGap - pw, pic.y + lay::kPanelGap, pw, pic.h - 2 * lay::kPanelGap};
+	}
+	panel_rect = panel;
+	p.rrect(panel, 20, tok::panel, tok::panel_border, 1);
+	p.absorb(panel);
+	float x = panel.x + 1 + lay::kPanelPad;
+	float y = panel.y + 1 + lay::kPanelPad;
+
+	// Header (fixed): 17/600 title; 44 close button with -10 margins.
+	{
+		float row = 24;
+		std::string title = fit(str::kProControls, ts::panel_title, inner_w - 44);
+		p.text(x, y + (row - lh(17)) * 0.5f, title, ts::panel_title);
+		Rect b{x + inner_w + 10 - 44, y - 10, 44, 44};
+		float pr = press_anim(kCtlProClose).value(t);
+		if (pr > 0) p.circle(b.x + 22, b.y + 22, 36, rgb(0xFFFFFF, 0.10f * pr));
+		p.icon(Icon::Close, b.x + 12, b.y + 12, 20, tok::ink);
+		if (live) p.hit(kCtlProClose, b);
+		y += header;
+	}
+	// Content: scrolls inside the panel when taller than the room left.
+	float view_top = y, view_bottom = panel.y + panel.h - 1 - 8;
+	float view_h = std::max(0.0f, view_bottom - view_top);
+	pro_scroll_max = std::max(0.0f, content_h - view_h + (content_h > view_h ? lay::kPanelPad - 8 : 0));
+	pro_scroll = std::min(pro_scroll, pro_scroll_max);
+	Rect view{panel.x + 1, view_top - 6, panel.w - 2, view_h + 6};
+	if (pro_scroll_max > 0 && live) p.hit(-3, view, HitKind::Scroll);
+	p.clip(view);
+	p.in_scroll = pro_scroll_max > 0;
+	pro_content(p, st, x, y - pro_scroll, inner_w, live);
+	p.in_scroll = false;
+	p.clip_off();
+	if (pro_scroll_max > 0) {
+		// scroll position: a 3 dp bar inside the right edge
+		float frac = view_h / (view_h + pro_scroll_max);
+		float bh = std::max(24.0f, view_h * frac);
+		float by = view_top + (view_h - bh) * (pro_scroll / pro_scroll_max);
+		p.rrect({panel.x + panel.w - 8, by, 3, bh}, 1.5f, rgb(0xFFFFFF, 0.3f));
+	}
 	p.alpha = pa;
 	p.ox = pox;
 }
 
 void Ui::Impl::paint_viewfinder(Painter &p, const State &st, double t)
 {
-	float W_ = W(), H_ = H();
-	float pic_w = W_ - lay::kRail;
-	Rect pic{0, 0, pic_w, H_};
-	picture = {0, 0, pic_w * s, H_ * s};
+	L = rail_layout(st);
+	Rect pic = L.pic;
+	picture = {pic.x * s, pic.y * s, pic.w * s, pic.h * s};
 	bool live = st.camera_status == CameraStatus::Live;
 
 	if (st.pro.grid && live) {
 		// Rule of thirds over the picture: 1 px, 28 % white.
 		for (int i = 1; i <= 2; i++) {
-			p.line_v(pic_w * (float)i / 3.0f - 0.5f, 0, H_, 1, tok::grid);
-			p.line_h(0, pic_w, H_ * (float)i / 3.0f - 0.5f, 1, tok::grid);
+			p.line_v(pic.x + pic.w * (float)i / 3.0f - 0.5f, pic.y, pic.y + pic.h, 1, tok::grid);
+			p.line_h(pic.x, pic.x + pic.w, pic.y + pic.h * (float)i / 3.0f - 0.5f, 1, tok::grid);
 		}
 	}
+	meter_rect = {};
 	if (st.meter.visible && live) meter(p, st);
 	reticle(p, st, t, pic);
-	float chips_right = chips(p, st, lay::kEdge, lay::kChipTop);
-	float chips_bottom = lay::kChipTop + lh(12) + 10;
+
+	// Chips stop short of whatever shares their row: the open pro panel
+	// (landscape), the pro button when it lives in the picture, the edge.
+	float limit = pic.x + pic.w - 16;
+	if (!L.pro_in_rail) limit = std::min(limit, L.pro.x - 8);
+	if (!L.portrait && pro_open.to > 0)
+		limit = std::min(limit, pic.x + pic.w - lay::kPanelGap - std::min(lay::kPanelW, pic.w - 32) - 12);
+	chips(p, st, lay::kEdge, pic.y + lay::kChipTop, limit);
 
 	std::string hint = !st.viewer_tracked ? str::kHintViewerLost : st.can_focus ? str::kHintFocus : str::kHintDepth;
 	if (hint_on.to > 0) last_hint = hint;
-	pill(p, pic_w * 0.5f, H_ - 26, last_hint, hint_on.value(t));
+	float hint_w = pic.w - 32 - (L.thumb_in_rail ? 0 : 2 * (L.thumb + 24));
+	pill(p, pic.x + pic.w * 0.5f, pic.y + pic.h - 26, last_hint, hint_on.value(t), hint_w);
 
-	warning_card(p, st, pic_w, chips_right, chips_bottom);
-	record_pill(p, st, pic_w);
+	record_pill(p, st);
+	warning_card(p, st);
 	camera_card(p, st, pic);
 	rail(p, st, t);
 	pro_panel(p, st, t);
@@ -1067,7 +1498,7 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 	const ReviewState &rv = st.review;
 	float W_ = W(), H_ = H();
 
-	// Top bar: 72, scrim, padding 0 20, space-between.
+	// Top bar: 72, scrim, padding 0 20, space-between [back][centre][2D, delete].
 	p.rrect({0, 0, W_, lay::kTopBar}, 0, tok::scrim);
 	p.absorb({0, 0, W_, lay::kTopBar});
 	float cy = lay::kTopBar * 0.5f;
@@ -1077,29 +1508,44 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 	if (two_d) s3.color = tok::ink_dim;
 	const char *dim = two_d ? str::k2D : str::k3D;
 	float chip_w = text.measure(dim, s3) + 18;
-	float when_w = text.measure(rv.when, ts::when), info_w = text.measure(rv.info, ts::info);
-	float centre_w = chip_w + 10 + when_w + 10 + info_w;
 	float b2d_w = std::max(44.0f, text.measure(str::k2D, ts::small_button) + 24);
 	float right_w = b2d_w + 6 + 44;
+	// The centre group gives way first: info, then the date, end in "…".
+	float centre_room = W_ - 40 - back_w - right_w - 2 * 12;
+	std::string when = rv.when, info = rv.info;
+	float when_w = text.measure(when, ts::when), info_w = text.measure(info, ts::info);
+	if (chip_w + 10 + when_w + 10 + info_w > centre_room) {
+		info = fit(info, ts::info, centre_room - chip_w - 10 - when_w - 10);
+		if (text.measure(info, ts::info) < 48) info.clear();
+		info_w = info.empty() ? 0 : text.measure(info, ts::info);
+		if (chip_w + 10 + when_w + (info.empty() ? 0 : 10 + info_w) > centre_room) {
+			when = fit(when, ts::when, centre_room - chip_w - 10);
+			when_w = when.empty() ? 0 : text.measure(when, ts::when);
+		}
+	}
+	float centre_w = chip_w + (when.empty() ? 0 : 10 + when_w) + (info.empty() ? 0 : 10 + info_w);
 	float free = W_ - 40 - back_w - centre_w - right_w;
 	{
 		Rect b{20, cy - 22, back_w, 44};
 		float pr = press_anim(kCtlBack).value(t);
 		if (pr > 0) p.rrect(b, 12, rgb(0xFFFFFF, 0.12f * pr));
 		p.icon(Icon::Back, b.x + 6, cy - 11, 22, tok::ink);
+		p.owner = kCtlBack;
 		p.text(b.x + 36, cy - lh(15) * 0.5f, str::kCamera, ts::back);
+		p.owner = 0;
 		p.hit(kCtlBack, b);
 	}
-	{
-		float x = 20 + back_w + std::max(0.0f, free * 0.5f);
+	if (centre_room >= chip_w) {
+		float x = 20 + back_w + std::max(12.0f, free * 0.5f);
 		float ch = lh(12) + 10;
 		p.rrect({x, cy - ch * 0.5f, chip_w, ch}, 6, two_d ? tok::scrim_light : tok::ink);
 		p.text(x + 9, cy - ch * 0.5f + 5, dim, s3);
 		x += chip_w + 10;
-		// texts share a baseline (align-items: center on equal-ascent boxes)
-		p.text(x, cy - lh(15) * 0.5f, rv.when, ts::when);
-		x += when_w + 10;
-		p.text(x, cy - lh(13) * 0.5f, rv.info, ts::info);
+		if (!when.empty()) {
+			p.text(x, cy - lh(15) * 0.5f, when, ts::when);
+			x += when_w + 10;
+		}
+		if (!info.empty()) p.text(x, cy - lh(13) * 0.5f, info, ts::info);
 	}
 	{
 		float x = W_ - 20 - right_w;
@@ -1109,7 +1555,9 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 		TextStyle bs = ts::small_button;
 		if (rv.show_2d) bs.color = tok::ground;
 		float tw = text.measure(str::k2D, bs);
+		p.owner = kCtlToggle2D;
 		p.text(b.x + (b.w - tw) * 0.5f, cy - lh(13) * 0.5f, str::k2D, bs);
+		p.owner = 0;
 		p.hit(kCtlToggle2D, b);
 		Rect d{x + b2d_w + 6, cy - 22, 44, 44};
 		pr = press_anim(kCtlDelete).value(t);
@@ -1118,21 +1566,48 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 		p.hit(kCtlDelete, d);
 	}
 
-	// Bottom bar: bg .78, padding 18 24, gap 36: [slider][slider][actions].
+	// Bottom bar: bg .78, padding 18 24, gap 36: [slider][slider][actions] in
+	// one row; on narrow surfaces the actions take a second row.
 	float col_h = lh(14) + 8 + 28;
-	float bar_h = 36 + std::max(52.0f, col_h);
-	float by = H_ - bar_h;
-	p.rrect({0, by, W_, bar_h}, 0, tok::scrim_rec);
-	p.absorb({0, by, W_, bar_h});
-	float bcy = by + bar_h * 0.5f;
 	float bd = border(1.5f);
 	float player_w = bd * 2 + 18 + 20 + 8 + text.measure(str::kOpenInPlayer, ts::action) + 18;
 	float gallery_w = 20 + 20 + 8 + text.measure(str::kPostToGallery, ts::primary) + 20;
 	float actions_w = player_w + 10 + gallery_w;
 	bool first_col = rv.is_video || rv.has_depth_map;
 	int ncol = first_col ? 2 : 1;
-	float col_w = (W_ - 48 - actions_w - 36.0f * (float)ncol) / (float)ncol;
-	float x = 24, ytop = bcy - col_h * 0.5f;
+	// A slider column needs its label and value side by side (never cut):
+	// one row [sliders][actions] when that fits, else the actions get a row,
+	// else every slider gets its own row too.
+	float need = 0;
+	{
+		float vmax = std::max(text.measure(str::kAsShot + std::string(str::kDot) + "10.0 m", ts::review_value),
+		                      text.measure("00:00:00 / 00:00:00", ts::review_value));
+		for (const char *l : {str::kBlur, str::kDepthPlane, str::kClip})
+			need = std::max(need, text.measure(l, ts::review_section) + 16 + vmax);
+		need = std::max(need, 160.0f);
+	}
+	float one_row_col = (W_ - 48 - actions_w - 36.0f * (float)ncol) / (float)ncol;
+	float two_row_col = (W_ - 48 - 36.0f * (float)(ncol - 1)) / (float)ncol;
+	int arrangement = one_row_col >= need ? 0 : two_row_col >= need ? 1 : 2;
+	int slider_rows = arrangement == 2 ? ncol : 1;
+	float rows_h = (float)slider_rows * col_h + (float)(slider_rows - 1) * 16;
+	float bar_h = arrangement == 0 ? 36 + std::max(52.0f, col_h) : 18 + rows_h + 16 + 52 + 18;
+	bool two_rows = arrangement != 0;
+	float by = H_ - bar_h;
+	p.rrect({0, by, W_, bar_h}, 0, tok::scrim_rec);
+	p.absorb({0, by, W_, bar_h});
+	float col_w = arrangement == 0 ? one_row_col : arrangement == 1 ? two_row_col : W_ - 48;
+	float ytop = two_rows ? by + 18 : by + bar_h * 0.5f - col_h * 0.5f;
+	float acy = two_rows ? by + 18 + rows_h + 16 + 26 : by + bar_h * 0.5f;
+	// next column: to the right, or (stacked) the next row
+	auto advance = [&](float *x_, float *y_) {
+		if (arrangement == 2) {
+			*y_ += col_h + 16;
+		} else {
+			*x_ += col_w + 36;
+		}
+	};
+	float x = 24;
 	if (first_col) {
 		if (rv.is_video) {
 			double pos = rv.position * rv.duration_s;
@@ -1148,7 +1623,7 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 			slider_header(p, x, ytop, col_w, str::kBlur, lvl, ts::review_section, vs);
 			slider_ui(p, kCtlBlurSlider, {x, ytop + lh(14) + 8, col_w, 28}, rv.blur, true, -1, tok::clear);
 		}
-		x += col_w + 36;
+		advance(&x, &ytop);
 	}
 	{
 		float v = drag_ctl == kCtlReviewPlaneSlider ? drag_value : rv.depth_plane;
@@ -1161,26 +1636,42 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 		x += col_w + 36;
 	}
 	{
-		Rect b{x, bcy - 26, player_w, 52};
+		float ax = x, pw = player_w, gw = gallery_w;
+		if (two_rows) {
+			// Two equal buttons across the bar, labels centred (cut if need be).
+			pw = gw = (W_ - 48 - 10) * 0.5f;
+			ax = 24;
+		}
+		Rect b{ax, acy - 26, pw, 52};
 		float pr = press_anim(kCtlOpenInPlayer).value(t);
 		p.rrect(b, 14, rgb(0xFFFFFF, 0.10f * pr), rgb(0xFFFFFF, 0.55f), 1.5f);
-		p.icon(Icon::Player, b.x + bd + 18, bcy - 10, 20, tok::ink);
-		p.text(b.x + bd + 18 + 28, bcy - lh(15) * 0.5f, str::kOpenInPlayer, ts::action);
+		std::string pl = fit(str::kOpenInPlayer, ts::action, pw - bd * 2 - 36 - 28);
+		float pcw = 28 + text.measure(pl, ts::action);
+		float px0 = b.x + (two_rows ? (pw - pcw) * 0.5f : bd + 18);
+		p.icon(Icon::Player, px0, acy - 10, 20, tok::ink);
+		p.owner = kCtlOpenInPlayer;
+		p.text(px0 + 28, acy - lh(15) * 0.5f, pl, ts::action);
+		p.owner = 0;
 		p.hit(kCtlOpenInPlayer, b);
-		Rect g{x + player_w + 10, bcy - 26, gallery_w, 52};
+		Rect g{ax + pw + 10, acy - 26, gw, 52};
 		pr = press_anim(kCtlPostToGallery).value(t);
 		p.rrect(g, 14, tok::ink);
 		if (pr > 0) p.rrect(g, 14, rgb(0x0B0C0F, 0.12f * pr));
-		p.icon(Icon::Upload, g.x + 20, bcy - 10, 20, tok::ground);
-		p.text(g.x + 48, bcy - lh(15) * 0.5f, str::kPostToGallery, ts::primary);
+		std::string gl = fit(str::kPostToGallery, ts::primary, gw - 40 - 28);
+		float gcw = 28 + text.measure(gl, ts::primary);
+		float gx0 = g.x + (two_rows ? (gw - gcw) * 0.5f : 20);
+		p.icon(Icon::Upload, gx0, acy - 10, 20, tok::ground);
+		p.owner = kCtlPostToGallery;
+		p.text(gx0 + 28, acy - lh(15) * 0.5f, gl, ts::primary);
+		p.owner = 0;
 		p.hit(kCtlPostToGallery, g);
 	}
 
 	picture = {0, lay::kTopBar * s, W_ * s, (by - lay::kTopBar) * s};
 	// "Saved sharp..." pill: left 24, 24 under the top bar.
 	float ha = review_hint_on.value(t);
-	if (ha > 0) {
-		const char *h = rv.is_video ? str::kReviewHintVideo : str::kReviewHintStill;
+	if (ha > 0 && lay::kTopBar + 24 + lh(13) + 16 + 12 <= by) {  // only where it clears the bottom bar
+		std::string h = fit(rv.is_video ? str::kReviewHintVideo : str::kReviewHintStill, ts::hint, W_ - 48 - 28);
 		float pa = p.alpha;
 		p.alpha *= ha;
 		float tw = text.measure(h, ts::hint), ph = lh(13) + 16;
@@ -1207,6 +1698,7 @@ void Ui::set_viewport(int w, int h, float density)
 {
 	density = density > 0 ? density : 1.0f;
 	if (w == m_->w && h == m_->h && density == m_->s) return;
+	reset_input();  // the layout a gesture started on is gone
 	if (density != m_->s) {
 		// new pixel sizes: drop every cached raster
 		m_->atlas.reset();
@@ -1217,9 +1709,18 @@ void Ui::set_viewport(int w, int h, float density)
 	m_->h = h;
 	m_->s = density;
 	m_->text.set_scale(density);
+	m_->hits.clear();
+	m_->pro_scroll = 0;
 }
 
 void Ui::touch(const TouchEvent &e) { m_->queue.push_back(e); }
+
+void Ui::reset_input()
+{
+	m_->queue.clear();
+	m_->cancel_gesture();
+	m_->last_tap_t = -1e9;
+}
 
 const DrawList &Ui::update(const State &st, double t)
 {
@@ -1227,6 +1728,8 @@ const DrawList &Ui::update(const State &st, double t)
 	m.now = t;
 	for (const TouchEvent &e : m.queue) m.process_touch(e, st);
 	m.queue.clear();
+	// A gesture whose pointer has not been heard from for 30 s lost its Up.
+	if (m.g_active && t - m.g_seen > 30.0) m.cancel_gesture();
 	m.animate(st, t);
 	for (int attempt = 0; attempt < 2; attempt++) {
 		m.dl.width = m.w;
@@ -1235,6 +1738,7 @@ const DrawList &Ui::update(const State &st, double t)
 		Painter p(m.dl, m.atlas, m.text, m.icons, m.s);
 		m.paint(p, st, t);
 		m.hits = std::move(p.hits);
+		m.runs = std::move(p.runs);
 		if (!p.atlas_full) break;
 		m.atlas.reset();
 		m.text.reset_cache();
@@ -1260,12 +1764,28 @@ int Ui::hit_test(float x, float y) const { return m_->hit_test(x, y); }
 bool Ui::control_rect(int id, Rect *out) const
 {
 	for (auto it = m_->hits.rbegin(); it != m_->hits.rend(); ++it) {
-		if (it->id == id && it->kind != HitKind::Absorb) {
+		if (it->id == id && (it->kind == HitKind::Button || it->kind == HitKind::Slider)) {
 			*out = it->r;
 			return true;
 		}
 	}
 	return false;
+}
+
+std::vector<Ui::LayoutItem> Ui::layout_controls() const
+{
+	std::vector<LayoutItem> v;
+	for (const Hit &h : m_->hits)
+		if (h.id > 0 && (h.kind == HitKind::Button || h.kind == HitKind::Slider))
+			v.push_back({h.id, h.raw, h.r, h.clipped});
+	return v;
+}
+
+std::vector<Ui::TextItem> Ui::layout_texts() const
+{
+	std::vector<TextItem> v;
+	for (const TextRunRec &r : m_->runs) v.push_back({r.owner, r.rect, r.text});
+	return v;
 }
 
 }  // namespace camui
