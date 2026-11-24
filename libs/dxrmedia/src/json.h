@@ -37,7 +37,8 @@ struct Value {
 
 // Depth-limited (64) recursive descent; rejects trailing garbage.
 bool parse(const std::string& text, Value& out);
-std::string write(const Value& v);
+// False when the value holds a non-finite number (JSON has no NaN/Inf).
+bool write(const Value& v, std::string& out);
 
 }  // namespace json
 }  // namespace dxrmedia

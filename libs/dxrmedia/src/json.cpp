@@ -188,17 +188,20 @@ void writeStr(std::string& o, const std::string& s) {
 	o += '"';
 }
 
-void writeVal(std::string& o, const Value& v) {
+bool writeVal(std::string& o, const Value& v) {
 	switch (v.type) {
 	case Value::Type::Null: o += "null"; break;
 	case Value::Type::Bool: o += v.b ? "true" : "false"; break;
-	case Value::Type::Number: o += std::isfinite(v.num) ? format_number(v.num) : "null"; break;
+	case Value::Type::Number:
+		if (!std::isfinite(v.num)) return false;
+		o += format_number(v.num);
+		break;
 	case Value::Type::String: writeStr(o, v.str); break;
 	case Value::Type::Array:
 		o += '[';
 		for (size_t k = 0; k < v.arr.size(); ++k) {
 			if (k) o += ',';
-			writeVal(o, v.arr[k]);
+			if (!writeVal(o, v.arr[k])) return false;
 		}
 		o += ']';
 		break;
@@ -208,11 +211,12 @@ void writeVal(std::string& o, const Value& v) {
 			if (k) o += ',';
 			writeStr(o, v.obj[k].first);
 			o += ':';
-			writeVal(o, v.obj[k].second);
+			if (!writeVal(o, v.obj[k].second)) return false;
 		}
 		o += '}';
 		break;
 	}
+	return true;
 }
 
 }  // namespace
@@ -224,10 +228,11 @@ bool parse(const std::string& text, Value& out) {
 	return p.i == text.size();
 }
 
-std::string write(const Value& v) {
+bool write(const Value& v, std::string& out) {
 	std::string o;
-	writeVal(o, v);
-	return o;
+	if (!writeVal(o, v)) return false;
+	out = std::move(o);
+	return true;
 }
 
 }  // namespace json

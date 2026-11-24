@@ -68,23 +68,65 @@ int16_t saturate_delta_us(int64_t rightMinusLeftNs);
 // XMP UUID BE7ACFCB-97A9-42E8-9C71-999491E3AFAC.
 extern const uint8_t kXmpUuid[16];
 
-// FORMAT.md 3.2: put `meta` (layout forced to "sbs-lr") as a top-level XMP uuid box
-// into a finished MP4, in place. Appended at end of file (after moov). An existing
-// top-level XMP uuid box is replaced: truncated off if it is the last box, otherwise
-// turned into a `free` box of the same size. Never moves media data, so no chunk
-// offset changes.
-bool mp4_write_xmp(const std::string& path, const StereoMeta& meta, std::string* error = nullptr);
-// Same with a ready-made packet.
-bool mp4_write_xmp_packet(const std::string& path, const std::string& packet,
-                          std::string* error = nullptr);
+// FORMAT.md 3.2: largest XMP packet the video post-pass writes.
+constexpr size_t kMaxVideoXmpPacket = 1u << 20;  // 1 MiB
 
-// FORMAT.md 3.2 (SHOULD): add `st3d` (stereo_mode 2 = left-right) to every video
-// track's visual sample entry. moov grows by 13 bytes per entry. If moov is followed
-// by a `free`/`skip` box large enough, the free box absorbs it (in place, no offsets
-// change); otherwise the file is rewritten to `<path>.dxrtmp` and renamed, with
-// stco/co64 chunk offsets that point past moov shifted. A sample entry that already
-// has st3d is left alone (returns true, *added = 0).
+// ---------------------------------------------------------------- MP4 post-pass
+//
+// Every MP4 entry point exists in two forms: on an open file descriptor (`*_fd`,
+// what an Android app uses: it opens the file it owns in app-private storage,
+// finalises it, then publishes it to MediaStore) and on a path (a thin wrapper that
+// opens the file and calls the fd form). The fd must be open read-write for the
+// modifying calls and stays open; its file offset is not used.
+//
+// Guarantees (see README "Crash safety"):
+//  - Everything is validated before the first byte is written; a failed validation
+//    leaves the file untouched.
+//  - Media data never moves and no temporary file is ever created. Edits are
+//    appends at the end of the file plus single in-place header writes of at most
+//    8 bytes, ordered (with fsync between steps) so the file is a playable MP4 after
+//    every step: a crash or write error at any point leaves either the original
+//    file, the finished one, or a valid intermediate (the old metadata in charge,
+//    plus unused `free`/`skip` boxes).
+//  - Non-fragmented files only; size-0 ("to end of file") last boxes are given an
+//    explicit size first; up to 7 trailing bytes after the last box are tolerated
+//    (and overwritten by the append).
+
+struct Mp4FinalizeOptions {
+	bool addSt3d = true;              // FORMAT.md 3.2 SHOULD: st3d left-right on every video sample entry
+	const StereoMeta* xmp = nullptr;  // when set: write the XMP uuid box (layout forced to sbs-lr)
+};
+
+struct Mp4FinalizeResult {
+	int st3dAdded = 0;          // sample entries that got st3d (0: already tagged)
+	bool xmpWritten = false;
+	// Where moov ended up. A moov that was before mdat stays there when the free
+	// space after it can take the growth (13 bytes per st3d; a following free box of
+	// 13..20 bytes is absorbed whole); otherwise moov moves to the end of the file
+	// (no data is copied, but the file is no longer "fast start").
+	bool moovAtFront = false;
+	bool moovMovedToEnd = false;
+};
+
+// THE finalisation call (after MediaMuxer.stop()): st3d and XMP together, in one
+// pass, in the right order. Prefer this over the two low-level calls below.
+bool mp4_finalize_fd(int fd, const Mp4FinalizeOptions& opt, Mp4FinalizeResult* result = nullptr,
+                     std::string* error = nullptr);
+bool mp4_finalize(const std::string& path, const Mp4FinalizeOptions& opt, Mp4FinalizeResult* result = nullptr,
+                  std::string* error = nullptr);
+
+// Low-level pieces of mp4_finalize. Either order works and each is safe on its own,
+// but calling them separately can cost an extra relocation of moov: if you need both,
+// call mp4_finalize. Order when used separately: st3d first, then XMP.
+// st3d: `*added` = sample entries tagged (0 when already tagged; not an error).
+bool mp4_add_st3d_fd(int fd, std::string* error = nullptr, int* added = nullptr);
 bool mp4_add_st3d(const std::string& path, std::string* error = nullptr, int* added = nullptr);
+// XMP: appends the packet as the last box; an older XMP box becomes `free` only after
+// the new one is safely written.
+bool mp4_write_xmp_fd(int fd, const StereoMeta& meta, std::string* error = nullptr);
+bool mp4_write_xmp(const std::string& path, const StereoMeta& meta, std::string* error = nullptr);
+bool mp4_write_xmp_packet_fd(int fd, const std::string& packet, std::string* error = nullptr);
+bool mp4_write_xmp_packet(const std::string& path, const std::string& packet, std::string* error = nullptr);
 
 struct Mp4Track {
 	uint32_t trackId = 0;
@@ -100,14 +142,20 @@ struct Mp4Info {
 	std::vector<std::string> topLevel;  // box types in file order
 	std::vector<Mp4Track> tracks;
 	bool hasXmp = false;
-	std::string xmpPacket;
+	std::string xmpPacket;              // the first XMP uuid box
 	int metadataTrack = -1;             // index into tracks of the dxr metadata track
+	uint64_t trailingBytes = 0;         // ignored bytes after the last box (< 8)
 };
 
-// Walks the box tree (bounded). False on a structurally broken file.
+// Walks the box tree (bounded). False on a structurally broken file. Read-only.
+bool mp4_probe_fd(int fd, Mp4Info& out, std::string* error = nullptr);
 bool mp4_probe(const std::string& path, Mp4Info& out, std::string* error = nullptr);
 
 // Raw samples of track `trackId` via stsz/stsc/stco/co64 (at most `maxSamples`).
+// Rejects malformed sample tables (stsc runs not starting at chunk 1, not strictly
+// increasing, or with 0 samples per chunk). Work is linear in the table sizes.
+bool mp4_read_samples_fd(int fd, uint32_t trackId, size_t maxSamples, std::vector<std::vector<uint8_t>>& samples,
+                         std::string* error = nullptr);
 bool mp4_read_samples(const std::string& path, uint32_t trackId, size_t maxSamples,
                       std::vector<std::vector<uint8_t>>& samples, std::string* error = nullptr);
 

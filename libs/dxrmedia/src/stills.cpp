@@ -76,11 +76,38 @@ bool scanHeader(const uint8_t* b, size_t n, std::vector<Segment>& segs, size_t& 
 	return false;
 }
 
-// First EOI at or after `from` (entropy-coded data never contains FF D9).
-bool findEoi(const uint8_t* b, size_t n, size_t from, size_t& eoiEnd) {
-	for (size_t i = from; i + 1 < n; ++i)
-		if (b[i] == 0xFF && b[i + 1] == 0xD9) { eoiEnd = i + 2; return true; }
-	return false;
+// The real EOI of a JPEG, walking markers from the first SOS at `sos`: marker segments
+// (DHT, DQT, DRI, COM, APPn, SOFn, SOS headers between progressive scans) are skipped
+// by their length, so an FF D9 inside their payload is not mistaken for EOI; inside
+// entropy-coded data FF 00 (stuffing), FF D0-D7 (RSTn) and FF FF (fill) are data.
+// `eoiEnd` = offset just after the EOI marker.
+bool findEoi(const uint8_t* b, size_t n, size_t sos, size_t& eoiEnd) {
+	size_t pos = sos;
+	for (;;) {
+		// At a marker position.
+		if (pos + 2 > n || b[pos] != 0xFF) return false;
+		while (pos + 1 < n && b[pos + 1] == 0xFF) ++pos;  // fill bytes before a marker
+		if (pos + 2 > n) return false;
+		const uint8_t m = b[pos + 1];
+		if (m == 0xD9) { eoiEnd = pos + 2; return true; }
+		if (m == 0x00 || m == 0xD8) return false;
+		if ((m >= 0xD0 && m <= 0xD7) || m == 0x01) { pos += 2; continue; }
+		if (pos + 4 > n) return false;
+		const size_t len = ((size_t)b[pos + 2] << 8) | b[pos + 3];
+		if (len < 2 || pos + 2 + len > n) return false;
+		pos += 2 + len;
+		if (m != 0xDA) continue;  // a non-scan segment: next thing is another marker
+		// Entropy-coded data until a marker that is not stuffing / RSTn / fill.
+		for (;;) {
+			if (pos >= n) return false;
+			if (b[pos] != 0xFF) { ++pos; continue; }
+			if (pos + 1 >= n) return false;
+			const uint8_t d = b[pos + 1];
+			if (d == 0x00 || (d >= 0xD0 && d <= 0xD7)) { pos += 2; continue; }
+			if (d == 0xFF) { ++pos; continue; }
+			break;  // a real marker at pos
+		}
+	}
 }
 
 bool payloadStarts(const uint8_t* b, const Segment& s, const void* sig, size_t len) {
@@ -98,7 +125,8 @@ bool isStripped(const uint8_t* b, const Segment& s) {
 }
 
 // The input JPEG without SOI and without the segments the writer replaces; ends at EOI.
-bool stripInput(Bytes in, const char* what, std::vector<uint8_t>& rest, std::string* error) {
+bool stripInput(Bytes in, const char* what, std::vector<uint8_t>& rest, std::string* error,
+                StillWriteReport* report) {
 	std::vector<Segment> segs;
 	size_t sos = 0;
 	std::string err;
@@ -112,9 +140,23 @@ bool stripInput(Bytes in, const char* what, std::vector<uint8_t>& rest, std::str
 		return false;
 	}
 	rest.clear();
-	for (const Segment& s : segs)
-		if (!isStripped(in.data, s)) rest.insert(rest.end(), in.data + s.pos, in.data + s.end);
+	for (const Segment& s : segs) {
+		if (!isStripped(in.data, s)) {
+			rest.insert(rest.end(), in.data + s.pos, in.data + s.end);
+		} else if (s.marker == 0xE2 && report) {
+			report->droppedEncoderMpf = true;
+			report->warnings.push_back(std::string(what) + ": the encoder's own MPF index was dropped");
+		}
+	}
 	rest.insert(rest.end(), in.data + sos, in.data + eoiEnd);
+	// Bytes after EOI (an Ultra HDR gain map, another MPF image, ...) are not kept.
+	bool trailing = false;
+	for (size_t i = eoiEnd; i < in.size && !trailing; ++i) trailing = in.data[i] != 0;
+	if (trailing && report) {
+		report->droppedTrailingData = true;
+		report->warnings.push_back(std::string(what) + ": " + std::to_string(in.size - eoiEnd) +
+		                           " bytes after EOI were dropped (e.g. an Ultra HDR gain map)");
+	}
 	return true;
 }
 
@@ -218,7 +260,12 @@ bool buildHeaderSegments(const ExifMeta& exifMeta, const StereoMeta& stereo, std
 	exif.insert(exif.end(), tiffBlock.begin(), tiffBlock.end());
 	if (!appendSegment(o, 0xE1, exif)) { fail(error, "EXIF block over 64 KB"); return false; }
 
-	const std::string packet = xmp_serialize(stereo);
+	std::string packet;
+	std::string xerr;
+	if (!xmp_serialize(stereo, packet, &xerr)) {
+		fail(error, "XMP: " + xerr);
+		return false;
+	}
 	std::vector<uint8_t> xmp(kXmpSig, kXmpSig + sizeof(kXmpSig));  // includes the NUL
 	xmp.insert(xmp.end(), packet.begin(), packet.end());
 	if (!appendSegment(o, 0xE1, xmp)) {
@@ -231,8 +278,9 @@ bool buildHeaderSegments(const ExifMeta& exifMeta, const StereoMeta& stereo, std
 }  // namespace
 
 bool write_still(const StillInputs& in, const StillMeta& meta, std::vector<uint8_t>& out,
-                 std::string* error) {
+                 std::string* error, StillWriteReport* report) {
 	out.clear();
+	if (report) *report = StillWriteReport();
 	if (in.left.empty() || in.right.empty()) { fail(error, "left and right views are required"); return false; }
 	if (in.rawLeft.empty() != in.rawRight.empty()) {
 		fail(error, "raw left and raw right come together");
@@ -273,7 +321,7 @@ bool write_still(const StillInputs& in, const StillMeta& meta, std::vector<uint8
 
 	std::vector<std::vector<uint8_t>> rest(inputs.size());
 	for (size_t i = 0; i < inputs.size(); ++i)
-		if (!stripInput(inputs[i], inNames[i], rest[i], error)) return false;
+		if (!stripInput(inputs[i], inNames[i], rest[i], error, report)) return false;
 
 	const size_t n = inputs.size();
 	std::vector<MpEntryW> entries(n, MpEntryW{0, 0, 0});
@@ -314,10 +362,11 @@ bool write_still(const StillInputs& in, const StillMeta& meta, std::vector<uint8
 }
 
 bool write_sbs_still(Bytes sbs, const StillMeta& meta, std::vector<uint8_t>& out,
-                     std::string* error) {
+                     std::string* error, StillWriteReport* report) {
 	out.clear();
+	if (report) *report = StillWriteReport();
 	std::vector<uint8_t> rest;
-	if (!stripInput(sbs, "side-by-side image", rest, error)) return false;
+	if (!stripInput(sbs, "side-by-side image", rest, error, report)) return false;
 	StereoMeta stereo = meta.stereo;
 	stereo.version = kFormatVersion;
 	stereo.layout = "sbs-lr";

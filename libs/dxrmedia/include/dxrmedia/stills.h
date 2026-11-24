@@ -15,15 +15,29 @@
 
 namespace dxrmedia {
 
+// A non-owning view of bytes. It borrows: the memory must outlive every use of the
+// view (for StillInputs: until write_still returns). A view of a temporary vector
+// cannot be made: `in.left = encode(...)` with a vector-returning encode() does not
+// compile; keep the vector in a named variable.
 struct Bytes {
 	const uint8_t* data = nullptr;
 	size_t size = 0;
 	Bytes() = default;
 	Bytes(const uint8_t* d, size_t n) : data(d), size(n) {}
-	Bytes(const std::vector<uint8_t>& v) : data(v.data()), size(v.size()) {}  // NOLINT
+	Bytes(const std::vector<uint8_t>& v) : data(v.data()), size(v.size()) {}  // NOLINT: lvalues only
+	Bytes(std::vector<uint8_t>&&) = delete;        // would dangle
+	Bytes(const std::vector<uint8_t>&&) = delete;  // would dangle
 	bool empty() const { return size == 0; }
 };
 
+// What the writer had to leave out of the caller's JPEGs (FORMAT.md 1.1).
+struct StillWriteReport {
+	bool droppedEncoderMpf = false;    // an input carried its own MPF index (e.g. Ultra HDR)
+	bool droppedTrailingData = false;  // non-zero bytes after an input's EOI (e.g. an Ultra HDR gain map)
+	std::vector<std::string> warnings; // one line per drop, naming the input
+};
+
+// All views borrow (see Bytes); the buffers must stay alive until write_still returns.
 struct StillInputs {
 	Bytes left;            // required
 	Bytes right;           // required
@@ -42,15 +56,21 @@ struct StillInputs {
 // rawIndex from what is actually stored, and EXIF Orientation (1).
 // Returns false with `error` set on bad input (missing view, not a JPEG, XMP over
 // 64 KB, file over 4 GB).
+// Ultra HDR inputs lose their gain map and their own MPF (reported in `report`).
 bool write_still(const StillInputs& in, const StillMeta& meta, std::vector<uint8_t>& out,
-                 std::string* error = nullptr);
+                 std::string* error = nullptr, StillWriteReport* report = nullptr);
 
 // FORMAT.md 2: the side-by-side export. `sbs` is one JPEG (left | right); EXIF and
 // XMP (dxr:Layout="sbs-lr") are injected; no MPF. EXIF PixelX/YDimension become the
 // stored (full side-by-side) size; meta.stereo.eyeWidth/Height are one eye (filled
 // with half the width when not given).
 bool write_sbs_still(Bytes sbs, const StillMeta& meta, std::vector<uint8_t>& out,
-                     std::string* error = nullptr);
+                     std::string* error = nullptr, StillWriteReport* report = nullptr);
+// Same, for a buffer held in a vector (a temporary is fine: nothing is kept).
+inline bool write_sbs_still(const std::vector<uint8_t>& sbs, const StillMeta& meta, std::vector<uint8_t>& out,
+                            std::string* error = nullptr, StillWriteReport* report = nullptr) {
+	return write_sbs_still(Bytes(sbs.data(), sbs.size()), meta, out, error, report);
+}
 
 enum class ReadStatus {
 	Ours,       // a JPEG with an XMP dxr:Version (FORMAT.md 4)
@@ -84,7 +104,9 @@ struct StillFile {
 
 // Parse a file held in memory. Never reads out of bounds; any structural failure
 // gives status Invalid with `error` set.
+// The result holds offsets only, never pointers into `file`.
 StillFile read_still(Bytes file);
+inline StillFile read_still(const std::vector<uint8_t>& file) { return read_still(Bytes(file.data(), file.size())); }
 StillFile read_still_file(const std::string& path);
 
 const char* to_string(ReadStatus s);

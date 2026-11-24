@@ -5,6 +5,9 @@
 #include "test_meta.h"
 
 #include <clocale>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
 #include <cmath>
 #include <limits>
 
@@ -20,13 +23,46 @@ static void numbers() {
 	CHECK(format_number(1e-7) == "0.0000001");
 	CHECK(format_number(std::nan("")).empty());
 	CHECK(format_number(std::numeric_limits<double>::infinity()).empty());
-	const double vals[] = {1.0 / 3.0, 2.0 / 3.0, 0.729296875, 3.14159265358979, 1e-12, 123456789.123,
-	                       -2.5e-5, 0.1 + 0.2};
+	// Never exponent form (review item 8): tiny magnitudes become 0, huge ones are
+	// written in full, everything else round-trips exactly.
+	CHECK(format_number(1e-12) == "0");
+	CHECK(format_number(-1.2345678901234567e-30) == "0");
+	CHECK(format_number(5e-324) == "0");
+	CHECK(format_number(kZeroBelow) == "0.000000001");
+	CHECK(format_number(1e21) == "1000000000000000000000");
+	{
+		const std::string big = format_number(std::numeric_limits<double>::max());
+		double back = 0;
+		CHECK(big.find_first_of("eE") == std::string::npos && parse_number(big, back) &&
+		      back == std::numeric_limits<double>::max());
+	}
+	const double vals[] = {1.0 / 3.0, 2.0 / 3.0, 0.729296875, 3.14159265358979, 1.2345678901234567e-9,
+	                       123456789.123, -2.5e-5, 0.1 + 0.2, 4.9e-9, -7.77e-8, 1e300};
 	for (double v : vals) {
 		double back = 0;
 		const std::string s = format_number(v);
 		CHECK_MSG(parse_number(s, back) && back == v, s);
-		CHECK_MSG(s.find('e') == std::string::npos && s.find(',') == std::string::npos, s);
+		CHECK_MSG(s.find_first_of("eE,") == std::string::npos, s);
+	}
+	// A non-finite dxr: number is left out; a non-finite calibration number is an error.
+	{
+		StereoMeta m;
+		m.convergence = std::numeric_limits<double>::infinity();
+		m.baselineMm = 1e-30;
+		const std::string p = ser(m);
+		CHECK(p.find("Convergence") == std::string::npos);
+		CHECK(p.find("dxr:BaselineMm=\"0\"") != std::string::npos);
+		Calibration c;
+		c.rectified = CalibrationRectified();
+		c.rectified->fx = std::nan("");
+		std::string j, e;
+		CHECK(!calibration_to_json(c, j, &e) && !e.empty());
+		m.calibration = c;
+		std::string pk;
+		CHECK(!xmp_serialize(m, pk, &e));
+		json::Value v = json::Value::array();
+		v.arr.push_back(json::Value::number(std::nan("")));
+		CHECK(!json::write(v, j));
 	}
 	double d = 0;
 	CHECK(!parse_number("", d));
@@ -38,12 +74,31 @@ static void numbers() {
 	CHECK(!parse_number(" 1.5", d));
 	CHECK(parse_number("-1.5e-3", d) && d == -1.5e-3);
 
-	// A decimal-comma C locale must not change the output (best effort: skip if absent).
-	if (std::setlocale(LC_ALL, "de_DE.UTF-8") || std::setlocale(LC_ALL, "fr_FR.UTF-8")) {
-		CHECK(format_number(0.5) == "0.5");
-		CHECK(parse_number("0.5", d) && d == 0.5);
-		std::setlocale(LC_ALL, "C");
+	// A decimal-comma locale, C and C++ global, must not change the output
+	// (review item 9: the old test only set the C locale, which iostreams ignore).
+	bool tried = false;
+	for (const char* name : {"de_DE.UTF-8", "fr_FR.UTF-8", "de_DE", "fr_FR"}) {
+		try {
+			const std::locale prev = std::locale::global(std::locale(name));
+			std::setlocale(LC_ALL, name);
+			std::ostringstream probe;
+			probe << 0.5;
+			CHECK_MSG(probe.str() == "0,5", "locale " + std::string(name) + " is not decimal-comma: " + probe.str());
+			CHECK(format_number(0.5) == "0.5");
+			CHECK(format_number(1500.25) == "1500.25");
+			CHECK(parse_number("0.5", d) && d == 0.5);
+			CHECK(!parse_number("0,5", d));
+			StereoMeta m, back;
+			m.convergence = 0.0125;
+			CHECK(xmp_parse(ser(m), back) && back.convergence == 0.0125);
+			std::locale::global(prev);
+			std::setlocale(LC_ALL, "C");
+			tried = true;
+			break;
+		} catch (const std::runtime_error&) {
+		}
 	}
+	if (!tried) std::printf("xmp_test: SKIPPED the decimal-comma locale check (no de_DE/fr_FR locale)\n");
 }
 
 static void json_basics() {
@@ -52,7 +107,8 @@ static void json_basics() {
 	CHECK(v.isObject() && v.get("a") && v.get("a")->arr.size() == 3 && v.get("a")->arr[2].num == -300);
 	CHECK(v.get("b") && v.get("b")->str == "x\"y\\z\xC3\xA9\xF0\x9F\x98\x80");
 	json::Value back;
-	CHECK(json::parse(json::write(v), back));
+	std::string w;
+	CHECK(json::write(v, w) && json::parse(w, back));
 	CHECK(back.get("b") && back.get("b")->str == v.get("b")->str);
 	CHECK(!json::parse("{", v));
 	CHECK(!json::parse("{\"a\":1} x", v));
@@ -63,7 +119,7 @@ static void json_basics() {
 
 static void calibration() {
 	const Calibration c = full_calibration();
-	const std::string j = calibration_to_json(c);
+	const std::string j = cal_json(c);
 	CHECK(j.find('\n') == std::string::npos);
 	Calibration back;
 	CHECK(calibration_from_json(j, back));
@@ -71,7 +127,7 @@ static void calibration() {
 
 	Calibration partial;
 	partial.source = "factory";
-	CHECK(calibration_from_json(calibration_to_json(partial), back));
+	CHECK(calibration_from_json(cal_json(partial), back));
 	CHECK(!back.raw && !back.rectified && back.source == "factory");
 
 	CHECK(!calibration_from_json("not json", back));
@@ -86,7 +142,7 @@ static void xmp_roundtrip() {
 	m.layout = "mpf-pair";
 	m.disparityMapIndex = 2;
 	m.rawIndex = 3;
-	const std::string p = xmp_serialize(m);
+	const std::string p = ser(m);
 	CHECK(p.compare(0, 9, "<?xpacket") == 0);
 	CHECK(p.find("xmlns:dxr=\"http://ns.displayxr.org/stereo/1.0/\"") != std::string::npos);
 	CHECK(p.find("dxr:Version=\"1\"") != std::string::npos);
@@ -99,11 +155,11 @@ static void xmp_roundtrip() {
 	CHECK(back.disparityMapIndex == 2);
 	CHECK(back.rawIndex == 3);
 	check_stereo_equal(m, back);
-	CHECK(back.calibrationJson == calibration_to_json(*m.calibration));
+	CHECK(back.calibrationJson == cal_json(*m.calibration));
 
 	// Absent stays absent.
 	StereoMeta empty;
-	const std::string pe = xmp_serialize(empty);
+	const std::string pe = ser(empty);
 	CHECK(pe.find("Convergence") == std::string::npos);
 	CHECK(xmp_parse(pe, back));
 	CHECK(back.version == 1 && !back.convergence && !back.eyeWidth && back.layout.empty() && !back.calibration);
@@ -111,12 +167,12 @@ static void xmp_roundtrip() {
 	// Non-finite numbers are dropped (FORMAT.md 0: never NaN).
 	StereoMeta bad;
 	bad.convergence = std::nan("");
-	CHECK(xmp_serialize(bad).find("Convergence") == std::string::npos);
+	CHECK(ser(bad).find("Convergence") == std::string::npos);
 
 	// Verbatim calibration JSON passes through when no struct is given.
 	StereoMeta raw;
 	raw.calibrationJson = R"({"source":"factory","extra":{"k":[1,2]}})";
-	CHECK(xmp_parse(xmp_serialize(raw), back));
+	CHECK(xmp_parse(ser(raw), back));
 	CHECK(back.calibrationJson == raw.calibrationJson);
 	CHECK(back.calibration && back.calibration->source == "factory");
 }
@@ -164,7 +220,27 @@ static void xmp_foreign_forms() {
 	CHECK(!n.convergence && !n.eyeWidth && !n.rectified);
 }
 
+static void xml_wellformed() {
+	// Review item 14: control characters and broken UTF-8 never reach the packet.
+	StereoMeta m;
+	m.facing = std::string("re\x01" "a\x1F" "r\x7F") + "\xC3\xA9" + "\xFF\xFE" + "\xEF\xBF\xBE" + "\tz\n";
+	m.alignment = std::string("par\0allel", 9);
+	m.calibrationJson = "{\"source_id\":\"a\x02" "b\"}";
+	const std::string p = ser(m);
+	bool clean = true;
+	for (unsigned char c : p)
+		if (c < 0x20 && c != '\n') clean = false;  // the writer's own line breaks only
+	CHECK(clean);
+	CHECK(p.find("\xEF\xBF\xBE") == std::string::npos);  // U+FFFE dropped
+	StereoMeta back;
+	CHECK(xmp_parse(p, back));
+	CHECK(back.facing == std::string("rear\x7F") + "\xC3\xA9" + "\xEF\xBF\xBD\xEF\xBF\xBD" + "\tz\n");
+	CHECK(back.alignment == "parallel");
+	CHECK(back.calibrationJson == "{\"source_id\":\"ab\"}");
+}
+
 int main() {
+	xml_wellformed();
 	numbers();
 	json_basics();
 	calibration();

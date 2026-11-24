@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstring>
 #include <random>
+#include <type_traits>
 
 using namespace dxrmedia;
 
@@ -347,12 +348,12 @@ void damaged_mpf() {
 	};
 	const size_t e1 = tb + entOff + 16;
 	const uint32_t size1 = be32(&f[e1 + 4]), off1 = be32(&f[e1 + 8]);
-	CHECK(read_still(Bytes(with(e1 + 8, off1 + 1))).status == ReadStatus::Invalid);      // not at SOI
-	CHECK(read_still(Bytes(with(e1 + 8, 0xFFFFFFF0u))).status == ReadStatus::Invalid);   // way out
-	CHECK(read_still(Bytes(with(e1 + 4, size1 + 100))).status == ReadStatus::Invalid);   // past EOF
-	CHECK(read_still(Bytes(with(e1 + 4, size1 - 40))).status == ReadStatus::Invalid);    // misses EOI
-	CHECK(read_still(Bytes(with(e1 + 8, 0))).status == ReadStatus::Invalid);
-	CHECK(read_still(Bytes(with(tb + 4, 0x7FFFFFFF))).status == ReadStatus::Invalid);    // IFD offset
+	CHECK(read_still(with(e1 + 8, off1 + 1)).status == ReadStatus::Invalid);      // not at SOI
+	CHECK(read_still(with(e1 + 8, 0xFFFFFFF0u)).status == ReadStatus::Invalid);   // way out
+	CHECK(read_still(with(e1 + 4, size1 + 100)).status == ReadStatus::Invalid);   // past EOF
+	CHECK(read_still(with(e1 + 4, size1 - 40)).status == ReadStatus::Invalid);    // misses EOI
+	CHECK(read_still(with(e1 + 8, 0)).status == ReadStatus::Invalid);
+	CHECK(read_still(with(tb + 4, 0x7FFFFFFF)).status == ReadStatus::Invalid);    // IFD offset
 	{
 		std::vector<uint8_t> g = f;
 		g[tb] = 'X';  // byte order
@@ -380,9 +381,109 @@ void damaged_mpf() {
 	CHECK(inconsistent == 0);
 }
 
+// Review item 3: a view of a temporary vector must not compile.
+static_assert(!std::is_constructible<Bytes, std::vector<uint8_t>&&>::value, "Bytes from a temporary dangles");
+static_assert(!std::is_convertible<std::vector<uint8_t>&&, Bytes>::value, "Bytes from a temporary dangles");
+static_assert(!std::is_assignable<Bytes&, std::vector<uint8_t>&&>::value, "Bytes from a temporary dangles");
+static_assert(std::is_constructible<Bytes, std::vector<uint8_t>&>::value, "lvalue views stay possible");
+
+// Review item 2: progressive JPEGs with RSTn and COM segments that contain FF D9.
+void progressive_com() {
+	const auto L = read_file(std::string(DXRMEDIA_FIXTURES) + "/prog_rst_com_l.jpg");
+	const auto R = read_file(std::string(DXRMEDIA_FIXTURES) + "/prog_rst_com_r.jpg");
+	CHECK(!L.empty() && !R.empty());
+	if (L.empty() || R.empty()) return;
+	auto fromFirstSos = [](const std::vector<uint8_t>& j) {
+		for (size_t i = 2; i + 1 < j.size(); ++i)
+			if (j[i] == 0xFF && j[i + 1] == 0xDA) return std::vector<uint8_t>(j.begin() + (long)i, j.end());
+		return std::vector<uint8_t>();
+	};
+	StillInputs in;
+	in.left = L;
+	in.right = R;
+	std::vector<uint8_t> f;
+	std::string err;
+	CHECK_MSG(write_still(in, StillMeta(), f, &err), err);
+	const StillFile r = read_still(f);
+	CHECK_MSG(r.status == ReadStatus::Ours, r.error);
+	CHECK(r.images.size() == 2);
+	if (r.images.size() == 2) {
+		// Every scan, RST and COM survives: each image ends with the input's bytes from
+		// its first SOS through its real EOI.
+		const std::vector<uint8_t> tl = fromFirstSos(L), tr = fromFirstSos(R);
+		const std::vector<uint8_t> i0(f.begin(), f.begin() + (long)r.images[0].size);
+		const std::vector<uint8_t> i1(f.begin() + (long)r.images[1].offset, f.end());
+		CHECK(i0.size() >= tl.size() && std::equal(tl.begin(), tl.end(), i0.end() - (long)tl.size()));
+		CHECK(i1.size() >= tr.size() && std::equal(tr.begin(), tr.end(), i1.end() - (long)tr.size()));
+		CHECK(decode(f).px == decode(L).px);
+		CHECK(decode(i1).px == decode(R).px);
+	}
+	std::vector<uint8_t> sbs;
+	CHECK(write_sbs_still(L, StillMeta(), sbs));
+	const StillFile q = read_still(sbs);
+	CHECK(q.status == ReadStatus::Ours && q.images.size() == 1 && q.images[0].size == sbs.size());
+	// Truncated just after a COM's FF D9: not mistaken for a complete file.
+	const std::vector<uint8_t> cut(sbs.begin(), sbs.end() - 8);
+	CHECK(read_still(cut).status == ReadStatus::Invalid);
+	std::vector<uint8_t> scratch;
+	CHECK(!write_sbs_still(std::vector<uint8_t>(L.begin(), L.end() - 8), StillMeta(), scratch, &err));
+}
+
+// Review item 15: an Ultra HDR-like input (own MPF + gain map after EOI) is reported.
+// Review item 14: a still whose strings carry characters XML 1.0 forbids still has a
+// well-formed packet (third_party_readers parses it with expat).
+void nasty_strings() {
+	const auto L = make_jpeg(W, H, 0), R = make_jpeg(W, H, 8);
+	StillInputs in;
+	in.left = L;
+	in.right = R;
+	StillMeta m = full_meta();
+	m.stereo.facing = std::string("re\x01" "ar\x1B") + "\xFF";
+	m.stereo.calibration.reset();
+	m.stereo.calibrationJson = "{\"source_id\":\"x\x02" "y\"}";
+	m.stereo.convergenceSource = "tap<&>\"'";
+	std::vector<uint8_t> f;
+	std::string err;
+	CHECK_MSG(write_still(in, m, f, &err), err);
+	write_file(out_path("dxr_nasty_strings.jpg"), f);
+	const StillFile r = read_still(f);
+	CHECK(r.status == ReadStatus::Ours);
+	CHECK(r.meta.stereo.facing == "rear\xEF\xBF\xBD");
+	CHECK(r.meta.stereo.convergenceSource == "tap<&>\"'");
+	CHECK(r.meta.stereo.calibrationJson == "{\"source_id\":\"xy\"}");
+}
+
+void ultra_hdr_report() {
+	const auto L = make_jpeg(W, H, 0), R = make_jpeg(W, H, 8), G = make_jpeg(W / 4, H / 4, 3);
+	std::vector<uint8_t> uhdr = foreign_mpo(L, G);  // primary + MPF index + gain map after EOI
+	StillInputs in;
+	in.left = uhdr;
+	in.right = R;
+	std::vector<uint8_t> f;
+	StillWriteReport rep;
+	std::string err;
+	CHECK_MSG(write_still(in, StillMeta(), f, &err, &rep), err);
+	CHECK(rep.droppedEncoderMpf && rep.droppedTrailingData && rep.warnings.size() == 2);
+	CHECK(!rep.warnings.empty() && rep.warnings[0].find("left") == 0);
+	const StillFile r = read_still(f);
+	CHECK(r.status == ReadStatus::Ours && r.images.size() == 2);
+	// A plain input reports nothing.
+	in.left = L;
+	CHECK(write_still(in, StillMeta(), f, &err, &rep));
+	CHECK(!rep.droppedEncoderMpf && !rep.droppedTrailingData && rep.warnings.empty());
+	// Zero padding after EOI is not "data".
+	std::vector<uint8_t> padded = L;
+	padded.resize(L.size() + 16, 0);
+	in.left = padded;
+	CHECK(write_still(in, StillMeta(), f, &err, &rep) && !rep.droppedTrailingData);
+}
+
 }  // namespace
 
 int main() {
+	progressive_com();
+	nasty_strings();
+	ultra_hdr_report();
 	full_file();
 	raw_without_disparity();
 	minimal_pair();

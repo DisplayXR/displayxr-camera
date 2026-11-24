@@ -13,11 +13,19 @@ OUT="$1"
 INFO="$2"
 PY="${DXR_PYTHON:-python3}"
 fails=0
+passed=0
+skipped=0
 ran=0
+
+skip() {  # skip <tool> <number of checks it would have run>
+	echo "  SKIPPED $1: not installed ($2 checks)"
+	skipped=$((skipped + $2))
+}
 
 check() {  # check <description> <expected> <actual>
 	if [ "$2" = "$3" ]; then
 		echo "  ok   $1"
+		passed=$((passed + 1))
 	else
 		echo "  FAIL $1: expected '$2', got '$3'"
 		fails=$((fails + 1))
@@ -63,6 +71,8 @@ if command -v exiftool >/dev/null 2>&1; then
 		check "MP4 XMP-dxr Layout $f" "sbs-lr" "$(exiftool -s3 -XMP-dxr:Layout "$OUT/$f")"
 		check "MP4 exiftool -validate $f" OK "$(exiftool -s3 -validate "$OUT/$f")"
 	done
+else
+	skip exiftool 29
 fi
 
 if command -v ffprobe >/dev/null 2>&1; then
@@ -72,6 +82,8 @@ if command -v ffprobe >/dev/null 2>&1; then
 	check "ffprobe metadata track type" "data" "$(ffprobe -v error -show_entries stream=codec_type -of csv=p=0 "$M")"
 	check "ffprobe metadata track clean" "" "$(ffprobe -v error -show_entries stream=nb_frames "$M" 2>&1 >/dev/null)"
 	check "ffprobe metadata packets" 5 "$(ffprobe -v error -count_packets -show_entries stream=nb_read_packets -of csv=p=0 "$M")"
+else
+	skip ffprobe 4
 fi
 
 if "$PY" -c "import PIL" >/dev/null 2>&1; then
@@ -95,8 +107,36 @@ EOF
 )"
 	ours="$("$INFO" "$OUT/dxr_full.jpg" | awk '/^  \[[0-9]+\] offset/ {printf "%s%s", sep, $3; sep=","}')"
 	check "PIL MPO (format frames size0 size1 offsets thirdparty)" "MPO 5 320x180 320x180 $ours MPO:2" "$res"
+else
+	skip "Python Pillow (set DXR_PYTHON)" 1
 fi
 
-[ "$ran" = 1 ] || { echo "no independent reader installed"; exit 77; }
-[ "$fails" = 0 ] || { echo "$fails third-party check(s) FAILED"; exit 1; }
-echo "third_party_readers: all checks passed"
+# The XMP packet is well-formed XML 1.0 for a strict parser (Python's expat; stdlib).
+if command -v python3 >/dev/null 2>&1; then
+	ran=1
+	res="$(python3 -I - "$OUT" <<'EOF2'
+import sys, xml.dom.minidom
+out = sys.argv[1]
+ok = []
+for name in ("dxr_full.jpg", "dxr_nasty_strings.jpg"):
+    d = open(out + "/" + name, "rb").read()
+    a = d.index(b"<?xpacket begin")
+    b = d.index(b"<?xpacket end", a)
+    b = d.index(b"?>", b) + 2
+    xml.dom.minidom.parseString(d[a:b])
+    ok.append(name)
+print(" ".join(ok))
+EOF2
+)"
+	check "XMP packets parse with expat" "dxr_full.jpg dxr_nasty_strings.jpg" "$res"
+else
+	skip python3 1
+fi
+
+[ "$ran" = 1 ] || { echo "third_party_readers: no independent reader installed, $skipped checks skipped"; exit 77; }
+[ "$fails" = 0 ] || { echo "third_party_readers: $fails check(s) FAILED, $passed passed, $skipped checks skipped"; exit 1; }
+if [ "$skipped" -gt 0 ]; then
+	echo "third_party_readers: $passed checks passed, $skipped checks skipped"
+else
+	echo "third_party_readers: all $passed checks passed"
+fi

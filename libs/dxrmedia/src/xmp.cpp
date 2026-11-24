@@ -18,24 +18,22 @@ namespace dxrmedia {
 
 std::string format_number(double v) {
 	if (!std::isfinite(v)) return std::string();
-	if (v == 0) return "0";
-	// Shortest fixed-point text that reads back to exactly v. Fixed (not %g) so the
-	// text is a plain decimal (FORMAT.md 0), imbued with the classic locale so the
-	// separator is always '.'.
+	if (std::fabs(v) < kZeroBelow) return "0";  // FORMAT.md 0: no exponent form, ever
+	// Shortest fixed-point text that reads back to exactly v, imbued with the classic
+	// locale so the separator is '.' whatever the global C or C++ locale is. For
+	// |v| >= 1e-9 a double needs at most 9 + 17 = 26 decimals, so 40 always suffices.
+	std::string last;
 	for (int p = 0; p <= 40; ++p) {
 		std::ostringstream os;
 		os.imbue(std::locale::classic());
 		os.setf(std::ios::fixed, std::ios::floatfield);
 		os.precision(p);
 		os << v;
+		last = os.str();
 		double back = 0;
-		if (parse_number(os.str(), back) && back == v) return os.str();
+		if (parse_number(last, back) && back == v) return last;
 	}
-	std::ostringstream os;  // pathological tiny values: exponent form
-	os.imbue(std::locale::classic());
-	os.precision(17);
-	os << v;
-	return os.str();
+	return last;
 }
 
 bool parse_number(const std::string& s, double& out) {
@@ -159,7 +157,7 @@ void getLens(const json::Value& o, const char* k, LensIntrinsics& l) {
 
 }  // namespace
 
-std::string calibration_to_json(const Calibration& c) {
+bool calibration_to_json(const Calibration& c, std::string& out, std::string* error) {
 	json::Value root = json::Value::object();
 	if (c.raw) {
 		const CalibrationRaw& r = *c.raw;
@@ -188,7 +186,11 @@ std::string calibration_to_json(const Calibration& c) {
 	}
 	if (!c.source.empty()) root.set("source", json::Value::string(c.source));
 	if (!c.sourceId.empty()) root.set("source_id", json::Value::string(c.sourceId));
-	return json::write(root);
+	if (!json::write(root, out)) {
+		if (error) *error = "calibration holds a non-finite number";
+		return false;
+	}
+	return true;
 }
 
 bool calibration_from_json(const std::string& text, Calibration& out) {
@@ -227,9 +229,39 @@ bool calibration_from_json(const std::string& text, Calibration& out) {
 
 namespace {
 
+// Decode one UTF-8 sequence at s[i]; false (and n = 1) on an invalid one.
+bool utf8At(const std::string& s, size_t i, uint32_t& cp, size_t& n) {
+	const unsigned char c = (unsigned char)s[i];
+	n = 1;
+	if (c < 0x80) { cp = c; return true; }
+	int len = c >= 0xF0 && c <= 0xF4 ? 4 : c >= 0xE0 ? 3 : c >= 0xC2 && c < 0xE0 ? 2 : 0;
+	if (!len || i + (size_t)len > s.size()) return false;
+	cp = c & (len == 2 ? 0x1F : len == 3 ? 0x0F : 0x07);
+	for (int k = 1; k < len; ++k) {
+		const unsigned char d = (unsigned char)s[i + (size_t)k];
+		if ((d & 0xC0) != 0x80) return false;
+		cp = (cp << 6) | (d & 0x3F);
+	}
+	if ((len == 3 && cp < 0x800) || (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+	    (cp >= 0xD800 && cp <= 0xDFFF))
+		return false;
+	n = (size_t)len;
+	return true;
+}
+
+// Escape for an XML 1.0 attribute value. Characters XML 1.0 cannot carry at all
+// (C0 controls except tab/LF/CR, U+FFFE, U+FFFF) are dropped; invalid UTF-8 bytes
+// become U+FFFD. The result is always well-formed.
 void xmlEscape(std::string& o, const std::string& s) {
-	for (unsigned char c : s) {
-		switch (c) {
+	for (size_t i = 0; i < s.size();) {
+		uint32_t cp = 0;
+		size_t n = 1;
+		if (!utf8At(s, i, cp, n)) {
+			o += "\xEF\xBF\xBD";
+			i += 1;
+			continue;
+		}
+		switch (cp) {
 		case '&': o += "&amp;"; break;
 		case '<': o += "&lt;"; break;
 		case '>': o += "&gt;"; break;
@@ -237,8 +269,11 @@ void xmlEscape(std::string& o, const std::string& s) {
 		case '\n': o += "&#xA;"; break;
 		case '\r': o += "&#xD;"; break;
 		case '\t': o += "&#x9;"; break;
-		default: o += (char)c;
+		default:
+			if (cp < 0x20 || cp == 0xFFFE || cp == 0xFFFF) break;  // forbidden in XML 1.0
+			o.append(s, i, n);
 		}
+		i += n;
 	}
 }
 
@@ -268,7 +303,7 @@ struct AttrWriter {
 
 }  // namespace
 
-std::string xmp_serialize(const StereoMeta& m) {
+bool xmp_serialize(const StereoMeta& m, std::string& p, std::string* error) {
 	AttrWriter a;
 	a.str("Version", std::to_string(kFormatVersion));
 	a.str("Layout", m.layout);
@@ -291,15 +326,20 @@ std::string xmp_serialize(const StereoMeta& m) {
 	a.i64("CaptureTimeLeftNs", m.captureTimeLeftNs);
 	a.i64("CaptureTimeRightNs", m.captureTimeRightNs);
 	a.str("CalibrationSource", m.calibrationSource);
-	if (m.calibration) a.str("Calibration", calibration_to_json(*m.calibration));
-	else a.str("Calibration", m.calibrationJson);
+	if (m.calibration) {
+		std::string j;
+		if (!calibration_to_json(*m.calibration, j, error)) return false;
+		a.str("Calibration", j);
+	} else {
+		a.str("Calibration", m.calibrationJson);
+	}
 	a.i32("DisparityMapIndex", m.disparityMapIndex);
 	a.dbl("DisparityMapNear", m.disparityMapNear);
 	a.dbl("DisparityMapFar", m.disparityMapFar);
 	a.str("DisparityMapEye", m.disparityMapEye);
 	a.i32("RawIndex", m.rawIndex);
 
-	std::string p;
+	p.clear();
 	p += "<?xpacket begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n";
 	p += "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"dxrmedia\">\n";
 	p += " <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n";
@@ -311,7 +351,7 @@ std::string xmp_serialize(const StereoMeta& m) {
 	p += " </rdf:RDF>\n";
 	p += "</x:xmpmeta>\n";
 	p += "<?xpacket end=\"w\"?>";
-	return p;
+	return true;
 }
 
 namespace {

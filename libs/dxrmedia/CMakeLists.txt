@@ -27,6 +27,7 @@ endif()
 
 add_library(dxrmedia STATIC
     src/exif.cpp
+    src/fileio.cpp
     src/json.cpp
     src/stills.cpp
     src/tiff.cpp
@@ -47,13 +48,15 @@ if(DXRMEDIA_BUILD_TESTS)
     set(DXRMEDIA_STB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/stb)
     set(DXRMEDIA_TEST_OUT ${CMAKE_CURRENT_BINARY_DIR}/test-out)
     file(MAKE_DIRECTORY ${DXRMEDIA_TEST_OUT})
-    foreach(t xmp_test stills_test video_test)
+    foreach(t xmp_test stills_test video_test fuzz_test)
         add_executable(${t} tests/${t}.cpp tests/test_util.cpp)
         target_link_libraries(${t} PRIVATE dxrmedia)
         target_include_directories(${t} PRIVATE ${DXRMEDIA_STB_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_compile_definitions(${t} PRIVATE DXRMEDIA_TEST_OUT="${DXRMEDIA_TEST_OUT}")
+        target_compile_definitions(${t} PRIVATE DXRMEDIA_TEST_OUT="${DXRMEDIA_TEST_OUT}"
+            DXRMEDIA_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
+    set_tests_properties(fuzz_test PROPERTIES TIMEOUT 120)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         # stb_image_write uses sprintf and shifts negative ints (UB); not our code, test-only.
         set(_stb_opts -Wno-deprecated-declarations)

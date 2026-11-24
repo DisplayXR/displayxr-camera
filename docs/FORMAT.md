@@ -26,7 +26,8 @@ a change here needs a version bump and a round-trip test.
   `+Convergence/2` (fractions of eye width), or ignores it.
 - Numbers are decimal strings with `.` as separator. Unknown = attribute absent
   (never 0, never "NaN"). Writers write plain decimals (no exponent, no
-  thousands separator); readers also accept an exponent (`1.5e-3`).
+  thousands separator), so a magnitude below 1e-9 is written `0`; readers also
+  accept an exponent (`1.5e-3`).
 
 ## 1. Stills: `.jpg` with an embedded second view
 
@@ -63,6 +64,10 @@ rig) and, when known, `BaselineLength` (metres, = `dxr:BaselineMm` / 1000).
 Either TIFF byte order is valid; the reference writer uses big-endian (`MM`).
 The writer strips any JFIF APP0, EXIF/XMP APP1 and MPF APP2 the encoder emitted
 from every image it embeds and keeps all other segments (e.g. an ICC profile).
+Bytes after an embedded image's EOI are not kept. Known loss: an Ultra HDR
+encoder output (its own MPF index plus a gain-map JPEG after EOI) is stored as
+its SDR primary only; the reference writer reports this rather than dropping it
+silently.
 
 File name: `DXR_YYYYMMDD_HHMMSS.jpg` (videos: `.mp4`), saved under
 `DCIM/DisplayXR/`.
@@ -195,17 +200,25 @@ File name ends `_sbs.mp4` so name-based detectors recognise the layout.
 A top-level `uuid` box with the XMP UUID
 (`BE7ACFCB-97A9-42E8-9C71-999491E3AFAC`) holding the same XMP packet as a
 still (section 1.3), `dxr:Layout="sbs-lr"`, with `dxr:Convergence` = the
-median of the clip. Written after `moov`; the writer may patch it in after the
-muxer closes the file. The reference post-pass appends it as the last top-level
-box; re-running it replaces the previous packet (a stale XMP box that is not
-last becomes a `free` box), so it never moves media data.
+median of the clip. The packet is at most 1 MiB (1048576 bytes). Written after
+`moov`; the writer may patch it in after the muxer closes the file. The reference
+post-pass appends it as the last top-level box; re-running it replaces the
+previous packet (the older XMP box becomes a `free` box only once the new one is
+written).
 
 The video sample entry SHOULD carry an `st3d` box (Spherical Video V2: full box,
-version 0, `stereo_mode` 2 = left-right) as the last child of the `hvc1` entry,
-so other players recognise the packing. A file without it is still valid.
-Inserting it grows `moov`; a following `free` box absorbs the growth when large
-enough, otherwise the media after `moov` shifts and every `stco`/`co64` offset
-past `moov` is rewritten.
+version 0, `stereo_mode` 2 = left-right) as the last child of the `hvc1` entry
+(before a QuickTime 4-byte terminator, if any), so other players recognise the
+packing. A file without it is still valid. The box is 13 bytes; a writer may make
+it up to 20 bytes with zero padding after `stereo_mode` (readers skip a box's
+unread tail by its size), which the reference post-pass does to absorb a 13-20
+byte `free` box after `moov` exactly.
+
+The reference post-pass never moves media data and never rewrites chunk
+offsets: the grown `moov` is first written at the end of the file and switched
+in, then moved back before `mdat` when the old `moov` plus the `free` boxes after
+it can hold it; otherwise `moov` stays at the end (the file is no longer "fast
+start"). Every step leaves a playable file.
 
 ### 3.3 Timed metadata sample (version 1, 32 bytes, little-endian)
 
@@ -230,7 +243,10 @@ Validity bits are the binary form of section 0's "unknown = absent": a writer
 sets a bit only when its value is real and writes 0 in a field whose bit is
 clear; a reader ignores a field whose bit is clear. Bit 0 covers offset 4, bit 1
 offset 20, bit 3 offsets 12 and 16, bit 4 offsets 24 and 28, bit 5 offset 8.
-Offset 1 is meaningful only with bit 0; offset 30 has no validity bit.
+Offset 1 is meaningful only with bit 0: written 0 when bit 0 is clear, and read
+as `auto` (ignored). Offset 30 has no validity bit. A value that is not finite
+(NaN, infinity) is never real: the writer clears its bit and writes 0, and a
+reader treats a stored non-finite value as if its bit were clear.
 
 A reader accepts samples longer than 32 bytes (later versions append). The
 values are the FILTERED convergence the preview showed, so playback is as

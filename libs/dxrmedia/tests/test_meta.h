@@ -3,6 +3,7 @@
 #pragma once
 
 #include "dxrmedia/metadata.h"
+#include "dxrmedia/xmp.h"
 #include "test_util.h"
 
 #include <cmath>
@@ -144,4 +145,18 @@ inline void check_exif_equal(const dxrmedia::ExifMeta& w, const dxrmedia::ExifMe
 	CHECK(w.pixelXDimension == r.pixelXDimension);
 	CHECK(w.pixelYDimension == r.pixelYDimension);
 	CHECK(r.orientation && *r.orientation == 1);
+}
+
+// Serialisers that must succeed in the test (a failure is a test failure).
+inline std::string ser(const dxrmedia::StereoMeta& m) {
+	std::string p, e;
+	const bool ok = dxrmedia::xmp_serialize(m, p, &e);
+	CHECK_MSG(ok, e);
+	return p;
+}
+inline std::string cal_json(const dxrmedia::Calibration& c) {
+	std::string j, e;
+	const bool ok = dxrmedia::calibration_to_json(c, j, &e);
+	CHECK_MSG(ok, e);
+	return j;
 }

@@ -4,13 +4,21 @@
 // three moov layouts (moov at end, moov first, moov first + free padding).
 #include "dxrmedia/video.h"
 #include "dxrmedia/xmp.h"
+#include "fileio.h"
+#include "mp4_builder.h"
 #include "test_meta.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <fcntl.h>
+#include <unistd.h>
 #include <cstring>
 #include <filesystem>
 
 using namespace dxrmedia;
+using namespace mp4b;
 namespace fs = std::filesystem;
 
 namespace {
@@ -55,12 +63,48 @@ void sample_codec() {
 	CHECK(d.focusDistanceMm == m.focusDistanceMm && d.exposureMs == m.exposureMs);
 	CHECK(d.iso == 400 && d.rightMinusLeftUs == -42);
 
+	// Review item 6: the convergence source is meaningful only with bit 0: written 0
+	// and read as Auto when the bit is clear.
 	FrameMeta cut;
 	cut.sceneCut = true;
 	cut.convergenceSource = ConvergenceSource::Manual;
 	const auto c = encode_frame_meta(cut);
+	CHECK(c[1] == 0);
 	CHECK(decode_frame_meta(c.data(), c.size(), d) && d.sceneCut && !d.convergenceValid && d.flags == 4);
-	CHECK(d.convergenceSource == ConvergenceSource::Manual);
+	CHECK(d.convergenceSource == ConvergenceSource::Auto);
+	{
+		std::vector<uint8_t> raw(c.begin(), c.end());
+		raw[1] = 2;  // a source byte without bit 0 from another writer: ignored
+		CHECK(decode_frame_meta(raw.data(), raw.size(), d) && d.convergenceSource == ConvergenceSource::Auto);
+	}
+
+	// Review item 7: a non-finite value never goes out with its bit set, and a stored
+	// non-finite value is read as not valid.
+	{
+		FrameMeta n = m;
+		n.convergence = std::nanf("");
+		n.focusDistanceMm = INFINITY;
+		n.disparityFar = -INFINITY;
+		n.exposureMs = std::nanf("");
+		n.convergenceDistanceMm = INFINITY;
+		const auto nb = encode_frame_meta(n);
+		CHECK(nb[2] == 0x00 && nb[3] == 0x00);  // every bit with a non-finite value cleared
+		CHECK(nb[1] == 0);
+		bool allZero = true;
+		for (int i = 4; i < 30; ++i) allZero &= nb[i] == 0;
+		CHECK(allZero);
+		std::vector<uint8_t> raw(b.begin(), b.end());  // all bits set
+		const float nan = std::nanf(""), inf = INFINITY;
+		std::memcpy(&raw[4], &nan, 4);
+		std::memcpy(&raw[16], &inf, 4);
+		std::memcpy(&raw[24], &nan, 4);
+		CHECK(decode_frame_meta(raw.data(), raw.size(), d));
+		CHECK(!d.convergenceValid && d.convergence == 0 && d.convergenceSource == ConvergenceSource::Auto);
+		CHECK(!d.disparityRangeValid && d.disparityNear == 0 && d.disparityFar == 0);
+		CHECK(!d.exposureValid && d.exposureMs == 0 && d.iso == 0);
+		CHECK(d.focusValid && d.focusDistanceMm == m.focusDistanceMm);  // untouched fields stay
+		CHECK(d.convergenceDistanceValid);
+	}
 
 	// Writer: a field whose bit is clear goes out as 0, whatever the struct holds;
 	// unknown flag bits are never emitted.
@@ -112,105 +156,169 @@ void sample_codec() {
 	CHECK(saturate_delta_us(INT64_MAX) == 32767);
 }
 
-// ---- a hand-built MP4 with one timed-metadata track (what MediaMuxer writes for
-// a "application/..." track: hdlr 'meta', sample entry 'mett' with mime_format).
 
-void b32(std::vector<uint8_t>& o, uint32_t v) {
-	o.push_back((uint8_t)(v >> 24)); o.push_back((uint8_t)(v >> 16)); o.push_back((uint8_t)(v >> 8)); o.push_back((uint8_t)v);
-}
-void b16(std::vector<uint8_t>& o, uint16_t v) { o.push_back((uint8_t)(v >> 8)); o.push_back((uint8_t)v); }
-std::vector<uint8_t> box(const char* t, const std::vector<uint8_t>& payload) {
-	std::vector<uint8_t> o;
-	b32(o, (uint32_t)(8 + payload.size()));
-	o.insert(o.end(), t, t + 4);
-	o.insert(o.end(), payload.begin(), payload.end());
-	return o;
-}
-std::vector<uint8_t> cat(std::initializer_list<std::vector<uint8_t>> v) {
-	std::vector<uint8_t> o;
-	for (const auto& x : v) o.insert(o.end(), x.begin(), x.end());
-	return o;
-}
-std::vector<uint8_t> zeros(size_t n) { return std::vector<uint8_t>(n, 0); }
+// ---------------------------------------------------------------- hand-built MP4s
+// A small generator for the layouts the post-pass must handle: a video track (hvc1
+// visual sample entry, optional QuickTime 4-byte terminator) and a DisplayXR
+// metadata track (hdlr 'meta', 'mett' + mime_format, as MediaMuxer writes it);
+// stco or co64; moov before mdat (with a free box of any size after it) or after.
 
-std::vector<uint8_t> metadata_mp4(const std::vector<std::vector<uint8_t>>& samples) {
-	auto build = [&](uint32_t chunkOffset) {
-		std::vector<uint8_t> mvhd = zeros(12);
-		b32(mvhd, 1000); b32(mvhd, 100);
-		b32(mvhd, 0x00010000); b16(mvhd, 0x0100);
-		auto r = zeros(10); mvhd.insert(mvhd.end(), r.begin(), r.end());
-		const uint32_t mat[9] = {0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000};
-		for (uint32_t x : mat) b32(mvhd, x);
-		auto pd = zeros(24); mvhd.insert(mvhd.end(), pd.begin(), pd.end());
-		b32(mvhd, 2);
-		std::vector<uint8_t> tkhd = {0, 0, 0, 3};
-		b32(tkhd, 0); b32(tkhd, 0); b32(tkhd, 1); b32(tkhd, 0); b32(tkhd, 100);
-		auto z = zeros(8 + 8); tkhd.insert(tkhd.end(), z.begin(), z.end());
-		for (uint32_t x : mat) b32(tkhd, x);
-		b32(tkhd, 0); b32(tkhd, 0);
-		std::vector<uint8_t> mdhd = zeros(12);
-		b32(mdhd, 30); b32(mdhd, (uint32_t)samples.size()); b16(mdhd, 0x55C4); b16(mdhd, 0);
-		std::vector<uint8_t> hdlr = zeros(8);
-		hdlr.insert(hdlr.end(), {'m', 'e', 't', 'a'});
-		auto hz = zeros(13); hdlr.insert(hdlr.end(), hz.begin(), hz.end());
-		std::vector<uint8_t> mett = zeros(6);
-		b16(mett, 1);
-		mett.push_back(0);
-		const std::string mime = kMetadataMime;
-		mett.insert(mett.end(), mime.begin(), mime.end());
-		mett.push_back(0);
-		std::vector<uint8_t> stsd = zeros(4);
-		b32(stsd, 1);
-		auto me = box("mett", mett); stsd.insert(stsd.end(), me.begin(), me.end());
-		std::vector<uint8_t> stts = zeros(4); b32(stts, 1); b32(stts, (uint32_t)samples.size()); b32(stts, 1);
-		// Two samples per chunk; an odd tail gets its own run (as muxers write it).
-		const uint32_t nChunks = (uint32_t)((samples.size() + 1) / 2);
-		std::vector<uint8_t> stsc = zeros(4);
-		const bool odd = samples.size() % 2 == 1 && samples.size() > 1;
-		b32(stsc, odd ? 2 : 1);
-		b32(stsc, 1); b32(stsc, 2); b32(stsc, 1);
-		if (odd) { b32(stsc, nChunks); b32(stsc, 1); b32(stsc, 1); }
-		std::vector<uint8_t> stsz = zeros(4); b32(stsz, 0); b32(stsz, (uint32_t)samples.size());
-		for (const auto& s : samples) b32(stsz, (uint32_t)s.size());
-		std::vector<uint8_t> stco = zeros(4);
-		b32(stco, nChunks);
-		uint32_t off = chunkOffset;
-		for (size_t i = 0; i < samples.size(); ++i) {
-			if (i % 2 == 0) b32(stco, off);
-			off += (uint32_t)samples[i].size();
-		}
-		std::vector<uint8_t> url = {0, 0, 0, 1};
-		std::vector<uint8_t> dref = zeros(4); b32(dref, 1);
-		auto u = box("url ", url); dref.insert(dref.end(), u.begin(), u.end());
-		auto stbl = box("stbl", cat({box("stsd", stsd), box("stts", stts), box("stsc", stsc), box("stsz", stsz), box("stco", stco)}));
-		auto minf = box("minf", cat({box("nmhd", zeros(4)), box("dinf", box("dref", dref)), stbl}));
-		auto mdia = box("mdia", cat({box("mdhd", mdhd), box("hdlr", hdlr), minf}));
-		auto trak = box("trak", cat({box("tkhd", tkhd), mdia}));
-		return box("moov", cat({box("mvhd", mvhd), trak}));
-	};
-	std::vector<uint8_t> ftyp = {'i', 's', 'o', 'm', 0, 0, 2, 0, 'i', 's', 'o', 'm', 'm', 'p', '4', '1'};
-	const auto ft = box("ftyp", ftyp);
-	const uint32_t mdatBody = (uint32_t)(ft.size() + build(0).size() + 8);
-	std::vector<uint8_t> data;
-	for (const auto& s : samples) data.insert(data.end(), s.begin(), s.end());
-	return cat({ft, build(mdatBody), box("mdat", data)});
-}
-
-void metadata_track() {
-	std::vector<std::vector<uint8_t>> samples;
-	for (int i = 0; i < 5; ++i) {
-		FrameMeta m;
-		m.convergenceValid = true;
-		m.exposureValid = true;
-		m.convergence = 0.01f * (float)i;
-		m.iso = (uint16_t)(100 + i);
-		const auto e = encode_frame_meta(m);
-		samples.emplace_back(e.begin(), e.end());
+// The file is a valid MP4 whose every track still yields exactly its samples.
+bool file_ok(const std::string& path, const std::vector<TrackSpec>& tracks, std::string& why) {
+	Mp4Info info;
+	if (!mp4_probe(path, info, &why)) return false;
+	if (info.tracks.size() != tracks.size()) { why = "track count"; return false; }
+	for (size_t i = 0; i < tracks.size(); ++i) {
+		std::vector<std::vector<uint8_t>> got;
+		if (!mp4_read_samples(path, (uint32_t)i + 1, 1000, got, &why)) return false;
+		if (got != tracks[i].samples) { why = "samples differ, track " + std::to_string(i + 1); return false; }
 	}
-	samples[4].resize(40, 0x77);  // a longer (future) sample
-	const std::string path = out_path("metadata_track.mp4");
-	write_file(path, metadata_mp4(samples));
+	return true;
+}
 
+StereoMeta video_meta() {
+	StereoMeta m = full_meta().stereo;
+	m.layout = "mpf-pair";  // forced to sbs-lr
+	return m;
+}
+
+struct Case {
+	std::string name;
+	LayoutSpec layout;
+	bool terminator = false;
+	bool expectFront = false;  // moov ends before mdat
+};
+
+std::vector<Case> cases() {
+	std::vector<Case> c;
+	auto add = [&](std::string n, bool first, int freeSz, bool co64, bool expectFront, bool size0 = false,
+	               int trailing = 0, bool term = false) {
+		Case k;
+		k.name = std::move(n);
+		k.layout.moovFirst = first;
+		k.layout.freeAfterMoov = freeSz;
+		k.layout.co64 = co64;
+		k.layout.size0Last = size0;
+		k.layout.trailing = trailing;
+		k.terminator = term;
+		k.expectFront = expectFront;
+		c.push_back(k);
+	};
+	add("moov_last_stco", false, -1, false, false);
+	add("moov_last_co64", false, -1, true, false);
+	add("moov_last_size0", false, -1, false, false, true);      // review item 1
+	add("moov_last_trailing5", false, -1, false, false, false, 5);  // review item 13
+	add("moov_first_nofree", true, -1, false, false);
+	add("moov_first_free8", true, 8, true, false);               // ffmpeg's faststart layout
+	add("moov_first_free12", true, 12, false, false);
+	for (int f = 13; f <= 20; ++f) add("moov_first_free" + std::to_string(f), true, f, f % 2 == 0, true);  // item 4
+	add("moov_first_free21", true, 21, false, true);
+	add("moov_first_free4096", true, 4096, true, true);
+	add("moov_first_free4096_size0mdat", true, 4096, false, true, true);
+	add("terminator_moov_first", true, 200, false, true, false, 0, true);  // item 13
+	add("terminator_moov_last", false, -1, true, false, false, 3, true);
+	return c;
+}
+
+void check_finalized(const Case& k, const std::string& p, const std::vector<TrackSpec>& tracks, uint64_t sizeBefore) {
+	std::string why;
+	CHECK_MSG(file_ok(p, tracks, why), k.name + ": " + why);
+	Mp4Info info;
+	CHECK(mp4_probe(p, info, &why));
+	CHECK_MSG(info.tracks.size() == 2 && info.tracks[0].hasSt3d && info.tracks[0].st3dMode == 2, k.name);
+	CHECK_MSG(info.metadataTrack == 1, k.name);
+	StereoMeta back;
+	CHECK_MSG(info.hasXmp && xmp_parse(info.xmpPacket, back) && back.layout == "sbs-lr", k.name);
+	CHECK(back.convergence == full_meta().stereo.convergence);
+	int moovs = 0, xmps = 0;
+	size_t moovIdx = 0, mdatIdx = 0, xmpIdx = 0;
+	for (size_t i = 0; i < info.topLevel.size(); ++i) {
+		if (info.topLevel[i] == "moov") { ++moovs; moovIdx = i; }
+		if (info.topLevel[i] == "mdat") mdatIdx = i;
+		if (info.topLevel[i] == "uuid") { ++xmps; xmpIdx = i; }
+	}
+	CHECK_MSG(moovs == 1 && xmps == 1, k.name);
+	CHECK_MSG((moovIdx < mdatIdx) == k.expectFront, k.name + ": moov position");
+	CHECK_MSG(xmpIdx > moovIdx, k.name + ": XMP after moov");
+	CHECK_MSG(info.trailingBytes == 0, k.name);
+	// No copy of the media: growth is bounded by moov + XMP + headers (review item 4).
+	const uint64_t after = fs::file_size(p);
+	CHECK_MSG(after <= sizeBefore + 2 * 4096 + info.xmpPacket.size() + 64, k.name + ": grew by " +
+	          std::to_string(after - sizeBefore));
+	CHECK_MSG(!fs::exists(p + ".dxrtmp"), k.name);
+}
+
+void finalize_layouts() {
+	for (const Case& k : cases()) {
+		const auto tracks = two_tracks(5, k.terminator);
+		const auto bytes = build_mp4(tracks, k.layout);
+		const std::string p = out_path("layout_" + k.name + ".mp4");
+		write_file(p, bytes);
+		std::string why;
+		CHECK_MSG(file_ok(p, tracks, why), k.name + " (input): " + why);
+		const StereoMeta m = video_meta();
+		Mp4FinalizeOptions o;
+		o.xmp = &m;
+		Mp4FinalizeResult r;
+		CHECK_MSG(mp4_finalize(p, o, &r, &why), k.name + ": " + why);
+		CHECK_MSG(r.st3dAdded == 1 && r.xmpWritten && r.moovAtFront == k.expectFront &&
+		          r.moovMovedToEnd == !k.expectFront, k.name);
+		check_finalized(k, p, tracks, bytes.size());
+		// Idempotent: a second run changes nothing but the XMP box.
+		CHECK(mp4_finalize(p, o, &r, &why) && r.st3dAdded == 0);
+		check_finalized(k, p, tracks, bytes.size());
+
+		// The two low-level calls, in either order, end in the same kind of file.
+		for (int order = 0; order < 2; ++order) {
+			const std::string q = out_path("layout_" + k.name + "_sep" + std::to_string(order) + ".mp4");
+			write_file(q, bytes);
+			int added = -1;
+			if (order == 0) {
+				CHECK(mp4_add_st3d(q, &why, &added) && added == 1);
+				CHECK(mp4_write_xmp(q, m, &why));
+			} else {
+				CHECK(mp4_write_xmp(q, m, &why));
+				CHECK(mp4_add_st3d(q, &why, &added) && added == 1);
+			}
+			check_finalized(k, q, tracks, bytes.size());
+		}
+	}
+}
+
+// Review item 10: make the k-th write/truncate/sync fail ("the process died") for
+// every k; after each, the file must be a valid MP4 with all its samples, and a
+// re-run must finish the job.
+void crash_at_every_step() {
+	int scenarios = 0;
+	for (const Case& k : cases()) {
+		const auto tracks = two_tracks(3, k.terminator);
+		const auto bytes = build_mp4(tracks, k.layout);
+		const std::string p = out_path("crash_" + k.name + ".mp4");
+		const StereoMeta m = video_meta();
+		Mp4FinalizeOptions o;
+		o.xmp = &m;
+		for (long fail = 0; fail < 64; ++fail) {
+			write_file(p, bytes);
+			detail::g_opCount = 0;
+			detail::g_failAtOp = fail;
+			std::string why;
+			Mp4FinalizeResult r;
+			const bool ok = mp4_finalize(p, o, &r, &why);
+			detail::g_failAtOp = -1;
+			++scenarios;
+			CHECK_MSG(file_ok(p, tracks, why), k.name + " after failure at op " + std::to_string(fail) + ": " + why);
+			CHECK(mp4_finalize(p, o, &r, &why));  // recovery
+			check_finalized(k, p, tracks, bytes.size() + (ok ? 0 : 4096 + 8192));
+			if (ok) break;  // fail index past the last op: the run completed
+		}
+	}
+	std::printf("video_test: %d crash-injection scenarios\n", scenarios);
+}
+
+void metadata_only_file() {
+	TrackSpec m = two_tracks(5)[1];
+	const std::string path = out_path("metadata_track.mp4");
+	write_file(path, build_mp4({m}, LayoutSpec()));
 	Mp4Info info;
 	std::string err;
 	CHECK_MSG(mp4_probe(path, info, &err), err);
@@ -220,71 +328,158 @@ void metadata_track() {
 		CHECK(t.trackId == 1 && t.handler == "meta" && t.sampleEntry == "mett" && t.mime == kMetadataMime);
 		CHECK(t.sampleCount == 5);
 		std::vector<std::vector<uint8_t>> got;
-		CHECK_MSG(mp4_read_samples(path, t.trackId, 100, got, &err), err);
-		CHECK(got == samples);
-		for (size_t i = 0; i < got.size(); ++i) {
-			FrameMeta d;
-			CHECK(decode_frame_meta(got[i].data(), got[i].size(), d));
-			CHECK(d.iso == 100 + i && d.convergence == 0.01f * (float)i);
-		}
-		CHECK(mp4_read_samples(path, t.trackId, 2, got, &err) && got.size() == 2);
+		CHECK(mp4_read_samples(path, 1, 2, got, &err) && got.size() == 2);
 		CHECK(!mp4_read_samples(path, 99, 2, got, &err));
 	}
+	const auto before = read_file(path);
 	int added = -1;
 	CHECK(!mp4_add_st3d(path, &err, &added));  // no video track
 	CHECK(err.find("video") != std::string::npos);
-
-	// XMP: append, then replace (last box -> truncated and rewritten).
-	StereoMeta m = full_meta().stereo;
-	m.layout = "mpf-pair";  // forced to sbs-lr
-	CHECK_MSG(mp4_write_xmp(path, m, &err), err);
-	const auto size1 = fs::file_size(path);
+	CHECK(read_file(path) == before);           // validation failed: untouched
+	CHECK_MSG(mp4_write_xmp(path, video_meta(), &err), err);
 	CHECK(mp4_probe(path, info, &err) && info.hasXmp);
-	StereoMeta back;
-	CHECK(xmp_parse(info.xmpPacket, back));
-	CHECK(back.layout == "sbs-lr");
-	CHECK(!back.disparityMapNear && !back.disparityMapFar && back.disparityMapEye.empty());
-	m.disparityMapNear.reset();
-	m.disparityMapFar.reset();
-	m.disparityMapEye.clear();
-	check_stereo_equal(m, back);
-	CHECK(mp4_write_xmp(path, m, &err));
-	CHECK(fs::file_size(path) == size1);
-	// Not-last XMP box: retired to 'free'.
-	{
-		std::vector<uint8_t> f = read_file(path);
-		const auto pad = box("skip", zeros(4));
-		f.insert(f.end(), pad.begin(), pad.end());
-		write_file(path, f);
-	}
-	m.convergence = 0.5;
-	CHECK(mp4_write_xmp(path, m, &err));
+	// Replacing the XMP: the new box goes last, the old one becomes free.
+	StereoMeta m2 = video_meta();
+	m2.convergence = 0.5;
+	CHECK(mp4_write_xmp(path, m2, &err));
 	CHECK(mp4_probe(path, info, &err));
-	int xmpBoxes = 0;
-	for (const auto& t : info.topLevel) xmpBoxes += t == "uuid";
-	CHECK(xmpBoxes == 1);
-	CHECK(info.topLevel.size() >= 2 && info.topLevel[info.topLevel.size() - 2] == "skip" &&
-	      info.topLevel[info.topLevel.size() - 3] == "free");
+	int uuids = 0;
+	for (const auto& t : info.topLevel) uuids += t == "uuid";
+	CHECK(uuids == 1 && info.topLevel.back() == "uuid" && info.topLevel[info.topLevel.size() - 2] == "free");
+	StereoMeta back;
 	CHECK(xmp_parse(info.xmpPacket, back) && back.convergence == 0.5);
-	// Samples still readable after all of that.
+	CHECK(!back.disparityMapNear && back.disparityMapEye.empty());
 	std::vector<std::vector<uint8_t>> got;
-	CHECK(mp4_read_samples(path, 1, 100, got, &err) && got == samples);
+	CHECK(mp4_read_samples(path, 1, 100, got, &err) && got == m.samples);
 
-	// Broken files fail cleanly.
-	const auto good = read_file(path);
-	for (size_t n : {size_t(0), size_t(7), size_t(30), good.size() / 2, good.size() - 1}) {
-		const std::string p = out_path("broken.mp4");
-		write_file(p, std::vector<uint8_t>(good.begin(), good.begin() + (long)n));
-		Mp4Info bi;
-		mp4_probe(p, bi, &err);
-		mp4_write_xmp(p, m, &err);
-		mp4_add_st3d(p, &err);
-	}
-	std::string e2;
-	CHECK(!mp4_write_xmp(out_path("does-not-exist.mp4"), m, &e2));
+	// Review item 12: an oversized packet fails before anything is written.
+	const auto snap = read_file(path);
+	CHECK(!mp4_write_xmp_packet(path, std::string(kMaxVideoXmpPacket + 1, ' '), &err));
+	CHECK(err.find("1048576") != std::string::npos);
+	CHECK(read_file(path) == snap);
+	CHECK(mp4_write_xmp(path, video_meta(), &err));  // leave a valid file for third_party_readers
 }
 
-// ---- real HEVC files from ffmpeg (skipped when ffmpeg is absent)
+// Review item 5: malformed stsc is rejected, and big tables cost linear time.
+void malformed_stsc() {
+	auto make = [&](uint32_t runs, uint32_t firstChunk, uint32_t spc, bool increasing) {
+		TrackSpec m = two_tracks(4)[1];
+		auto f = build_mp4({m}, LayoutSpec());
+		// Replace the stsc box body in place by a crafted one (same container sizes fixed up).
+		const std::string tag = "stsc";
+		auto it = std::search(f.begin(), f.end(), tag.begin(), tag.end());
+		const size_t at = (size_t)(it - f.begin()) - 4;
+		const uint32_t oldSize = ((uint32_t)f[at] << 24) | ((uint32_t)f[at + 1] << 16) | ((uint32_t)f[at + 2] << 8) | f[at + 3];
+		std::vector<uint8_t> body = zeros(4);
+		b32(body, runs);
+		for (uint32_t r = 0; r < runs; ++r) {
+			b32(body, increasing ? firstChunk + r : firstChunk);
+			b32(body, spc);
+			b32(body, 1);
+		}
+		const auto nb = box("stsc", body);
+		const int64_t delta = (int64_t)nb.size() - (int64_t)oldSize;
+		f.erase(f.begin() + (long)at, f.begin() + (long)(at + oldSize));
+		f.insert(f.begin() + (long)at, nb.begin(), nb.end());
+		// Grow every enclosing box (moov, trak, mdia, minf, stbl) and shift stco.
+		for (const char* c : {"moov", "trak", "mdia", "minf", "stbl"}) {
+			const std::string s(c);
+			auto bi = std::search(f.begin(), f.end(), s.begin(), s.end());
+			const size_t p = (size_t)(bi - f.begin()) - 4;
+			uint32_t v = ((uint32_t)f[p] << 24) | ((uint32_t)f[p + 1] << 16) | ((uint32_t)f[p + 2] << 8) | f[p + 3];
+			v = (uint32_t)((int64_t)v + delta);
+			f[p] = (uint8_t)(v >> 24); f[p + 1] = (uint8_t)(v >> 16); f[p + 2] = (uint8_t)(v >> 8); f[p + 3] = (uint8_t)v;
+		}
+		return f;
+	};
+	std::vector<std::vector<uint8_t>> got;
+	std::string err;
+	const std::string p = out_path("stsc.mp4");
+	write_file(p, make(1, 1, 0, true));
+	CHECK(!mp4_read_samples(p, 1, 10, got, &err) && err == "malformed stsc");  // spc 0
+	write_file(p, make(3, 1, 1, false));
+	CHECK(!mp4_read_samples(p, 1, 10, got, &err) && err == "malformed stsc");  // not increasing
+	write_file(p, make(1, 2, 1, true));
+	CHECK(!mp4_read_samples(p, 1, 10, got, &err) && err == "malformed stsc");  // first != 1
+	write_file(p, make(200000, 0xFFFFFFF0u, 1, false));                        // the reviewer's shape
+	const auto t0 = std::chrono::steady_clock::now();
+	CHECK(!mp4_read_samples(p, 1, 10, got, &err));
+	const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+	CHECK_MSG(s < 2.0, "took " + std::to_string(s) + " s");
+}
+
+// Review item 9: every entry point on a truncated file fails cleanly and leaves it
+// byte-identical (cuts strictly inside a box, never at a box boundary).
+void truncated_files() {
+	const auto tracks = two_tracks(4);
+	int cuts = 0;
+	for (bool first : {true, false}) {
+		LayoutSpec L;
+		L.moovFirst = first;
+		L.freeAfterMoov = first ? 64 : -1;
+		const auto full = build_mp4(tracks, L);
+		// Top-level box boundaries.
+		std::vector<size_t> bounds;
+		for (size_t pos = 0; pos + 8 <= full.size();) {
+			bounds.push_back(pos);
+			const uint32_t sz = ((uint32_t)full[pos] << 24) | ((uint32_t)full[pos + 1] << 16) | ((uint32_t)full[pos + 2] << 8) | full[pos + 3];
+			pos += sz;
+		}
+		const std::string p = out_path("truncated.mp4");
+		for (size_t n = 9; n < full.size(); n += 7) {
+			bool boundary = false;
+			for (size_t b : bounds) boundary |= n >= b && n < b + 8;  // a cut that leaves < 8 bytes of a header is "trailing"
+			if (boundary || std::find(bounds.begin(), bounds.end(), n) != bounds.end()) continue;
+			const std::vector<uint8_t> cut(full.begin(), full.begin() + (long)n);
+			write_file(p, cut);
+			std::string err;
+			Mp4Info info;
+			const StereoMeta m = video_meta();
+			Mp4FinalizeOptions o;
+			o.xmp = &m;
+			CHECK_MSG(!mp4_probe(p, info, &err), "probe accepted a file cut at " + std::to_string(n));
+			CHECK_MSG(!mp4_finalize(p, o, nullptr, &err), "finalize accepted a file cut at " + std::to_string(n));
+			CHECK(!mp4_add_st3d(p, &err));
+			CHECK(!mp4_write_xmp(p, m, &err));
+			CHECK_MSG(read_file(p) == cut, "file changed after a refused edit, cut at " + std::to_string(n));
+			++cuts;
+		}
+	}
+	CHECK(cuts > 100);
+}
+
+// Review item 11: the fd entry points (what an app on scoped storage uses).
+void fd_variants() {
+	const auto tracks = two_tracks(5);
+	LayoutSpec L;
+	L.moovFirst = true;
+	L.freeAfterMoov = 1024;
+	const std::string p = out_path("fd_variant.mp4");
+	write_file(p, build_mp4(tracks, L));
+	const int fd = ::open(p.c_str(), O_RDWR);
+	CHECK(fd >= 0);
+	if (fd < 0) return;
+	Mp4Info info;
+	std::string err;
+	CHECK(mp4_probe_fd(fd, info, &err) && info.tracks.size() == 2);
+	std::vector<std::vector<uint8_t>> got;
+	CHECK(mp4_read_samples_fd(fd, 2, 100, got, &err) && got == tracks[1].samples);
+	const StereoMeta m = video_meta();
+	Mp4FinalizeOptions o;
+	o.xmp = &m;
+	Mp4FinalizeResult r;
+	CHECK_MSG(mp4_finalize_fd(fd, o, &r, &err), err);
+	CHECK(r.st3dAdded == 1 && r.moovAtFront && r.xmpWritten);
+	CHECK(mp4_probe_fd(fd, info, &err) && info.tracks[0].hasSt3d && info.hasXmp);
+	CHECK(mp4_add_st3d_fd(fd, &err) && mp4_write_xmp_fd(fd, m, &err));
+	::close(fd);
+	std::string why;
+	CHECK_MSG(file_ok(p, tracks, why), why);
+	CHECK(!mp4_probe_fd(-1, info, &err));
+	CHECK(!mp4_finalize_fd(-1, o, &r, &err));
+}
+
+// ---- real HEVC files from ffmpeg (skipped, and said so, when ffmpeg is absent)
 
 bool have(const char* tool) {
 	const std::string cmd = std::string("command -v ") + tool + " >/dev/null 2>&1";
@@ -300,16 +495,17 @@ std::string slurp(const std::string& p) {
 
 void ffmpeg_files() {
 	if (!have("ffmpeg") || !have("ffprobe")) {
-		std::printf("video_test: ffmpeg/ffprobe not found, skipping real-HEVC st3d checks\n");
+		std::printf("video_test: SKIPPED real-HEVC checks (ffmpeg/ffprobe not found)\n");
 		return;
 	}
 	struct Variant {
 		const char* name;
 		const char* flags;
+		bool front;
 	} variants[] = {
-	    {"hevc_moov_end", ""},
-	    {"hevc_faststart", "-movflags +faststart"},
-	    {"hevc_moov_free", "-moov_size 65536"},
+	    {"hevc_moov_end", "", false},
+	    {"hevc_faststart", "-movflags +faststart", false},  // 8-byte free after moov: moov moves to the end
+	    {"hevc_moov_free", "-moov_size 65536", true},
 	};
 	const std::string base = out_path("");
 	for (const auto& v : variants) {
@@ -318,36 +514,27 @@ void ffmpeg_files() {
 		                        "-c:v libx265 -x265-params log-level=error -tag:v hvc1 -pix_fmt yuv420p " +
 		                        std::string(v.flags) + " '" + p + "'";
 		if (!run(gen)) {
-			std::printf("video_test: ffmpeg could not make %s (no libx265?), skipping\n", v.name);
+			std::printf("video_test: SKIPPED %s (ffmpeg could not encode HEVC; no libx265?)\n", v.name);
 			continue;
 		}
 		CHECK(run("ffmpeg -v error -y -i '" + p + "' -f framemd5 '" + p + ".before.md5'"));
-		Mp4Info info;
+		const auto sizeBefore = fs::file_size(p);
+		const StereoMeta m = full_meta().stereo;
+		Mp4FinalizeOptions o;
+		o.xmp = &m;
+		Mp4FinalizeResult r;
 		std::string err;
-		CHECK_MSG(mp4_probe(p, info, &err), err);
+		CHECK_MSG(mp4_finalize(p, o, &r, &err), err);
+		CHECK_MSG(r.st3dAdded == 1 && r.moovAtFront == v.front, v.name);
+		CHECK(fs::file_size(p) < sizeBefore + 16384);
+		Mp4Info info;
+		CHECK(mp4_probe(p, info, &err) && info.hasXmp);
 		std::string layout;
 		for (const auto& t : info.topLevel) layout += t + " ";
-		std::printf("video_test: %s before: %s\n", v.name, layout.c_str());
-		int added = -1;
-		CHECK_MSG(mp4_add_st3d(p, &err, &added), err);
-		CHECK(added == 1);
-		CHECK(mp4_probe(p, info, &err));
-		bool st3d = false;
-		for (const auto& t : info.tracks)
-			if (t.handler == "vide") st3d = t.hasSt3d && t.st3dMode == 2;
-		CHECK(st3d);
-		CHECK(mp4_add_st3d(p, &err, &added) && added == 0);  // idempotent
-		StereoMeta m = full_meta().stereo;
-		CHECK_MSG(mp4_write_xmp(p, m, &err), err);
-		CHECK(mp4_probe(p, info, &err) && info.hasXmp);
-		layout.clear();
-		for (const auto& t : info.topLevel) layout += t + " ";
-		std::printf("video_test: %s after:  %s\n", v.name, layout.c_str());
-		// Independent reader: ffprobe sees the stereo packing and decodes every frame
-		// bit-identically to before.
+		std::printf("video_test: %s finalised: %s\n", v.name, layout.c_str());
 		CHECK(run("ffprobe -v error -show_streams -select_streams v:0 '" + p + "' > '" + p + ".probe.txt'"));
 		const std::string probe = slurp(p + ".probe.txt");
-		CHECK_MSG(probe.find("side by side") != std::string::npos || probe.find("Stereo 3D") != std::string::npos,
+		CHECK_MSG(probe.find("side by side") != std::string::npos,
 		          "ffprobe does not report the stereo3d side data for " + std::string(v.name));
 		CHECK(run("ffmpeg -v error -y -i '" + p + "' -f framemd5 '" + p + ".after.md5' 2> '" + p + ".err.txt'"));
 		CHECK_MSG(slurp(p + ".err.txt").empty(), slurp(p + ".err.txt"));
@@ -359,7 +546,12 @@ void ffmpeg_files() {
 
 int main() {
 	sample_codec();
-	metadata_track();
+	finalize_layouts();
+	crash_at_every_step();
+	metadata_only_file();
+	malformed_stsc();
+	truncated_files();
+	fd_variants();
 	ffmpeg_files();
 	return test_finish("video_test");
 }
