@@ -98,6 +98,9 @@ main()
 		i.phase = camui::Phase::Change;
 		c = apply_intents({i}, vp, pic, &h);
 		CHECK(c.exposure && c.ev == -0.7f && h.ev == -0.7f);
+		CHECK(!c.exposure_final);
+		i.phase = camui::Phase::End;
+		CHECK(apply_intents({i}, vp, pic, &h).exposure_final);
 		vp.mirror = false;
 		c = apply_intents({intent(camui::IntentKind::TapPicture, 0, 0.5f, 0.5f)}, vp, pic, &h);
 		CHECK(c.converge_on_tap && c.focus_on_tap);

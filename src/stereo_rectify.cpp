@@ -154,7 +154,7 @@ radial_monotonic(const Lens &l, double r)
 
 struct EyeLimit
 {
-	double r_max = 0; //!< largest undistorted radius of the raw image's border (x 1.02)
+	double theta_max = 0; //!< largest angle from the optical axis of the raw image's border (x 1.02)
 };
 
 struct Search
@@ -176,9 +176,11 @@ inside(const Search &s, uint32_t e, double x, double y)
 	if (q[2] <= 1e-9) {
 		return false;
 	}
+	// Angles, not normalised radii: they stay meaningful past 90 degrees (fisheye).
+	const double theta = std::atan2(std::sqrt(q[0] * q[0] + q[1] * q[1]), q[2]);
 	const double xn = q[0] / q[2], yn = q[1] / q[2];
 	const double rn = std::sqrt(xn * xn + yn * yn);
-	if (rn > s.lim[e].r_max || !radial_monotonic(r.raw[e], rn)) {
+	if (theta > s.lim[e].theta_max || !radial_monotonic(r.raw[e], rn)) {
 		return false;
 	}
 	double xd, yd;
@@ -232,6 +234,48 @@ place(Rectification *r)
 	r->f = (r->width - 1.0) / (2.0 * r->half_w);
 	r->cx = (r->width - 1.0) * 0.5 - r->centre_x * r->f;
 	r->cy = (r->height - 1.0) * 0.5 - r->centre_y * r->f;
+}
+
+//! A ray in the lens' frame -> raw pixel (KB4 valid past 90 degrees).
+bool
+ray_to_pixel(const Lens &l, const double ray[3], double *u, double *v)
+{
+	double xd, yd;
+	if (l.model == LensModel::Kb4) {
+		const double rxy = std::sqrt(ray[0] * ray[0] + ray[1] * ray[1]);
+		const double th = std::atan2(rxy, ray[2]), t2 = th * th, t4 = t2 * t2;
+		const double thd = th * (1 + l.k[0] * t2 + l.k[1] * t4 + l.k[2] * t4 * t2 + l.k[3] * t4 * t4);
+		xd = rxy > 1e-15 ? ray[0] / rxy * thd : 0.0;
+		yd = rxy > 1e-15 ? ray[1] / rxy * thd : 0.0;
+	} else {
+		if (ray[2] <= 1e-12) {
+			return false;
+		}
+		lens_distort(l, ray[0] / ray[2], ray[1] / ray[2], &xd, &yd);
+	}
+	*u = l.fx * xd + l.cx;
+	*v = l.fy * yd + l.cy;
+	return true;
+}
+
+//! lens_undistort_ray, and whether that ray really lands back on (u, v): past
+//! the fold of a polynomial model a border pixel is the image of no ray.
+bool
+undistort_ray_checked(const Lens &l, double u, double v, double ray[3])
+{
+	lens_undistort_ray(l, u, v, ray);
+	double u2, v2;
+	if (!ray_to_pixel(l, ray, &u2, &v2) || !(std::fabs(u2 - u) + std::fabs(v2 - v) < 0.01)) {
+		return false;
+	}
+	// On the rising branch of the model only (a folded model also round-trips
+	// on its falling branch).
+	const double rxy = std::sqrt(ray[0] * ray[0] + ray[1] * ray[1]);
+	if (l.model == LensModel::Kb4) {
+		const double th = std::atan2(rxy, ray[2]), t2 = th * th, t4 = t2 * t2;
+		return 1 + 3 * l.k[0] * t2 + 5 * l.k[1] * t4 + 7 * l.k[2] * t4 * t2 + 9 * l.k[3] * t4 * t4 > 0;
+	}
+	return ray[2] > 0 && radial_monotonic(l, rxy / ray[2]);
 }
 
 } // namespace
@@ -340,6 +384,52 @@ lens_undistort_pixel(const Lens &l, double u, double v, double *x, double *y)
 	}
 	default: *x = x0; *y = y0; return;
 	}
+}
+
+void
+lens_undistort_ray(const Lens &l, double u, double v, double ray[3])
+{
+	if (l.model == LensModel::Kb4) {
+		const double x0 = (u - l.cx) / l.fx, y0 = (v - l.cy) / l.fy;
+		const double thd = std::sqrt(x0 * x0 + y0 * y0);
+		if (thd < 1e-12) {
+			ray[0] = ray[1] = 0;
+			ray[2] = 1;
+			return;
+		}
+		double th = thd;
+		for (int it = 0; it < 50; it++) {
+			const double t2 = th * th, t4 = t2 * t2, t6 = t4 * t2, t8 = t4 * t4;
+			const double f = th * (1 + l.k[0] * t2 + l.k[1] * t4 + l.k[2] * t6 + l.k[3] * t8) - thd;
+			const double df = 1 + 3 * l.k[0] * t2 + 5 * l.k[1] * t4 + 7 * l.k[2] * t6 + 9 * l.k[3] * t8;
+			const double step = f / df;
+			th -= step;
+			if (std::fabs(step) < 1e-15) {
+				break;
+			}
+		}
+		const double s = std::sin(th) / thd;
+		ray[0] = x0 * s;
+		ray[1] = y0 * s;
+		ray[2] = std::cos(th);
+		return;
+	}
+	double x, y;
+	lens_undistort_pixel(l, u, v, &x, &y);
+	const double n = std::sqrt(x * x + y * y + 1);
+	ray[0] = x / n;
+	ray[1] = y / n;
+	ray[2] = 1 / n;
+}
+
+double
+lens_hfov_deg(const Lens &l, uint32_t width)
+{
+	double a[3], b[3];
+	if (!undistort_ray_checked(l, 0, l.cy, a) || !undistort_ray_checked(l, width - 1.0, l.cy, b)) {
+		return 0.0; // the row's ends are past the model's fold: no ray, no field
+	}
+	return (std::atan2(b[0], b[2]) - std::atan2(a[0], a[2])) * 180.0 / kPi;
 }
 
 Lens
@@ -484,6 +574,12 @@ compute_rectification(const RawCalibration &in,
 	if (std::fabs(t[0]) < std::fabs(t[1])) {
 		return fail("a vertical pair (baseline along y)");
 	}
+	if (t[0] > 0) {
+		// x_right = R x_left + T with the right lens at -x: the halves are swapped.
+		// The extension says the left half is the camera's own left lens (§4), so
+		// this is a broken calibration, not a pair to flip silently.
+		return fail("a reversed pair (the right lens is to the left of the left lens)");
+	}
 	// 2. Then the rotation that puts the baseline on the x axis.
 	const double ux = t[0] > 0 ? 1.0 : -1.0;
 	double ww[3] = {0, t[2] * ux, -t[1] * ux}; // t x (ux, 0, 0)
@@ -512,12 +608,18 @@ compute_rectification(const RawCalibration &in,
 			const double a = (W - 1.0) * i / n, b = (H - 1.0) * i / n;
 			const double pts[4][2] = {{a, 0}, {a, H - 1.0}, {0, b}, {W - 1.0, b}};
 			for (const auto &pt : pts) {
-				double x, y;
-				lens_undistort_pixel(r.raw[e], pt[0], pt[1], &x, &y);
-				rm = std::max(rm, std::sqrt(x * x + y * y));
+				double ray[3];
+				if (!undistort_ray_checked(r.raw[e], pt[0], pt[1], ray)) {
+					// Past the model's fold no ray reaches this border pixel: the
+					// fold, not the border, bounds the angles (radial_monotonic
+					// and the in-image test in inside() do it).
+					rm = kPi;
+					continue;
+				}
+				rm = std::max(rm, std::atan2(std::sqrt(ray[0] * ray[0] + ray[1] * ray[1]), ray[2]));
 			}
 		}
-		s.lim[e].r_max = rm * 1.02;
+		s.lim[e].theta_max = rm * 1.02;
 	}
 
 	// 4. The widest rectangle of the output's aspect inside both eyes' valid
@@ -533,6 +635,13 @@ compute_rectification(const RawCalibration &in,
 		bool moved = false;
 		const double dirs[4][2] = {{step, 0}, {-step, 0}, {0, step}, {0, -step}};
 		for (const auto &d : dirs) {
+			// Keep the principal point within opt.max_pp_offset of the image centre
+			// (offset in pixels = centre * f, f = (W - 1) / (2 hw)).
+			const double f_est = (W - 1.0) / (2.0 * best_hw);
+			if (std::fabs(bcx + d[0]) * f_est > opt.max_pp_offset * W ||
+			    std::fabs(bcy + d[1]) * f_est > opt.max_pp_offset * H) {
+				continue;
+			}
 			const double hw = max_half_width(s, bcx + d[0], bcy + d[1]);
 			if (hw > best_hw * (1 + 1e-6)) {
 				best_hw = hw;
@@ -567,13 +676,25 @@ compute_rectification(const RawCalibration &in,
 		return fail("no rectangle without black borders");
 	}
 
-	// Fields, for the log.
+	// Fields: the rectified pinhole's, and the raw lens' (from rays, so a
+	// fisheye past 90 degrees off axis stays positive).
 	r.rect_hfov_deg = (std::atan(r.centre_x + r.half_w) - std::atan(r.centre_x - r.half_w)) * 180.0 / kPi;
-	{
-		double xl, yl, xr, yr;
-		lens_undistort_pixel(r.raw[0], 0, r.raw[0].cy, &xl, &yl);
-		lens_undistort_pixel(r.raw[0], W - 1.0, r.raw[0].cy, &xr, &yr);
-		r.raw_hfov_deg = (std::atan(xr) - std::atan(xl)) * 180.0 / kPi;
+	r.raw_hfov_deg = lens_hfov_deg(r.raw[0], W);
+
+	// Acceptance limits (RectifyOptions): a rectified PINHOLE cannot carry a
+	// very wide lens. Past opt.max_hfov_deg its edges are magnified 1/cos^2
+	// (4x at 120 deg) and the focal length shrinks until the centre of the
+	// picture has lost most of the lens' resolution. The runtime's own
+	// rectifier (u_stereo_rectify_compute) refuses such inputs too: its
+	// principal point leaves the valid region, or the no-black-border zoom
+	// does not converge. Refusing here sends the camera to the runtime's
+	// rectified stream or, without one, makes it unusable (never shown raw).
+	double raw_f = std::min(std::min(r.raw[0].fx, r.raw[0].fy), std::min(r.raw[1].fx, r.raw[1].fy));
+	if (r.rect_hfov_deg > opt.max_hfov_deg) {
+		return fail("the rectified field exceeds the pinhole limit (a lens too wide to rectify to a pinhole)");
+	}
+	if (r.f < opt.min_focal_ratio * raw_f) {
+		return fail("the rectified focal length shrinks below the limit (a lens too wide to rectify to a pinhole)");
 	}
 	r.valid = true;
 	return true;
@@ -612,41 +733,42 @@ rectify_uniforms(const Rectification &r, RectifyUniforms *u)
 	}
 }
 
+namespace glsl {
+// The GLSL subset shaders/rectify_map.glsl uses, in C++ (float arithmetic).
+struct vec3
+{
+	float x, y, z;
+	vec3(float a, float b, float c) : x(a), y(b), z(c) {}
+};
+struct vec4
+{
+	float x, y, z, w;
+	vec4(const float *v) : x(v[0]), y(v[1]), z(v[2]), w(v[3]) {}
+};
+inline float
+sqrt(float v)
+{
+	return std::sqrt(v);
+}
+inline float
+atan(float v)
+{
+	return std::atan(v);
+}
+#include "rectify_map.glsl"
+} // namespace glsl
+
 bool
 shader_reference_map(const RectifyUniforms &u, uint32_t eye, float ru, float rv, float *rx, float *ry)
 {
-	// Mirrors shaders/rectify.frag line by line (float arithmetic).
+	// The very source the shaders compile (shaders/rectify_map.glsl).
 	const RectifyUniforms::Eye &e = u.eye[eye];
-	const float px = (ru - u.rect[1]) / u.rect[0], py = (rv - u.rect[2]) / u.rect[0];
-	const float qx = e.rt0[0] * px + e.rt0[1] * py + e.rt0[2];
-	const float qy = e.rt1[0] * px + e.rt1[1] * py + e.rt1[2];
-	const float qz = e.rt2[0] * px + e.rt2[1] * py + e.rt2[2];
-	if (!(qz > 1e-6f)) {
-		return false;
-	}
-	const float x = qx / qz, y = qy / qz;
-	const int model = (int)e.model[0];
-	float xd = x, yd = y;
-	if (model == 1 || model == 2) {
-		const float r2 = x * x + y * y, r4 = r2 * r2, r6 = r4 * r2;
-		float radial = 1.0f + e.d0[0] * r2 + e.d0[1] * r4 + e.d1[0] * r6;
-		if (model == 2) {
-			radial /= 1.0f + e.d1[1] * r2 + e.d1[2] * r4 + e.d1[3] * r6;
-		}
-		xd = x * radial + 2.0f * e.d0[2] * x * y + e.d0[3] * (r2 + 2.0f * x * x);
-		yd = y * radial + e.d0[2] * (r2 + 2.0f * y * y) + 2.0f * e.d0[3] * x * y;
-	} else if (model == 3) {
-		const float r = std::sqrt(x * x + y * y);
-		if (r > 1e-8f) {
-			const float th = std::atan(r), t2 = th * th, t4 = t2 * t2;
-			const float thd = th * (1.0f + e.d0[0] * t2 + e.d0[1] * t4 + e.d0[2] * t4 * t2 + e.d0[3] * t4 * t4);
-			xd = x * thd / r;
-			yd = y * thd / r;
-		}
-	}
-	*rx = e.k[0] * xd + e.k[2];
-	*ry = e.k[1] * yd + e.k[3];
-	return true;
+	const glsl::vec3 o = glsl::dxr_rect_to_raw(glsl::vec4(u.rect), glsl::vec4(e.k), glsl::vec4(e.model),
+	                                           glsl::vec4(e.d0), glsl::vec4(e.d1), glsl::vec4(e.rt0),
+	                                           glsl::vec4(e.rt1), glsl::vec4(e.rt2), ru, rv);
+	*rx = o.x;
+	*ry = o.y;
+	return o.z > 0.5f;
 }
 
 bool

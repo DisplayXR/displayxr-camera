@@ -156,8 +156,11 @@ format_exposure(int64_t ns, uint32_t iso)
 }
 
 float
-gradient_energy(const uint8_t *p, uint32_t pitch, uint32_t pw, uint32_t ph, int x0, int y0, int w, int h)
+gradient_energy(const uint8_t *p, uint32_t pitch, uint32_t pw, uint32_t ph, int x0, int y0, int w, int h, float *mean_out)
 {
+	if (mean_out != nullptr) {
+		*mean_out = 0;
+	}
 	if (p == nullptr || pw < 2 || ph < 2) {
 		return 0;
 	}
@@ -166,15 +169,20 @@ gradient_energy(const uint8_t *p, uint32_t pitch, uint32_t pw, uint32_t ph, int 
 	if (xb <= xa || yb <= ya) {
 		return 0;
 	}
-	double sum = 0;
+	double sum = 0, lum = 0;
 	for (int y = ya; y < yb; y++) {
 		const uint8_t *r = p + (size_t)y * pitch, *rn = r + pitch;
 		for (int x = xa; x < xb; x++) {
 			const int gx = (int)r[x + 1] - (int)r[x], gy = (int)rn[x] - (int)r[x];
 			sum += (double)(gx * gx + gy * gy);
+			lum += r[x];
 		}
 	}
-	return (float)(sum / ((double)(xb - xa) * (yb - ya)));
+	const double n = (double)(xb - xa) * (yb - ya);
+	if (mean_out != nullptr) {
+		*mean_out = (float)(lum / n);
+	}
+	return (float)(sum / n);
 }
 
 } // namespace dxrcam

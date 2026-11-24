@@ -1,8 +1,10 @@
 // Copyright 2026, The DisplayXR Project and its contributors
 // SPDX-License-Identifier: Apache-2.0
-// Synthetic stereo pairs with a known geometry, for the rectification tests:
-// the ground truth is built forward (3D point -> each raw lens), never from
-// the code under test.
+// Synthetic stereo pairs with a known geometry, for the rectification tests.
+// The ground truth is built forward (3D point -> each raw lens) with a lens
+// model written HERE from the OpenCV / Kannala-Brandt formulas, on the point
+// in the camera's own frame (KB4 through atan2(r, z), so it holds past 90
+// degrees). It never calls the code under test (dxrcam::lens_distort & co).
 #pragma once
 
 #include "stereo_rectify.h"
@@ -93,15 +95,39 @@ make_rig(LensModel model, double strength = 1.0, const double rvec[3] = nullptr,
 	return c;
 }
 
-//! Project a point given in eye e's camera frame (mm) to its raw pixel.
+//! Project a point given in a camera's own frame (any unit) to its raw pixel.
+//! Independent of src/stereo_rectify.cpp.
 inline bool
 project(const Lens &l, const double p[3], double *u, double *v)
 {
-	if (p[2] <= 0) {
-		return false;
-	}
+	const double X = p[0], Y = p[1], Z = p[2];
+	const double *k = l.k;
 	double xd, yd;
-	dxrcam::lens_distort(l, p[0] / p[2], p[1] / p[2], &xd, &yd);
+	if (l.model == LensModel::Kb4) {
+		const double rxy = std::hypot(X, Y);
+		const double th = std::atan2(rxy, Z);
+		const double t2 = th * th;
+		const double thd = th * (1 + k[0] * t2 + k[1] * t2 * t2 + k[2] * t2 * t2 * t2 + k[3] * t2 * t2 * t2 * t2);
+		xd = rxy > 1e-15 ? X / rxy * thd : 0.0;
+		yd = rxy > 1e-15 ? Y / rxy * thd : 0.0;
+	} else {
+		if (Z <= 0) {
+			return false;
+		}
+		const double a = X / Z, b = Y / Z;
+		if (l.model == LensModel::None) {
+			xd = a;
+			yd = b;
+		} else {
+			const double r2 = a * a + b * b;
+			double rad = 1 + k[0] * r2 + k[1] * r2 * r2 + k[4] * r2 * r2 * r2;
+			if (l.model == LensModel::Radtan8) {
+				rad = rad / (1 + k[5] * r2 + k[6] * r2 * r2 + k[7] * r2 * r2 * r2);
+			}
+			xd = a * rad + 2 * k[2] * a * b + k[3] * (r2 + 2 * a * a);
+			yd = b * rad + k[2] * (r2 + 2 * b * b) + 2 * k[3] * a * b;
+		}
+	}
 	*u = l.fx * xd + l.cx;
 	*v = l.fy * yd + l.cy;
 	return true;

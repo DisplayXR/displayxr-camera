@@ -17,13 +17,22 @@
  *    default at start).
  *  - Contrast refinement (Linked only, behind a switch): once the subject has
  *    held still, a few manual steps around the stereo distance, each scored by
- *    the gradient energy of both eyes in a window on the subject, measured on
- *    frames exposed after the lens settled; the best (parabola peak) is kept as
- *    an offset on the stereo distance while the subject stays near it. Never
- *    while recording, unless the subject changed.
+ *    the brightness-normalised gradient energy of both eyes in a window on the
+ *    subject, on frames whose own capture result says the lens was at that
+ *    step; the best (parabola peak) is kept only if it beats the centre by a
+ *    margin above the measured sample noise, as an offset on the stereo
+ *    distance while the subject stays near it. Never while recording.
  *  - Lock: no requests; a tap still moves the held focus once.
  *  - Manual: the slider's distance (rate-limited; the final value always
  *    goes out).
+ *
+ * The lens' focusDistanceCalibration decides what stereo is worth:
+ *  - UNCALIBRATED: lens units are not dioptres of the scene, so a stereo
+ *    distance cannot be sent. Linked becomes a contrast search alone: a coarse
+ *    sweep over the whole range, then a fine one around the best, when the
+ *    subject (seen by stereo) is new and still. No distance is shown.
+ *  - APPROXIMATE: stereo estimate + the refinement (the tablet's rear pair).
+ *  - CALIBRATED: stereo estimate; the refinement is off unless asked for.
  *
  * Units: dioptres (1/m) everywhere; 0 = infinity. Times: seconds, one clock.
  */
@@ -51,11 +60,20 @@ enum class LensState : uint32_t
 	Failed = 4,
 };
 
+//! XrStereoCameraFocusCalibrationDXR.
+enum class FocusCalibration : uint32_t
+{
+	Uncalibrated = 0,
+	Approximate = 1,
+	Calibrated = 2,
+};
+
 struct FocusCaps
 {
 	bool can_focus = false;  //!< MANUAL focus at a distance is offered
 	float nearest_d = 0;     //!< minFocusDistanceDiopters
 	float default_d = -1;    //!< the camera's own fixed distance (< 0 unknown)
+	FocusCalibration calibration = FocusCalibration::Approximate;
 };
 
 struct FocusParams
@@ -64,30 +82,41 @@ struct FocusParams
 	float deadband_d = 0.15f;     //!< smaller changes stay inside the depth of field (see .cpp)
 	double persist_s = 0.30;      //!< a change must last this long before the lens moves
 	double settle_s = 0.30;       //!< after a request: the lens has settled (measured 236-287 ms)
+	double apply_margin_s = 0.10; //!< the camera worker applies a request up to one loop later
 	double settle_timeout_s = 0.70; //!< give up waiting for LOCKED / the reported distance
-	bool refine = true;           //!< the contrast refinement switch
+	double step_timeout_s = 1.50; //!< a sweep step with no usable sample this long: abort the sweep
+	bool refine = true;           //!< the contrast refinement switch (APPROXIMATE lenses)
+	bool refine_calibrated = false; //!< ... and on CALIBRATED lenses
 	float sweep_step_d = 0.20f;   //!< sweep spacing, dioptres
 	int sweep_extend = 2;         //!< extra steps when the best is at an end
+	int coarse_points = 7;        //!< UNCALIBRATED: the coarse sweep over the whole range
 	double stable_s = 1.0;        //!< the subject must hold this long before a sweep
 	float stable_band_d = 0.10f;  //!< ... within this band
 	float subject_change_d = 0.50f; //!< a new subject: drop the offset, refine again
 	float abort_d = 0.30f;        //!< the subject moved during a sweep: abort
-	int samples_per_step = 2;     //!< sharpness samples averaged per sweep step
-	float min_gain = 0.03f;       //!< keep a sweep's result only if 3 % sharper than its centre
+	int samples_per_step = 3;     //!< sharpness samples per sweep step (their spread is the noise)
+	float min_gain = 0.03f;       //!< keep a sweep's result only if 3 % sharper than its centre ...
+	float noise_sigmas = 3.0f;    //!< ... AND this many standard errors above it
 };
 
 struct FocusInput
 {
 	double t = 0;
 	bool have_subject = false;
-	float subject_d = 0;  //!< the stereo estimate, dioptres
+	float subject_d = 0;  //!< the stereo estimate, dioptres (lens units are not used when UNCALIBRATED)
 	bool recording = false;
 	bool have_lens = false;
-	float lens_d = 0;     //!< the capture result's focus distance
+	float lens_d = 0;     //!< the newest capture result's focus distance
 	LensState lens_state = LensState::Unknown;
+	//! One sharpness sample: gradient energy and mean luma of the window, of a
+	//! frame exposed at sharp_capture_t, with THAT frame's own lens report.
 	bool have_sharp = false;
-	float sharp = 0;
-	double sharp_capture_t = 0; //!< when the scored frame was exposed (same clock as t)
+	float sharp_energy = 0;
+	float sharp_mean = 0;
+	double sharp_capture_t = 0;
+	bool sharp_has_lens = false;
+	float sharp_lens_d = 0;
+	LensState sharp_lens_state = LensState::Unknown;
 };
 
 struct FocusRequest
@@ -114,7 +143,14 @@ struct FocusStatus
 	uint32_t requests = 0;
 	uint32_t sweeps = 0, sweeps_kept = 0, sweeps_aborted = 0;
 	int sweep_index = -1;   //!< step being measured
+	bool coarse = false;    //!< the sweep under way is the UNCALIBRATED coarse one
 };
+
+//! Brightness-normalised sharpness: gradient energy / mean^2 (both scale with
+//! the square of exposure: the ratio does not, so an exposure drift during a
+//! sweep does not pick a step).
+float
+normalized_sharpness(float energy, float mean);
 
 class FocusController
 {
@@ -145,7 +181,7 @@ public:
 	set_manual(float d, double t, bool final);
 
 	//! A tap: move to the tapped subject's distance once it is measured (any
-	//! mode; Manual takes it as its new distance).
+	//! mode; Manual takes it as its new distance). UNCALIBRATED: a new search.
 	void
 	tap(double t);
 
@@ -176,6 +212,12 @@ public:
 	{
 		return manual_d_;
 	}
+	//! Stereo distances are lens units (APPROXIMATE / CALIBRATED).
+	bool
+	stereo_usable() const
+	{
+		return caps_.calibration != FocusCalibration::Uncalibrated;
+	}
 
 private:
 	float
@@ -184,12 +226,16 @@ private:
 	want(float d, bool immediate);
 	FocusRequest
 	emit(double t);
+	bool
+	refine_enabled() const;
 	void
-	sweep_begin(const FocusInput &in);
+	sweep_start(const float *pts, int n, float centre, float subject, bool coarse, double t);
 	void
 	sweep_step(const FocusInput &in);
 	void
-	sweep_abort();
+	sweep_finish(double t);
+	void
+	sweep_abort(const FocusInput *in);
 
 	FocusCaps caps_;
 	FocusParams p_;
@@ -197,7 +243,6 @@ private:
 
 	bool have_wish_ = false;
 	float wish_d_ = 0;        //!< what the lens should go to
-	bool wish_immediate_ = false;
 	double last_send_t_ = -1e9;
 	bool sent_pending_ = false; //!< the wish differs from what was sent
 	double sent_t_ = -1e9;      //!< when the current commanded distance went out
@@ -207,21 +252,22 @@ private:
 	// Subject stability.
 	float stable_ref_d_ = 0;
 	double stable_since_ = -1;
-	// Refinement.
-	float offset_ref_d_ = 0;    //!< subject distance the offset was measured at
-	bool changed_while_rec_ = false;
-	bool was_recording_ = false;
-	static constexpr int kMaxPts = 8;
+	// Refinement / sweeps.
+	float offset_ref_d_ = 0;    //!< subject distance the offset (or the search) belongs to
+	bool have_offset_ref_ = false;
+	static constexpr int kMaxPts = 12;
 	float pts_[kMaxPts];
-	float score_[kMaxPts];
+	double sum_[kMaxPts], sum2_[kMaxPts];
 	int nsamp_[kMaxPts];
 	int npts_ = 0, extended_ = 0;
+	float sweep_centre_d_ = 0;   //!< where the lens was when the sweep began (its reference)
 	float sweep_subject_d_ = 0;
-	double step_sent_t_ = 0;
+	double step_t_ = 0;          //!< when the current step's request went out
+	double last_sample_t_ = -1;  //!< the newest sample's capture time (no double counting)
+	double last_sharp_seen_t_ = -1e9; //!< the last step that had a sharpness window
 	// Tap / manual.
 	bool tap_pending_ = false;
 	float manual_d_ = 0;
-	bool manual_final_ = false;
 };
 
 const char *

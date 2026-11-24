@@ -471,7 +471,18 @@ Convergence::value(uint64_t now_ns, float *c)
 		const double dt = manual_t_ == 0 || now_ns < manual_t_ ? 0.0 : (double)(now_ns - manual_t_) / 1e9;
 		manual_t_ = now_ns;
 		const float a = 1.0f - (float)std::exp(-std::min(dt, 0.5) / 0.05);
-		manual_x_ += (manual_target_ - manual_x_) * a;
+		// The focus distance's plane, inside the comfort bounds like the rule's
+		// own target: the nearest content at most `front` in front of it, the
+		// farthest at most `behind` behind it (when the scene is measured), and
+		// never past the cap.
+		float lo = -st_.cap, hi = st_.cap;
+		if (st_.measured) {
+			lo = std::max(lo, st_.near_d - cfg_.max_front_fraction);
+			hi = std::min(hi, st_.far_d + cfg_.max_behind_fraction);
+		}
+		const float tgt = lo <= hi ? std::min(hi, std::max(lo, manual_target_)) : 0.5f * (lo + hi);
+		st_.manual_clamped = std::fabs(tgt - manual_target_) > 1e-6f;
+		manual_x_ += (tgt - manual_x_) * a;
 		last_value_ = manual_x_; // what Hold freezes, and where the release ramps from
 		last_have_ = true;
 		*c = manual_x_;
@@ -519,6 +530,7 @@ Convergence::set_manual(bool on, float c)
 	}
 	if (manual_) {
 		manual_ = false;
+		st_.manual_clamped = false;
 		force_cut_ = true; // ramp from the manual plane to the rule's
 		if (filter_.have) {
 			filter_.x = conv_to_unit(manual_x_);

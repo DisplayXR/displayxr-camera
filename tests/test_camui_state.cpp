@@ -73,5 +73,7 @@ main()
 	host.focus_dragging = true; // a drag shows the slider's value before the lens reports
 	host.focus_drag_m = 2.5f;
 	CHECK(to_camui_state(in, host, pic).pro.focus_m == 2.5f);
+	in.focus_relative = true;
+	CHECK(to_camui_state(in, host, pic).pro.focus_relative);
 	return CHECK_DONE();
 }

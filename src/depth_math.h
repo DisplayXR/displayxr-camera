@@ -89,10 +89,19 @@ format_exposure(int64_t exposure_ns, uint32_t iso);
 
 /*!
  * Gradient energy of an 8-bit luma window: the mean of (dI/dx)^2 + (dI/dy)^2
- * over [x0, x0+w) x [y0, y0+h), clipped to the plane. Higher = sharper. A
- * simple, exposure-sensitive measure: compare samples of one sweep only.
+ * over [x0, x0+w) x [y0, y0+h), clipped to the plane. Higher = sharper. It
+ * scales with the square of exposure: @p mean_out (the window's mean luma)
+ * lets the focus controller normalise it (normalized_sharpness).
  */
 float
-gradient_energy(const uint8_t *luma, uint32_t pitch, uint32_t plane_w, uint32_t plane_h, int x0, int y0, int w, int h);
+gradient_energy(const uint8_t *luma,
+                uint32_t pitch,
+                uint32_t plane_w,
+                uint32_t plane_h,
+                int x0,
+                int y0,
+                int w,
+                int h,
+                float *mean_out = nullptr);
 
 } // namespace dxrcam

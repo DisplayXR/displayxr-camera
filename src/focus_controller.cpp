@@ -13,16 +13,25 @@
  *    circle of confusion of 2 output pixels it is ~1.1 D wide at the
  *    1920-pixel stream and ~0.5 D at the 4208-pixel still (+-0.25 D): a
  *    0.15 D error is invisible even in a full-resolution still. It is also
- *    what the convergence filter itself resolves: its dead band is 0.003 eye
- *    widths, and on the rear pair (f/W ~0.77, B = 25 mm) d = D f B / W gives
- *    0.003 / 0.0193 = 0.16 D. Finer requests would chase filter noise.
+ *    above what the convergence filter resolves: its dead band is 0.003 eye
+ *    widths, and on the tablet's rear pair (f/W = 0.80, B = 45 mm) d = D f B / W
+ *    gives 0.003 / 0.036 = 0.08 D; the front pair (f/W = 0.54, B = 25 mm)
+ *    0.22 D. Finer requests would chase filter noise.
  *  - persist_s 0.30: a subject change must hold three convergence probes
  *    (10 Hz) before the lens moves: a passing hand does not refocus.
  *  - sweep_step_d 0.20, three points (+-1 step), up to two extensions: the
  *    lens' calibration is APPROXIMATE (docs/STAGE0.md), so the stereo distance
  *    may be off by a fraction of a dioptre; +-0.2 D brackets that, and each
  *    step stays inside the stream's depth of field, so the viewfinder barely
- *    breathes. Five steps at most, ~0.45 s each: under 2.5 s.
+ *    breathes. Five steps at most, ~0.5-0.7 s each (3 samples): under 3.5 s.
+ *  - samples_per_step 3, noise_sigmas 3: the step's samples give the noise of
+ *    the measurement (sensor noise, the scene); a step is better than the
+ *    centre only if the difference of their means exceeds 3 standard errors
+ *    AND 3 % (min_gain). At high ISO the noise floor rises and the sweep
+ *    simply keeps the stereo distance: no ISO threshold to guess.
+ *  - Samples count only from frames whose OWN capture result reports the lens
+ *    at the step (not from the request time: the worker applies a request up
+ *    to one loop, 100 ms, later, and the lens settles ~260 ms after that).
  */
 
 #include "focus_controller.h"
@@ -41,6 +50,13 @@ focus_phase_name(FocusPhase p)
 	case FocusPhase::Sweeping: return "sweeping";
 	}
 	return "?";
+}
+
+float
+normalized_sharpness(float energy, float mean)
+{
+	// +4 grey levels^2 keeps a black window from dividing by ~0.
+	return energy / (mean * mean + 4.0f);
 }
 
 void
@@ -68,13 +84,23 @@ FocusController::target_d() const
 	return caps_.default_d >= 0 ? caps_.default_d : 0.0f;
 }
 
+bool
+FocusController::refine_enabled() const
+{
+	switch (caps_.calibration) {
+	case FocusCalibration::Approximate: return p_.refine;
+	case FocusCalibration::Calibrated: return p_.refine && p_.refine_calibrated;
+	default: return true; // UNCALIBRATED: the contrast search is all there is
+	}
+}
+
 void
 FocusController::want(float d, bool immediate)
 {
+	(void)immediate;
 	d = clampd(d);
 	have_wish_ = true;
 	wish_d_ = d;
-	wish_immediate_ = wish_immediate_ || immediate;
 	sent_pending_ = !st_.have_commanded || std::fabs(d - st_.commanded_d) > 0.004f;
 }
 
@@ -93,7 +119,6 @@ FocusController::emit(double t)
 	last_send_t_ = t;
 	sent_t_ = t;
 	sent_pending_ = false;
-	wish_immediate_ = false;
 	if (st_.phase != FocusPhase::Sweeping) {
 		st_.phase = FocusPhase::Settling;
 	}
@@ -107,15 +132,16 @@ FocusController::set_mode(FocusMode m, double t)
 	if (m == st_.mode) {
 		return;
 	}
-	if (st_.phase == FocusPhase::Sweeping) {
-		sweep_abort();
+	const bool aborted = st_.phase == FocusPhase::Sweeping;
+	if (aborted) {
+		sweep_abort(nullptr); // the lens goes back to where the sweep started
 	}
 	st_.mode = m;
 	beyond_since_ = -1;
 	tap_pending_ = false;
 	if (m == FocusMode::Manual) {
-		manual_d_ = target_d(); // the slider starts where the lens is
-	} else if (m == FocusMode::Lock) {
+		manual_d_ = aborted ? sweep_centre_d_ : target_d(); // the slider starts where the lens is
+	} else if (m == FocusMode::Lock && !aborted) {
 		// Hold what the lens has: a request still waiting for its slot is dropped.
 		sent_pending_ = false;
 		have_wish_ = st_.have_commanded;
@@ -152,14 +178,15 @@ FocusController::reset(double t)
 	st_.mode = m;
 	have_wish_ = false;
 	sent_pending_ = false;
-	wish_immediate_ = false;
 	last_send_t_ = -1e9;
 	sent_t_ = -1e9;
 	beyond_since_ = -1;
 	stable_since_ = -1;
 	tap_pending_ = false;
 	npts_ = 0;
-	changed_while_rec_ = false;
+	have_offset_ref_ = false;
+	last_sample_t_ = -1;
+	last_sharp_seen_t_ = -1e9;
 	// The user's own distance survives a new stream (a flip back, a resume):
 	// Manual goes back to the slider's value, Lock to the distance it held.
 	if (m == FocusMode::Manual) {
@@ -182,20 +209,19 @@ FocusController::resend()
 }
 
 void
-FocusController::sweep_begin(const FocusInput &in)
+FocusController::sweep_start(const float *pts, int n, float centre, float subject, bool coarse, double t)
 {
-	const float c = clampd(target_d());
+	(void)t;
 	npts_ = 0;
-	const float cand[3] = {c - p_.sweep_step_d, c, c + p_.sweep_step_d};
-	for (float x : cand) {
-		const float d = clampd(x);
+	for (int i = 0; i < n && npts_ < kMaxPts; i++) {
+		const float d = clampd(pts[i]);
 		bool dup = false;
-		for (int i = 0; i < npts_; i++) {
-			dup = dup || std::fabs(pts_[i] - d) < 1e-3f;
+		for (int k = 0; k < npts_; k++) {
+			dup = dup || std::fabs(pts_[k] - d) < 1e-3f;
 		}
 		if (!dup) {
 			pts_[npts_] = d;
-			score_[npts_] = 0;
+			sum_[npts_] = sum2_[npts_] = 0;
 			nsamp_[npts_] = 0;
 			npts_++;
 		}
@@ -205,7 +231,9 @@ FocusController::sweep_begin(const FocusInput &in)
 		return; // a lens with no range to sweep
 	}
 	extended_ = 0;
-	sweep_subject_d_ = in.subject_d;
+	sweep_centre_d_ = clampd(centre); // tracked explicitly: at a range end it is not "point 1"
+	sweep_subject_d_ = subject;
+	st_.coarse = coarse;
 	st_.sweep_index = 0;
 	st_.phase = FocusPhase::Sweeping;
 	st_.sweeps++;
@@ -213,12 +241,19 @@ FocusController::sweep_begin(const FocusInput &in)
 }
 
 void
-FocusController::sweep_abort()
+FocusController::sweep_abort(const FocusInput *in)
 {
 	st_.phase = FocusPhase::Idle;
 	st_.sweep_index = -1;
 	st_.sweeps_aborted++;
 	npts_ = 0;
+	// Never leave the lens on a sweep step: back to the stereo distance when
+	// there is one to follow, else to where the sweep started.
+	if (in != nullptr && in->have_subject && stereo_usable() && st_.mode == FocusMode::Linked) {
+		want(in->subject_d + (st_.refined ? st_.offset_d : 0.0f), true);
+	} else {
+		want(sweep_centre_d_, true);
+	}
 }
 
 void
@@ -228,76 +263,119 @@ FocusController::sweep_step(const FocusInput &in)
 	if (i < 0 || i >= npts_ || sent_pending_ || std::fabs(st_.commanded_d - pts_[i]) > 1e-3f) {
 		return; // the step's request has not gone out yet
 	}
-	const double since = in.t - sent_t_;
-	const bool lens_there = in.have_lens && std::fabs(in.lens_d - pts_[i]) < 0.08f &&
-	                        in.lens_state != LensState::Searching;
-	const bool settled = since >= p_.settle_s && (lens_there || since >= p_.settle_timeout_s);
-	if (!settled || !in.have_sharp || in.sharp_capture_t < sent_t_ + p_.settle_s) {
-		return; // only frames exposed after the lens settled count
+	if (in.t - sent_t_ > p_.step_timeout_s) {
+		// No usable frame for this step (a quarter turn has no stereo window,
+		// the frames stopped, the lens never reported the step): give up.
+		sweep_abort(&in);
+		return;
 	}
-	score_[i] += in.sharp;
+	if (!in.have_sharp || in.sharp_capture_t <= last_sample_t_ || in.sharp_capture_t < sent_t_) {
+		return;
+	}
+	bool usable;
+	if (in.sharp_has_lens) {
+		// The frame's own report: the lens was at this step, not moving.
+		usable = std::fabs(in.sharp_lens_d - pts_[i]) < 0.08f && in.sharp_lens_state != LensState::Searching;
+	} else {
+		usable = in.sharp_capture_t >= sent_t_ + p_.settle_s + p_.apply_margin_s;
+	}
+	if (!usable) {
+		return;
+	}
+	last_sample_t_ = in.sharp_capture_t;
+	const double v = normalized_sharpness(in.sharp_energy, in.sharp_mean);
+	sum_[i] += v;
+	sum2_[i] += v * v;
 	if (++nsamp_[i] < p_.samples_per_step) {
 		return;
 	}
-	score_[i] /= (float)nsamp_[i];
 	if (i + 1 < npts_) {
 		st_.sweep_index = i + 1;
 		want(pts_[i + 1], true);
 		return;
 	}
-	// All points measured: the best, in distance order.
+	sweep_finish(in.t);
+}
+
+void
+FocusController::sweep_finish(double t)
+{
 	int order[kMaxPts];
+	double mean[kMaxPts], var[kMaxPts];
 	for (int k = 0; k < npts_; k++) {
 		order[k] = k;
+		const double n = std::max(1, nsamp_[k]);
+		mean[k] = sum_[k] / n;
+		var[k] = std::max(0.0, sum2_[k] / n - mean[k] * mean[k]) * n / std::max(1.0, n - 1.0);
 	}
 	std::sort(order, order + npts_, [&](int a, int b) { return pts_[a] < pts_[b]; });
 	int bi = 0;
 	for (int k = 1; k < npts_; k++) {
-		if (score_[order[k]] > score_[order[bi]]) {
+		if (mean[order[k]] > mean[order[bi]]) {
 			bi = k;
 		}
 	}
+	const int b = order[bi];
+	const float spacing = npts_ > 1 ? (pts_[order[1]] - pts_[order[0]]) : p_.sweep_step_d;
+	if (st_.coarse) {
+		// The coarse pass over the range found the region: a fine pass around it.
+		const float fine[3] = {pts_[b] - spacing / 3, pts_[b], pts_[b] + spacing / 3};
+		const float subject = sweep_subject_d_;
+		st_.phase = FocusPhase::Idle;
+		sweep_start(fine, 3, pts_[b], subject, false, t);
+		return;
+	}
 	const bool at_low = bi == 0, at_high = bi == npts_ - 1;
-	if ((at_low || at_high) && extended_ < p_.sweep_extend && npts_ < kMaxPts) {
-		const float nd = clampd(pts_[order[bi]] + (at_low ? -p_.sweep_step_d : p_.sweep_step_d));
-		bool dup = false;
-		for (int k = 0; k < npts_; k++) {
-			dup = dup || std::fabs(pts_[k] - nd) < 1e-3f;
-		}
-		if (!dup) {
-			extended_++;
-			pts_[npts_] = nd;
-			score_[npts_] = 0;
-			nsamp_[npts_] = 0;
-			st_.sweep_index = npts_;
-			npts_++;
-			want(nd, true);
-			return;
+	const float nd = clampd(pts_[b] + (at_low ? -spacing : spacing));
+	bool dup = false;
+	for (int k = 0; k < npts_; k++) {
+		dup = dup || std::fabs(pts_[k] - nd) < 1e-3f;
+	}
+	if ((at_low || at_high) && extended_ < p_.sweep_extend && npts_ < kMaxPts && !dup) {
+		extended_++;
+		pts_[npts_] = nd;
+		sum_[npts_] = sum2_[npts_] = 0;
+		nsamp_[npts_] = 0;
+		st_.sweep_index = npts_;
+		npts_++;
+		want(nd, true);
+		return;
+	}
+	// The reference is the point the sweep was centred on (the stereo
+	// distance), found by value: at a range end it is the end point itself.
+	int c = 0;
+	for (int k = 1; k < npts_; k++) {
+		if (std::fabs(pts_[k] - sweep_centre_d_) < std::fabs(pts_[c] - sweep_centre_d_)) {
+			c = k;
 		}
 	}
-	// The centre (where the stereo estimate put the lens) is point 1 of the first three.
-	const int centre = npts_ >= 2 ? 1 : 0;
-	const float centre_score = score_[centre];
-	float final_d = pts_[centre];
-	const float bs = score_[order[bi]];
-	if (bs > centre_score * (1.0f + p_.min_gain)) {
-		final_d = pts_[order[bi]];
-		if (bi > 0 && bi < npts_ - 1) {
-			// Parabola through the best and its neighbours (equal spacing in a sweep).
-			const float sl = score_[order[bi - 1]], sr = score_[order[bi + 1]];
-			const float den = sl - 2.0f * bs + sr;
-			if (den < 0) {
-				const float off = 0.5f * (sl - sr) / den;
-				final_d += std::max(-0.5f, std::min(0.5f, off)) * p_.sweep_step_d;
+	float final_d = pts_[c];
+	if (b != c) {
+		const double n = std::max(1, p_.samples_per_step);
+		const double se = std::sqrt(var[b] / n + var[c] / n);
+		const double gain = mean[b] - mean[c];
+		if (gain > p_.min_gain * mean[c] && gain > p_.noise_sigmas * se) {
+			final_d = pts_[b];
+			if (bi > 0 && bi < npts_ - 1) {
+				// Parabola through the best and its neighbours.
+				const double sl = mean[order[bi - 1]], sr = mean[order[bi + 1]], sb = mean[b];
+				const double den = sl - 2.0 * sb + sr;
+				if (den < 0) {
+					const double off = 0.5 * (sl - sr) / den;
+					final_d += (float)std::max(-0.5, std::min(0.5, off)) * spacing;
+				}
 			}
+			st_.sweeps_kept++;
 		}
-		st_.sweeps_kept++;
 	}
 	final_d = clampd(final_d);
-	st_.offset_d = std::max(-1.0f, std::min(1.0f, final_d - clampd(sweep_subject_d_)));
+	if (stereo_usable()) {
+		st_.offset_d = std::max(-1.0f, std::min(1.0f, final_d - clampd(sweep_subject_d_)));
+	}
 	offset_ref_d_ = sweep_subject_d_;
+	have_offset_ref_ = true;
 	st_.refined = true;
-	changed_while_rec_ = false;
+	st_.coarse = false;
 	st_.phase = FocusPhase::Idle;
 	st_.sweep_index = -1;
 	npts_ = 0;
@@ -310,13 +388,9 @@ FocusController::step(const FocusInput &in)
 	if (!caps_.can_focus) {
 		return FocusRequest();
 	}
-	// Recording: a sweep only after the subject changed.
-	if (in.recording && !was_recording_) {
-		changed_while_rec_ = false;
-		offset_ref_d_ = in.have_subject ? in.subject_d : offset_ref_d_;
+	if (in.have_sharp) {
+		last_sharp_seen_t_ = in.t; // a sweep needs a sharpness window to measure on
 	}
-	was_recording_ = in.recording;
-
 	// Subject stability.
 	if (in.have_subject) {
 		if (stable_since_ < 0 || std::fabs(in.subject_d - stable_ref_d_) > p_.stable_band_d) {
@@ -328,60 +402,80 @@ FocusController::step(const FocusInput &in)
 	}
 	const bool stable = stable_since_ >= 0 && in.t - stable_since_ >= p_.stable_s;
 
-	// A new subject: the refinement offset belonged to the old one.
-	if (in.have_subject && std::fabs(in.subject_d - offset_ref_d_) > p_.subject_change_d) {
-		if (in.recording) {
-			changed_while_rec_ = true;
+	// A new subject: the refinement (or the search) belonged to the old one.
+	if (in.have_subject && (!have_offset_ref_ || std::fabs(in.subject_d - offset_ref_d_) > p_.subject_change_d)) {
+		if (have_offset_ref_) {
+			st_.refined = false;
+			st_.offset_d = 0;
 		}
-		st_.refined = false;
-		st_.offset_d = 0;
 		offset_ref_d_ = in.subject_d;
+		have_offset_ref_ = true;
 	}
 
-	// A tap: the tapped subject's distance, once, in any mode.
+	// A tap: the tapped subject, once, in any mode.
 	if (tap_pending_ && in.have_subject) {
 		tap_pending_ = false;
 		if (st_.phase == FocusPhase::Sweeping) {
-			sweep_abort();
+			st_.phase = FocusPhase::Idle; // superseded by the tap (no return to the old centre)
+			st_.sweep_index = -1;
+			st_.sweeps_aborted++;
+			npts_ = 0;
 		}
 		st_.refined = false;
 		st_.offset_d = 0;
 		offset_ref_d_ = in.subject_d;
+		have_offset_ref_ = true;
 		beyond_since_ = -1;
-		if (st_.mode == FocusMode::Manual) {
-			manual_d_ = clampd(in.subject_d);
+		if (stereo_usable()) {
+			if (st_.mode == FocusMode::Manual) {
+				manual_d_ = clampd(in.subject_d);
+			}
+			want(in.subject_d, true);
+		} else {
+			stable_since_ = in.t - p_.stable_s; // UNCALIBRATED: search now
 		}
-		want(in.subject_d, true);
 	}
 
 	if (st_.mode == FocusMode::Linked) {
 		if (st_.phase == FocusPhase::Sweeping) {
-			if (!in.have_subject || std::fabs(in.subject_d - sweep_subject_d_) > p_.abort_d) {
-				sweep_abort();
-				if (in.have_subject) {
-					want(in.subject_d, true);
-				}
+			if (in.recording || !in.have_subject || std::fabs(in.subject_d - sweep_subject_d_) > p_.abort_d) {
+				sweep_abort(&in);
 			} else {
 				sweep_step(in);
 			}
 		}
 		if (st_.phase != FocusPhase::Sweeping && in.have_subject) {
-			const float target = clampd(in.subject_d + (st_.refined ? st_.offset_d : 0.0f));
-			const float ref = have_wish_ ? wish_d_ : target_d();
-			if (std::fabs(target - ref) > p_.deadband_d) {
-				if (beyond_since_ < 0) {
-					beyond_since_ = in.t;
-				}
-				if (in.t - beyond_since_ >= p_.persist_s) {
-					want(target, false);
+			if (stereo_usable()) {
+				const float target = clampd(in.subject_d + (st_.refined ? st_.offset_d : 0.0f));
+				const float ref = have_wish_ ? wish_d_ : target_d();
+				if (std::fabs(target - ref) > p_.deadband_d) {
+					if (beyond_since_ < 0) {
+						beyond_since_ = in.t;
+					}
+					if (in.t - beyond_since_ >= p_.persist_s) {
+						want(target, false);
+						beyond_since_ = -1;
+					}
+				} else {
 					beyond_since_ = -1;
 				}
-			} else {
-				beyond_since_ = -1;
 			}
-			if (p_.refine && !st_.refined && stable && !sent_pending_ && in.t - sent_t_ >= p_.settle_s &&
-			    (!in.recording || changed_while_rec_)) {
-				sweep_begin(in);
+			// Never while recording: the stereo estimate only.
+			const bool can_search = !in.recording && !st_.refined && stable && !sent_pending_ &&
+			                        in.t - sent_t_ >= p_.settle_s && refine_enabled() &&
+			                        in.t - last_sharp_seen_t_ < 0.5;
+			if (can_search && stereo_usable()) {
+				const float c = target_d();
+				const float pts[3] = {c - p_.sweep_step_d, c, c + p_.sweep_step_d};
+				sweep_start(pts, 3, c, in.subject_d, false, in.t);
+			} else if (can_search) {
+				// UNCALIBRATED: the whole range, coarse, then fine around the best.
+				const int n = std::max(3, std::min(p_.coarse_points, kMaxPts));
+				float pts[kMaxPts];
+				for (int k = 0; k < n; k++) {
+					pts[k] = caps_.nearest_d * (float)k / (float)(n - 1);
+				}
+				sweep_start(pts, n, target_d(), in.subject_d, true, in.t);
 			}
 		}
 	}

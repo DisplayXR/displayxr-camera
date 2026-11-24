@@ -172,13 +172,65 @@ test_models()
 	const double rv[3] = {0.035, 0.05, -0.02};
 	const double c[3] = {40.0, 3.0, 2.0};
 	check_geometry(synth::make_rig(LensModel::Radtan5, 1.0, rv, c), "radtan5, 3.6 deg rotation, tilted baseline");
-	// The right camera on the LEFT (-x): still a horizontal pair, mirrored sign.
+	// The right camera on the LEFT (-x): a reversed pair is refused (the
+	// extension's left half is the camera's own left lens; never flip silently).
 	const double cl[3] = {-30.0, 0.5, 0.0};
 	Rectification r;
 	std::string why;
-	CHECK(compute_rectification(synth::make_rig(LensModel::Radtan5, 1.0, nullptr, cl), 1920, 1440, RectifyOptions(),
-	                            &r, &why));
-	CHECK(r.t_rect[0] > 0);
+	CHECK(!compute_rectification(synth::make_rig(LensModel::Radtan5, 1.0, nullptr, cl), 1920, 1440, RectifyOptions(),
+	                             &r, &why));
+	CHECK(why.find("reversed") != std::string::npos);
+}
+
+//! The reviewer's very wide fisheye (KB4, f = 430 px at 1920 wide, ~150 deg):
+//! a pinhole cannot carry it; refused, as the runtime's rectifier refuses it.
+void
+test_wide_fisheye()
+{
+	RawCalibration c = synth::make_rig(LensModel::Kb4);
+	const double kl[4] = {0.02, -0.003, 0.0004, -0.00002}, kr[4] = {0.018, -0.0025, 0.0003, -0.00002};
+	for (int e = 0; e < 2; e++) {
+		c.eye[e].fx = c.eye[e].fy = e ? 428 : 430;
+		for (int i = 0; i < 4; i++) {
+			c.eye[e].k[i] = e ? kr[i] : kl[i];
+		}
+	}
+	const double hf = lens_hfov_deg(c.eye[0], 1920);
+	std::printf("  wide KB4: raw field %.1f deg\n", hf);
+	CHECK(hf > 180 && hf < 270); // positive and right past 90 degrees off axis (theta ~ 2.1 rad at the edges)
+	Rectification r;
+	std::string why;
+	CHECK(!compute_rectification(c, 1920, 1440, RectifyOptions(), &r, &why));
+	std::printf("  wide KB4 refused: %s\n", why.c_str());
+	// The ordinary KB4 rig stays inside the limits.
+	CHECK(compute_rectification(synth::make_rig(LensModel::Kb4), 1920, 1440, RectifyOptions(), &r, &why));
+	CHECK(r.rect_hfov_deg <= 120 && r.f >= 0.6 * 978);
+	// Limits are options: loosened, the wide lens rectifies (to a poor pinhole).
+	RectifyOptions loose;
+	loose.max_hfov_deg = 179;
+	loose.min_focal_ratio = 0.01;
+	CHECK(compute_rectification(c, 1920, 1440, loose, &r, &why));
+	CHECK(std::fabs(r.cx - 959.5) <= 0.15 * 1920 + 1e-6); // principal point bounded even then
+}
+
+//! The library's own lens model against the independent one in rectify_synth.h.
+void
+test_lens_model_independent()
+{
+	double worst = 0;
+	for (LensModel m : {LensModel::None, LensModel::Radtan5, LensModel::Radtan8, LensModel::Kb4}) {
+		const Lens l = synth::make_rig(m).eye[1];
+		for (double y = -0.5; y <= 0.5; y += 0.0625) {
+			for (double x = -0.7; x <= 0.7; x += 0.0625) {
+				const double p[3] = {x * 3.0, y * 3.0, 3.0};
+				double u0, v0, xd, yd;
+				CHECK(synth::project(l, p, &u0, &v0));
+				lens_distort(l, x, y, &xd, &yd);
+				worst = std::max(worst, std::fabs(l.fx * xd + l.cx - u0) + std::fabs(l.fy * yd + l.cy - v0));
+			}
+		}
+	}
+	CHECK(worst < 1e-9);
 }
 
 void
@@ -424,6 +476,8 @@ main()
 	test_luma_remap();
 	test_subject_points();
 	test_models();
+	test_wide_fisheye();
+	test_lens_model_independent();
 	test_centred_principal_point();
 	test_degenerate();
 	test_distortion_round_trip();

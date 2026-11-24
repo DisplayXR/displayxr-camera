@@ -143,6 +143,17 @@ main()
 		s.camera.caps.ev_step = 1.0f / 3;
 		u = build_ui_inputs(s);
 		CHECK(u.has_ev && u.ev_min == -2 && u.ev_max == 2);
+		// An UNCALIBRATED lens: no lens distance (relative slider); the reticle
+		// keeps the stereo distance (that one is metric).
+		s.focus.relative = true;
+		u = build_ui_inputs(s);
+		CHECK(u.focus_relative && !u.has_focus_distance);
+		// Manual plane clamped by the comfort bounds: said in the UI state.
+		s.focus.relative = false;
+		s.conv.manual_clamped = true;
+		CHECK(build_ui_inputs(s).plane_clamped);
+		s.focus.mode = FocusMode::Linked;
+		CHECK(!build_ui_inputs(s).plane_clamped);
 	}
 	return CHECK_DONE();
 }

@@ -22,6 +22,7 @@ extern "C" {
 #endif
 
 #include <cstdio>
+#include <string>
 
 using namespace dxrcam;
 
@@ -114,11 +115,71 @@ compare(const RawCalibration &c, uint32_t w, uint32_t h, const char *name, const
 	CHECK(rectification_border_valid(mine));
 }
 
+//! Both rectifiers accept, or both refuse (the runtime's acceptance rules are
+//! the reference for the app's limits).
+void
+acceptance(const char *name, const RawCalibration &c, bool expect)
+{
+	Rectification mine;
+	std::string why;
+	const bool a = compute_rectification(c, c.width, c.height, RectifyOptions(), &mine, &why);
+	struct u_stereo_rectify_input in = oracle_input(c, c.width, c.height);
+	struct u_stereo_rectify_result o;
+	const bool b = u_stereo_rectify_compute(&in, &o);
+	std::printf("  %-26s app %s, runtime %s%s%s\n", name, a ? "accepts" : "refuses", b ? "accepts" : "refuses",
+	            a ? "" : ": ", a ? "" : why.c_str());
+	CHECK(a == b);
+	CHECK(a == expect);
+}
+
+RawCalibration
+lenses(LensModel m, double f, const double *k, uint32_t w, uint32_t h)
+{
+	RawCalibration c = synth::make_rig(m);
+	c.width = w;
+	c.height = h;
+	for (int e = 0; e < 2; e++) {
+		c.eye[e].model = m;
+		c.eye[e].fx = c.eye[e].fy = f - 2 * e;
+		c.eye[e].cx = (w - 1) * 0.5 + 4 - 12 * e;
+		c.eye[e].cy = (h - 1) * 0.5 - 3 + 12 * e;
+		for (int i = 0; i < 8; i++) {
+			c.eye[e].k[i] = k[i];
+		}
+	}
+	return c;
+}
+
 } // namespace
 
 int
 main()
 {
+	std::printf("acceptance: the app's limits against the runtime's rules\n");
+	{
+		const double kw[8] = {0.02, -0.003, 0.0004, -0.00002};
+		acceptance("kb4 wide f=430", lenses(LensModel::Kb4, 430, kw, 1920, 1440), false);
+		const double kn[8] = {-0.012, 0.004, -0.001, 0.0002};
+		acceptance("kb4 normal f=980", lenses(LensModel::Kb4, 980, kn, 1920, 1440), true);
+		const double rs[8] = {-0.38, 0.17, 0.001, -0.001, -0.03};
+		acceptance("radtan5 strong f=1480", lenses(LensModel::Radtan5, 1480, rs, 1920, 1440), true);
+		// The tablet's rear pair as the runtime reported it (RAW, 1920x1440).
+		RawCalibration d = synth::make_rig(LensModel::Radtan8);
+		const double kl[8] = {0.10188, -0.01363, 0.00042, 0.00056, 1.45177, 0.0, 0.26257, 1.26138};
+		const double kr[8] = {0.11866, -6.83627, 0.00087, 0.00103, 15.93155, 0.0, -6.41465, 15.46708};
+		d.eye[0].fx = 1513.31, d.eye[0].fy = 1509.12, d.eye[0].cx = 950.93, d.eye[0].cy = 715.41;
+		d.eye[1].fx = 1513.10, d.eye[1].fy = 1508.74, d.eye[1].cx = 957.05, d.eye[1].cy = 727.84;
+		for (int i = 0; i < 8; i++) {
+			d.eye[0].k[i] = kl[i];
+			d.eye[1].k[i] = kr[i];
+		}
+		const float q[4] = {-0.004105f, 0.003983f, -0.000977f, 0.999983f}, pp[3] = {0.045154f, 0, 0};
+		extrinsics_from_right_pose(q, pp, d.R, d.T_mm);
+		acceptance("tablet rear pair (device)", d, true);
+		const double vert[3] = {0.5, 25, 0};
+		acceptance("vertical pair", synth::make_rig(LensModel::Radtan5, 1.0, nullptr, vert), false);
+	}
+
 	std::printf("app rectification vs the runtime's u_stereo_rectify:\n");
 	for (LensModel m : {LensModel::None, LensModel::Radtan5, LensModel::Radtan8, LensModel::Kb4}) {
 		const char *n = m == LensModel::None ? "synth none"

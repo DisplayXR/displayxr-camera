@@ -43,6 +43,59 @@ struct ModeChoice
 ModeChoice
 choose_stream_mode(const std::vector<ModeDesc> &modes, uint32_t max_w = 1920, float min_rate = 24.0f);
 
+/*!
+ * Every mode worth trying, best first, ENDING with the default mode: the
+ * choice above, then the choice among what is left, and so on. A mode in
+ * @p refused (the runtime refused it with XR_ERROR_STEREO_CAMERA_BUSY_DXR or
+ * ended its stream with SOURCE_BUSY: another client streaming an
+ * incompatible aspect, a tracking-shared source, spec §5.5) is left out.
+ * The default (absent mode info) is always last, even if no mode is listed.
+ */
+std::vector<ModeDesc>
+rank_stream_modes(const std::vector<ModeDesc> &modes,
+                  const std::vector<ModeDesc> &refused,
+                  const ModeDesc &default_mode,
+                  uint32_t max_w = 1920,
+                  float min_rate = 24.0f);
+
+/*!
+ * Which frames a camera can give the app (CLAUDE.md: never show RAW frames as
+ * if rectified). A camera is usable only if the app can rectify it itself
+ * (spec v8, calibrated, not natively rectified, and the app's rectifier
+ * accepted the RAW calibration) or the runtime can (RECTIFIABLE).
+ */
+enum class CameraPath : uint32_t
+{
+	Raw,       //!< RAW frames + the app's rectification
+	Rectified, //!< the runtime's RECTIFIED stream
+	Unusable,  //!< neither: not offered
+};
+
+struct PathFacts
+{
+	bool v8 = false;
+	bool force_rectified = false; //!< debug.dxrcam.path=rectified
+	bool calibrated = false;      //!< XR_STEREO_CAMERA_CALIBRATED_BIT_DXR
+	bool natively_rectified = false;
+	bool rectifiable = false;     //!< XR_STEREO_CAMERA_RECTIFIABLE_BIT_DXR (v7+)
+};
+
+//! Whether the RAW path is worth trying (then read the RAW calibration).
+bool
+raw_path_possible(const PathFacts &f);
+
+//! @p app_accepts: the RAW calibration was read and the app's rectifier took it.
+CameraPath
+choose_camera_path(const PathFacts &f, bool app_accepts);
+
+//! A frame may be shown / measured only if it is rectified already, or the
+//! app has the rectification of exactly its pixels.
+inline bool
+frame_displayable(bool frame_is_raw, bool have_rectification)
+{
+	return !frame_is_raw || have_rectification;
+}
+
 //! "1920x1440 per eye 29.8 Hz DEFAULT STREAM STILL" (rate "?" when unknown).
 std::string
 describe(const ModeDesc &m);

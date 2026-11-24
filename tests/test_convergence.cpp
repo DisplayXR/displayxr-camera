@@ -288,6 +288,22 @@ main()
 		CHECK(!c.manual());
 		const float v2 = run(c, gl, gr, 30); // back to the rule, ramped
 		CHECK_NEAR(v2, v0, 0.002);
+		// Outside the comfort bounds (and past the cap): clamped, and said so.
+		c.set_comfort(0.02f, 0.02f, false);
+		c.set_manual(true, 0.28f);
+		const float vc = run(c, gl, gr, 5);
+		const ConvStatus cs = c.status();
+		float lo = -cs.cap, hi = cs.cap;
+		if (cs.measured) {
+			lo = std::max(lo, cs.near_d - 0.02f);
+			hi = std::min(hi, cs.far_d + 0.02f);
+		}
+		const float want = lo <= hi ? std::min(hi, std::max(lo, 0.28f)) : 0.5f * (lo + hi);
+		std::printf("  manual 0.28 -> %.4f (measured %d, near %.4f far %.4f cap %.2f)\n", vc, (int)cs.measured, cs.near_d,
+		            cs.far_d, cs.cap);
+		CHECK(cs.manual_clamped);
+		CHECK_NEAR(vc, want, 2e-3);
+		CHECK(vc < 0.28f);
 		c.set_manual(true, 0.08f);
 		c.reset();
 		CHECK(!c.manual());

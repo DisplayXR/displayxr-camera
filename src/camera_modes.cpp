@@ -88,4 +88,62 @@ choose_stream_mode(const std::vector<ModeDesc> &modes, uint32_t max_w, float min
 	return c;
 }
 
+std::vector<ModeDesc>
+rank_stream_modes(const std::vector<ModeDesc> &modes,
+                  const std::vector<ModeDesc> &refused,
+                  const ModeDesc &default_mode,
+                  uint32_t max_w,
+                  float min_rate)
+{
+	auto same = [](const ModeDesc &a, const ModeDesc &b) { return a.w == b.w && a.h == b.h; };
+	std::vector<ModeDesc> left;
+	for (const ModeDesc &m : modes) {
+		bool out = m.is_default || same(m, default_mode);
+		for (const ModeDesc &r : refused) {
+			out = out || same(m, r);
+		}
+		if (!out) {
+			left.push_back(m);
+		}
+	}
+	std::vector<ModeDesc> ranked;
+	for (;;) {
+		// The default competes too: once it is the best left, the rest are worse.
+		std::vector<ModeDesc> pool = left;
+		ModeDesc d = default_mode;
+		d.is_default = true;
+		pool.push_back(d);
+		const ModeChoice c = choose_stream_mode(pool, max_w, min_rate);
+		if (!c.found || c.mode.is_default) {
+			break;
+		}
+		ranked.push_back(c.mode);
+		for (size_t i = 0; i < left.size(); i++) {
+			if (same(left[i], c.mode)) {
+				left.erase(left.begin() + (long)i);
+				break;
+			}
+		}
+	}
+	ModeDesc d = default_mode;
+	d.is_default = true;
+	ranked.push_back(d);
+	return ranked;
+}
+
+bool
+raw_path_possible(const PathFacts &f)
+{
+	return f.v8 && !f.force_rectified && f.calibrated && !f.natively_rectified;
+}
+
+CameraPath
+choose_camera_path(const PathFacts &f, bool app_accepts)
+{
+	if (raw_path_possible(f) && app_accepts) {
+		return CameraPath::Raw;
+	}
+	return f.rectifiable ? CameraPath::Rectified : CameraPath::Unusable;
+}
+
 } // namespace dxrcam

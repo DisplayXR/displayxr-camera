@@ -88,6 +88,7 @@ struct ConvStatus
 	uint32_t cuts = 0;
 	float comfort_front = 0, comfort_behind = 0, cap = 0;
 	bool comfort_from_runtime = false;
+	bool manual_clamped = false; //!< Manual focus: the focus distance's plane is outside the comfort bounds (clamped)
 };
 
 class Convergence
@@ -126,8 +127,9 @@ public:
 	/*!
 	 * Manual focus: the screen plane follows the focus distance. While on,
 	 * value() eases (first order, 95 % in 0.15 s) to @p c (file sign, eye
-	 * widths) instead of the rule's value; the rule keeps measuring. A Hold
-	 * still wins. Turning it off ramps back to the rule's value like a cut.
+	 * widths) clamped to the comfort bounds and the cap, as the rule's own
+	 * target is (ConvStatus::manual_clamped says when); the rule keeps
+	 * measuring. A Hold still wins. Off: ramps back to the rule like a cut.
 	 */
 	void
 	set_manual(bool on, float c = 0.0f);

@@ -5,7 +5,8 @@
  * @brief  The app's own stereo rectification: RAW calibration of a pair ->
  *         the rectifying rotations and one common rectified pinhole, plus the
  *         exact per-pixel inverse mapping the GPU pass evaluates
- *         (shaders/rectify.frag). Pure C++, no graphics API, host-tested.
+ *         (shaders/rectify_map.glsl, compiled into the shaders AND into this
+ *         file). Pure C++, no graphics API, host-tested.
  *
  * Conventions (XR_DXR_stereo_camera §4, OpenCV):
  *  - pixel centres at integer coordinates: the first pixel's centre is (0, 0),
@@ -93,6 +94,14 @@ struct RectifyOptions
 	uint32_t search_samples = 48;
 	//! Move the principal point off-centre only for at least this much more field.
 	double off_centre_gain = 0.002;
+	//! Never further off-centre than this fraction of the image size.
+	double max_pp_offset = 0.15;
+	//! Refuse a rectified horizontal field wider than this (a pinhole's edge
+	//! magnification is 1/cos^2 of the half angle: 4x at 120 degrees).
+	double max_hfov_deg = 120.0;
+	//! Refuse a rectified focal length below this fraction of the raw lens'
+	//! smallest one (the picture's centre would lose that much resolution).
+	double min_focal_ratio = 0.6;
 };
 
 //! Forward lens model: undistorted normalised (x, y) -> distorted normalised.
@@ -102,6 +111,16 @@ lens_distort(const Lens &l, double x, double y, double *xd, double *yd);
 //! Inverse lens model: raw pixel -> undistorted normalised (iterative).
 void
 lens_undistort_pixel(const Lens &l, double u, double v, double *x, double *y);
+
+//! Raw pixel -> unit ray in the lens' frame (valid past 90 degrees for KB4).
+void
+lens_undistort_ray(const Lens &l, double u, double v, double ray[3]);
+
+//! Horizontal field of a raw lens across its principal row, degrees (from
+//! rays: correct past 180 degrees total for a fisheye); 0 when the row's ends
+//! lie past the fold of the lens model (no ray reaches them).
+double
+lens_hfov_deg(const Lens &l, uint32_t width);
 
 //! Intrinsics given at @p from_w x @p from_h, carried to @p to_w x @p to_h
 //! with the same horizontal field and the principal point kept about the
@@ -118,8 +137,10 @@ extrinsics_from_right_pose(const float q_xyzw[4], const float p_m[3], double R[9
 /*!
  * Build the rectification of @p in for frames of @p frame_w x @p frame_h per
  * eye (the RAW numbers are rescaled when they describe another size).
- * @return false (with @p why) on a degenerate calibration: no baseline, a
- *         non-positive focal length, a vertical pair, or no valid region.
+ * @return false (with @p why) on a calibration the app does not rectify: no
+ *         baseline, a non-positive focal length, a vertical pair, a reversed
+ *         pair (right lens at -x), no valid region, or a lens too wide for a
+ *         pinhole (RectifyOptions limits).
  */
 bool
 compute_rectification(const RawCalibration &in,
@@ -168,7 +189,8 @@ void
 rectify_uniforms(const Rectification &r, RectifyUniforms *u);
 
 //! The shader's arithmetic, in float, on the CPU: rectified pixel -> raw pixel
-//! through @p u (what rectify.frag does per fragment). For the host tests.
+//! through @p u: shaders/rectify_map.glsl itself, compiled as C++ (one source
+//! for the GPU and this reference, so they cannot drift). For the host tests.
 bool
 shader_reference_map(const RectifyUniforms &u, uint32_t eye, float rect_u, float rect_v, float *raw_x, float *raw_y);
 
