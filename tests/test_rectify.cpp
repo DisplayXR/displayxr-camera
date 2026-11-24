@@ -468,11 +468,206 @@ test_luma_remap()
 	CHECK(black == 0); // no black border (the rectification keeps none)
 }
 
+//! A calibration with a known small error, the pair's TRUE geometry for the
+//! points, and the correction the service's estimator would report for it:
+//! the least-squares D(y) = A + B y of (right row - left row) in the
+//! service's rectified frame (the uncorrected app rectification uses the very
+//! same rotations: Bouguet R1 / R2 of the RAW calibration).
+struct Injected
+{
+	RawCalibration truth, cal;
+	double A = 0, B = 0, fit_rms_px = 0, fit_max_px = 0;
+};
+
+Injected
+inject(double pitch_rad, double fy_scale, double roll_rad)
+{
+	Injected j;
+	j.truth = synth::make_rig(LensModel::Radtan5);
+	j.cal = j.truth;
+	// The stored calibration is off: the right lens is pitched / rolled a little
+	// more than recorded, and its vertical focal length differs by fy_scale.
+	const double rv[3] = {pitch_rad, 0, roll_rad};
+	double E[9];
+	synth::rot_from_rvec(rv, E);
+	double Rt[9];
+	for (int i = 0; i < 3; i++) {
+		for (int k = 0; k < 3; k++) {
+			Rt[i * 3 + k] = E[i * 3] * j.cal.R[k] + E[i * 3 + 1] * j.cal.R[3 + k] + E[i * 3 + 2] * j.cal.R[6 + k];
+		}
+	}
+	std::memcpy(j.truth.R, Rt, sizeof(Rt)); // truth = E * recorded, T unchanged (centre moves a hair)
+	j.truth.eye[1].fy *= fy_scale;
+	// The service's estimate, from correspondences in its rectified frame.
+	Rectification u;
+	std::string why;
+	compute_rectification(j.cal, 1920, 1440, RectifyOptions(), &u, &why);
+	double sxx = 0, sx = 0, sy = 0, sxy = 0, n = 0;
+	std::vector<double> ys, ds;
+	for (int iy = -6; iy <= 6; iy++) {
+		for (int ix = -8; ix <= 8; ix++) {
+			const double z = 2000;
+			const double p[3] = {ix * 0.07 * z, iy * 0.06 * z, z};
+			double pr[3], ul, vl, ur, vr;
+			synth::to_right(j.truth, p, pr);
+			if (!synth::project(j.truth.eye[0], p, &ul, &vl) || !synth::project(j.truth.eye[1], pr, &ur, &vr)) {
+				continue;
+			}
+			double xl, yl, xr, yr;
+			raw_to_rect(u, 0, ul, vl, &xl, &yl); // cal's lens for the right eye: what the service believes
+			raw_to_rect(u, 1, ur, vr, &xr, &yr);
+			const double y = (yl - u.cy) / u.f, d = (yr - yl) / u.f;
+			ys.push_back(y);
+			ds.push_back(d);
+			sx += y, sy += d, sxx += y * y, sxy += y * d, n++;
+		}
+	}
+	j.B = (n * sxy - sx * sy) / (n * sxx - sx * sx);
+	j.A = (sy - j.B * sx) / n;
+	double ss = 0;
+	for (size_t i = 0; i < ys.size(); i++) {
+		const double r = (ds[i] - j.A - j.B * ys[i]) * u.f;
+		ss += r * r;
+		j.fit_max_px = std::max(j.fit_max_px, std::fabs(r));
+	}
+	j.fit_rms_px = std::sqrt(ss / n);
+	j.cal.vc.valid = false;
+	return j;
+}
+
+//! Row misalignment (px) of scene points of the TRUE pair through rectification @p r.
+void
+rows(const Injected &j, const Rectification &r, double band, double *max_px, double *mean_px)
+{
+	double mx = 0, sum = 0;
+	int n = 0;
+	for (int iy = -6; iy <= 6; iy++) {
+		for (int ix = -8; ix <= 8; ix++) {
+			const double z = 2000;
+			const double p[3] = {ix * 0.07 * z, iy * 0.06 * z, z};
+			if (std::fabs(iy * 0.06) > band) {
+				continue;
+			}
+			double pr[3], ul, vl, ur, vr, xl, yl, xr, yr;
+			synth::to_right(j.truth, p, pr);
+			if (!synth::project(j.truth.eye[0], p, &ul, &vl) || !synth::project(j.truth.eye[1], pr, &ur, &vr)) {
+				continue;
+			}
+			raw_to_rect(r, 0, ul, vl, &xl, &yl);
+			raw_to_rect(r, 1, ur, vr, &xr, &yr);
+			mx = std::max(mx, std::fabs(yr - yl));
+			sum += yr - yl;
+			n++;
+		}
+	}
+	*max_px = mx;
+	*mean_px = n ? sum / n : 0;
+}
+
+void
+test_vertical_refinement()
+{
+	std::printf("vertical refinement (spec 5.9) applied in the app's own rectified frame:\n");
+	// Pitch 0.002 rad (~3 px at this f) and a 0.3 % vertical focal mismatch
+	// (a row slope): what the service's affine D(y) = A + B y describes.
+	Injected j = inject(0.002, 1.003, 0.0);
+	Rectification u, c;
+	std::string why;
+	CHECK(compute_rectification(j.cal, 1920, 1440, RectifyOptions(), &u, &why));
+	RawCalibration cc = j.cal;
+	cc.vc.valid = true;
+	cc.vc.A = j.A;
+	cc.vc.B = j.B;
+	std::memcpy(cc.vc.rot, u.rot, sizeof(u.rot)); // the service's R1 / R2 (= Bouguet of the RAW calibration)
+	CHECK(compute_rectification(cc, 1920, 1440, RectifyOptions(), &c, &why));
+	CHECK(c.corrected && c.rot_deviation_rad < 1e-9);
+	CHECK(rotation_angle_between(c.rot[0], c.rot[0]) < 1e-12);
+	{
+		const double rv[3] = {0, 0.01, 0};
+		double Rz[9], M[9];
+		synth::rot_from_rvec(rv, Rz);
+		for (int i = 0; i < 3; i++)
+			for (int k = 0; k < 3; k++)
+				M[i * 3 + k] = Rz[i * 3] * c.rot[0][k] + Rz[i * 3 + 1] * c.rot[0][3 + k] + Rz[i * 3 + 2] * c.rot[0][6 + k];
+		CHECK_NEAR(rotation_angle_between(M, c.rot[0]), 0.01, 1e-9);
+	}
+	CHECK(rectification_border_valid(c));
+	double um, ua, cm, ca, cmb, cab;
+	rows(j, u, 1.0, &um, &ua);
+	rows(j, c, 1.0, &cm, &ca);
+	rows(j, c, 0.3, &cmb, &cab);
+	std::printf("  injected: A %+.6f (%+.2f px) B %+.6f; the affine model's own fit residual max %.3f px\n", j.A,
+	            j.A * u.f, j.B, j.fit_max_px);
+	std::printf("  rows |right - left|: uncorrected max %.3f px (mean %+.3f); corrected max %.3f px (mean %+.3f), "
+	            "central band max %.3f px\n",
+	            um, ua, cm, ca, cmb);
+	CHECK(um > 2.0);                        // the injected misalignment shows uncorrected
+	CHECK(std::fabs(ca) < 0.05);            // corrected: no offset left
+	CHECK(cm <= j.fit_max_px * 1.1 + 0.05); // only what an affine D(y) cannot describe remains
+	CHECK(cmb < 0.25);
+	// A new estimate keeps the pinhole (no zoom) when the border allows it.
+	Rectification c2;
+	CHECK(rectification_with_correction(c, j.A * 0.5, j.B * 0.5, &c2));
+	CHECK(c2.f == c.f && c2.cx == c.cx && c2.cy == c.cy);
+	double hm, ha;
+	rows(j, c2, 1.0, &hm, &ha);
+	CHECK(std::fabs(ha - ua * 0.5) < 0.1); // half the correction: half the offset left
+	// The shader (the one source) applies it identically.
+	RectifyUniforms un;
+	rectify_uniforms(c, &un);
+	double worst = 0;
+	for (double v = 0; v < 1440; v += 97.3) {
+		for (double uu = 0; uu < 1920; uu += 101.7) {
+			for (uint32_t e = 0; e < 2; e++) {
+				double x, y;
+				float fx, fy;
+				CHECK(rect_to_raw(c, e, uu, v, &x, &y));
+				CHECK(shader_reference_map(un, e, (float)uu, (float)v, &fx, &fy));
+				worst = std::max(worst, std::max(std::fabs(fx - x), std::fabs(fy - y)));
+			}
+		}
+	}
+	CHECK(worst < 0.02);
+	// The cached-LUT test: a quarter-pixel change is "the same map", a 3 px one is not.
+	Rectification near;
+	CHECK(rectification_with_correction(c, j.A + 0.1 / c.f, j.B, &near));
+	CHECK(max_map_difference_px(c, near) < 0.25);
+	CHECK(max_map_difference_px(c, u) > 1.0);
+	// raw_to_rect inverts rect_to_raw with the correction in.
+	double x, y, u2, v2;
+	CHECK(rect_to_raw(c, 1, 700, 300, &x, &y));
+	CHECK(raw_to_rect(c, 1, x, y, &u2, &v2));
+	CHECK_NEAR(u2, 700, 1e-6);
+	CHECK_NEAR(v2, 300, 1e-6);
+	// A ROLL error tilts the rows (dy proportional to x): the service's D(y)
+	// cannot describe it; the correction leaves it (the contract's limit).
+	Injected r = inject(0.0, 1.0, 0.002);
+	Rectification ur, cr;
+	CHECK(compute_rectification(r.cal, 1920, 1440, RectifyOptions(), &ur, &why));
+	RawCalibration rc = r.cal;
+	rc.vc.valid = true;
+	rc.vc.A = r.A;
+	rc.vc.B = r.B;
+	std::memcpy(rc.vc.rot, ur.rot, sizeof(ur.rot));
+	CHECK(compute_rectification(rc, 1920, 1440, RectifyOptions(), &cr, &why));
+	double rm0, ra0, rm1, ra1;
+	rows(r, ur, 1.0, &rm0, &ra0);
+	rows(r, cr, 1.0, &rm1, &ra1);
+	std::printf("  roll 0.002 rad: rows max %.3f px uncorrected, %.3f px corrected (dy ~ x: outside D(y))\n", rm0, rm1);
+	CHECK(rm1 > 0.5 * rm0);
+	// Rotations far from the calibration's: refused.
+	RawCalibration bad = cc;
+	const double big[3] = {0.1, 0, 0};
+	synth::rot_from_rvec(big, bad.vc.rot[0]);
+	CHECK(!compute_rectification(bad, 1920, 1440, RectifyOptions(), &c2, &why));
+}
+
 } // namespace
 
 int
 main()
 {
+	test_vertical_refinement();
 	test_luma_remap();
 	test_subject_points();
 	test_models();

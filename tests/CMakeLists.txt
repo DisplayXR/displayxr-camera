@@ -31,7 +31,8 @@ add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/stereo_rectify.cpp
     ${REPO_ROOT}/src/camera_modes.cpp
     ${REPO_ROOT}/src/depth_math.cpp
-    ${REPO_ROOT}/src/focus_controller.cpp)
+    ${REPO_ROOT}/src/focus_controller.cpp
+    ${REPO_ROOT}/src/refinement.cpp)
 target_include_directories(dxrcam_core PUBLIC ${REPO_ROOT}/src ${REPO_ROOT}/shaders)
 # camui's core (no graphics API) for the UiInputs -> camui::State mapping.
 set(CAMUI_VULKAN OFF CACHE BOOL "" FORCE)
@@ -44,7 +45,8 @@ target_link_libraries(dxrcam_core PUBLIC dxr_autoconv camui Threads::Threads)
 enable_testing()
 foreach(t test_convergence test_view_math test_ui_inputs test_camui_state test_camera_controller
          test_gate test_frame_layout test_host_intents test_rectify
-         test_camera_modes test_focus test_rate_limit)
+         test_camera_modes test_focus test_rate_limit
+         test_refinement)
     add_executable(${t} ${t}.cpp)
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})

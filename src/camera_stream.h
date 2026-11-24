@@ -204,6 +204,8 @@ private:
 	bool
 	query_raw_calibration(uint64_t camera_id, const ModeDesc *mode, RawCalibration *out);
 	void
+	apply_new_calibration(const RawCalibration &rcal, uint32_t generation);
+	void
 	apply_controls(bool reapply_all);
 
 	XrInstance instance_ = XR_NULL_HANDLE;
@@ -263,7 +265,13 @@ private:
 	//! RAW frames without a rectification): not offered again this run.
 	std::vector<uint64_t> unusable_ids_;
 	Facing last_facing_ = Facing::Rear;
-	bool calib_gen_seen_ = false; //!< the first frame's calibrationGeneration is the baseline
+	bool calib_gen_seen_ = false;
+	RawCalibration raw_cal_;         //!< the RAW calibration rect_ was built from
+	RefinementReport refinement_;    //!< the latest one read (query_raw_calibration)
+	std::string last_refinement_log_;
+	CorrectionRamp ramp_;            //!< eases a new vertical correction in
+	Rectification ramp_base_;        //!< the pinhole + service rotations the ramp keeps
+	bool refinement_chain_ok_ = true; //!< false: this runtime refused the chained struct //!< the first frame's calibrationGeneration is the baseline
 	uint32_t raw_drops_ = 0;      //!< RAW frames without a rectification, dropped
 	std::string last_mode_list_;
 	double ring_copy_sum_ms_ = 0;

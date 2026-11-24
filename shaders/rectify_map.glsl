@@ -12,13 +12,15 @@
 // pixel it samples: normalised ray -> the raw lens' frame (raw_from_rect rows
 // rt0..rt2) -> its distortion model -> pixel. .z = 1 valid, 0 behind the lens.
 //   rect  = (f, cx, cy, eye width)      k  = raw (fx, fy, cx, cy)
-//   model.x = 0 none, 1 radtan5, 2 radtan8, 3 kb4
+//   model.x = 0 none, 1 radtan5, 2 radtan8, 3 kb4; model.y, model.z = the
+//   vertical refinement (spec §5.9): output row y samples y * model.y + model.z
+//   (1, 0 = none; src/stereo_rectify.h VerticalCorrection)
 //   d0 = k1 k2 p1 p2 (KB4: k1 k2 k3 k4), d1 = k3 k4 k5 k6
 vec3 dxr_rect_to_raw(vec4 rect, vec4 k, vec4 model, vec4 d0, vec4 d1, vec4 rt0, vec4 rt1, vec4 rt2,
                      float ru, float rv)
 {
     float px = (ru - rect.y) / rect.x;
-    float py = (rv - rect.z) / rect.x;
+    float py = ((rv - rect.z) / rect.x) * model.y + model.z;
     float qx = rt0.x * px + rt0.y * py + rt0.z;
     float qy = rt1.x * px + rt1.y * py + rt1.z;
     float qz = rt2.x * px + rt2.y * py + rt2.z;

@@ -170,7 +170,7 @@ bool
 inside(const Search &s, uint32_t e, double x, double y)
 {
 	const Rectification &r = *s.r;
-	const double p[3] = {x, y, 1.0};
+	const double p[3] = {x, y * r.vgain[e] + r.vshift[e], 1.0}; // the vertical correction, if any
 	double q[3];
 	mat_t_vec(r.rot[e], p, q);
 	if (q[2] <= 1e-9) {
@@ -473,7 +473,8 @@ extrinsics_from_right_pose(const float q[4], const float p_m[3], double R[9], do
 bool
 rect_to_raw(const Rectification &r, uint32_t eye, double u, double v, double *x, double *y)
 {
-	const double p[3] = {(u - r.cx) / r.f, (v - r.cy) / r.f, 1.0};
+	// Output row -> the uncorrected rectified row it samples (§5.9 split).
+	const double p[3] = {(u - r.cx) / r.f, ((v - r.cy) / r.f) * r.vgain[eye] + r.vshift[eye], 1.0};
 	double q[3];
 	mat_t_vec(r.rot[eye], p, q);
 	if (q[2] <= 1e-12) {
@@ -498,7 +499,74 @@ raw_to_rect(const Rectification &r, uint32_t eye, double x, double y, double *u,
 		return false;
 	}
 	*u = r.f * q[0] / q[2] + r.cx;
-	*v = r.f * q[1] / q[2] + r.cy;
+	*v = r.f * ((q[1] / q[2] - r.vshift[eye]) / r.vgain[eye]) + r.cy;
+	return true;
+}
+
+double
+rotation_angle_between(const double a[9], const double b[9])
+{
+	double bt[9], d[9], rv[3];
+	mat_transpose(b, bt);
+	mat_mul(a, bt, d);
+	rodrigues_inv(d, rv);
+	return std::sqrt(rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]);
+}
+
+void
+rotation_from_quat(const float q[4], double R[9])
+{
+	double x = q[0], y = q[1], z = q[2], w = q[3];
+	const double n = std::sqrt(x * x + y * y + z * z + w * w);
+	if (n > 0) {
+		x /= n, y /= n, z /= n, w /= n;
+	} else {
+		w = 1;
+	}
+	const double M[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - z * w),     2 * (x * z + y * w), //
+	                     2 * (x * y + z * w),     1 - 2 * (x * x + z * z), 2 * (y * z - x * w), //
+	                     2 * (x * z - y * w),     2 * (y * z + x * w),     1 - 2 * (x * x + y * y)};
+	std::memcpy(R, M, sizeof(M));
+}
+
+double
+max_map_difference_px(const Rectification &a, const Rectification &b)
+{
+	if (a.width != b.width || a.height != b.height) {
+		return 1e9;
+	}
+	double worst = 0;
+	for (int j = 0; j <= 4; j++) {
+		for (int i = 0; i <= 4; i++) {
+			const double u = (a.width - 1.0) * i / 4, v = (a.height - 1.0) * j / 4;
+			for (uint32_t e = 0; e < 2; e++) {
+				double xa, ya, xb, yb;
+				if (rect_to_raw(a, e, u, v, &xa, &ya) != rect_to_raw(b, e, u, v, &xb, &yb)) {
+					return 1e9;
+				}
+				worst = std::max(worst, std::max(std::fabs(xa - xb), std::fabs(ya - yb)));
+			}
+		}
+	}
+	return worst;
+}
+
+bool
+rectification_with_correction(const Rectification &base, double A, double B, Rectification *out, bool check)
+{
+	Rectification r = base;
+	r.corrected = true;
+	r.v_offset = A;
+	r.v_slope = B;
+	for (int e = 0; e < 2; e++) {
+		const double s = e == 0 ? -1.0 : 1.0;
+		r.vgain[e] = 1.0 + s * B / 2.0;
+		r.vshift[e] = s * A / 2.0;
+	}
+	if (check && !rectification_border_valid(r)) {
+		return false;
+	}
+	*out = r;
 	return true;
 }
 
@@ -594,6 +662,33 @@ compute_rectification(const RawCalibration &in,
 	mat_transpose(rr, rrt);
 	mat_mul(wr, rrt, r.rot[0]);
 	mat_mul(wr, rr, r.rot[1]);
+	if (in.vc.valid) {
+		// The service's online vertical refinement (§5.9): its correction is
+		// defined against ITS rotations, so the app takes those (and measures
+		// how far they are from its own: they are the same Bouguet R1 / R2).
+		double dev = 0;
+		for (int e = 0; e < 2; e++) {
+			double rt[9], d[9];
+			mat_transpose(r.rot[e], rt);
+			mat_mul(in.vc.rot[e], rt, d);
+			double rv[3];
+			rodrigues_inv(d, rv);
+			dev = std::max(dev, std::sqrt(rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]));
+			std::memcpy(r.rot[e], in.vc.rot[e], sizeof(r.rot[e]));
+		}
+		if (!(dev < 0.05)) {
+			return fail("the refinement's rotations disagree with the RAW calibration (> 3 deg)");
+		}
+		r.rot_deviation_rad = dev;
+		r.corrected = true;
+		r.v_offset = in.vc.A;
+		r.v_slope = in.vc.B;
+		for (int e = 0; e < 2; e++) {
+			const double sgn = e == 0 ? -1.0 : 1.0;
+			r.vgain[e] = 1.0 + sgn * in.vc.B / 2.0;
+			r.vshift[e] = sgn * in.vc.A / 2.0;
+		}
+	}
 	mat_vec(r.rot[1], T, r.t_rect);
 
 	// 3. Where each raw image is valid: the undistorted radius of its border.
@@ -719,6 +814,8 @@ rectify_uniforms(const Rectification &r, RectifyUniforms *u)
 		o.k[2] = (float)l.cx;
 		o.k[3] = (float)l.cy;
 		o.model[0] = (float)(uint32_t)l.model;
+		o.model[1] = (float)r.vgain[e];  // the vertical correction (1 = none)
+		o.model[2] = (float)r.vshift[e]; // (0 = none)
 		for (int i = 0; i < 4; i++) {
 			o.d0[i] = (float)l.k[i];
 			o.d1[i] = (float)l.k[4 + i];
@@ -840,13 +937,21 @@ apply_luma_remap(const LumaRemap &m, const uint8_t *raw, uint32_t pitch, uint8_t
 std::string
 describe(const Rectification &r)
 {
-	char b[320];
+	char b[480];
 	std::snprintf(b, sizeof(b),
 	              "%ux%u per eye: f %.2f px, principal point (%.2f, %.2f) [centre (%.2f, %.2f)], baseline %.3f mm, "
-	              "field %.2f of %.2f deg (raw left), centre offset (%.4f, %.4f), t_rect (%.3f %.3f %.3f) mm",
+	              "field %.2f of %.2f deg (raw left), centre offset (%.4f, %.4f), t_rect (%.3f %.3f %.3f) mm%s",
 	              r.width, r.height, r.f, r.cx, r.cy, (r.width - 1) * 0.5, (r.height - 1) * 0.5, r.baseline_mm,
-	              r.rect_hfov_deg, r.raw_hfov_deg, r.centre_x, r.centre_y, r.t_rect[0], r.t_rect[1], r.t_rect[2]);
-	return b;
+	              r.rect_hfov_deg, r.raw_hfov_deg, r.centre_x, r.centre_y, r.t_rect[0], r.t_rect[1], r.t_rect[2],
+	              r.corrected ? "" : ", no vertical refinement");
+	std::string out = b;
+	if (r.corrected) {
+		std::snprintf(b, sizeof(b),
+		              ", vertical refinement A %+.6f (%+.2f px) B %+.6f, service rotations (%.1e rad from the app's)",
+		              r.v_offset, r.v_offset * r.f, r.v_slope, r.rot_deviation_rad);
+		out += b;
+	}
+	return out;
 }
 
 } // namespace dxrcam

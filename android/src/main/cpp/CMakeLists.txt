@@ -63,6 +63,7 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/nv12_pair_source.cpp
     ${REPO_ROOT}/src/preview_renderer.cpp
     ${REPO_ROOT}/src/raw_pair_source.cpp
+    ${REPO_ROOT}/src/refinement.cpp
     ${REPO_ROOT}/src/stereo_rectify.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/view_math.cpp
