@@ -4,8 +4,9 @@
 // Thin NativeActivity wrapper for DisplayXR Camera (viewfinder stage). Jobs:
 //   1. The display rotation and the window's on-screen rect, pushed to native
 //      (XR_DXR_android_surface_binding geometry; the frame orientation math).
-//   2. Touch: a single tap converges on the tapped point, a double tap goes
-//      back to automatic convergence (GestureDetector; native does the rest).
+//   2. Touch: raw pointer events to native, where they go to the UI first
+//      (src/touch.h); a tap on the picture converges there, a double tap goes
+//      back to automatic convergence. No gesture logic here.
 //   3. The CAMERA permission: the runtime only serves frames to an app that
 //      holds it, even though the app never opens a camera.
 //   4. The debug HUD's text is laid out here with the platform's fonts and
@@ -35,7 +36,6 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Choreographer
-import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -55,8 +55,7 @@ class MainActivity : NativeActivity() {
     // ---- native (android/src/main/cpp/main.cpp) ----
     private external fun nativeSetRotation(rotation: Int, naturalPortrait: Boolean)
     private external fun nativeSetWindowRect(x: Int, y: Int, w: Int, h: Int, panelW: Int, panelH: Int, displayId: Int)
-    private external fun nativeTap(nx: Float, ny: Float)
-    private external fun nativeDoubleTap()
+    private external fun nativeTouch(action: Int, pointerId: Int, x: Float, y: Float, timeNs: Long)
     private external fun nativeSetCameraPermission(granted: Boolean)
     private external fun nativeSetFacing(front: Boolean)
     private external fun nativeHudText(): String?
@@ -144,18 +143,22 @@ class MainActivity : NativeActivity() {
         }
     }
 
-    // ---- touch ----
-    private lateinit var gestures: GestureDetector
-
-    private fun normalized(e: MotionEvent): Pair<Float, Float> {
-        val decor = window?.decorView
-        val w = (decor?.width ?: 0).takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val h = (decor?.height ?: 0).takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
-        return Pair(e.x / w.toFloat(), e.y / h.toFloat())
-    }
-
+    // ---- touch: surface pixels + the event's uptime (CLOCK_MONOTONIC), queued natively ----
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        gestures.onTouchEvent(event)
+        val t = event.eventTime * 1_000_000L
+        try {
+            when (val a = event.actionMasked) {
+                MotionEvent.ACTION_MOVE -> for (i in 0 until event.pointerCount) {
+                    nativeTouch(a, event.getPointerId(i), event.getX(i), event.getY(i), t)
+                }
+                else -> {
+                    val i = event.actionIndex
+                    nativeTouch(a, event.getPointerId(i), event.getX(i), event.getY(i), t)
+                }
+            }
+        } catch (_: Throwable) {
+            // native lib not bound yet
+        }
         return super.dispatchTouchEvent(event)
     }
 
@@ -234,17 +237,6 @@ class MainActivity : NativeActivity() {
             @Suppress("DEPRECATION")
             window.setDecorFitsSystemWindows(false)
         }
-        gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-                val (x, y) = normalized(e)
-                try { nativeTap(x, y) } catch (_: Throwable) {}
-                return true
-            }
-            override fun onDoubleTap(e: MotionEvent): Boolean {
-                try { nativeDoubleTap() } catch (_: Throwable) {}
-                return true
-            }
-        })
         // Debug: `adb shell am start -n com.displayxr.camera/.MainActivity --es facing front`.
         intent?.getStringExtra("facing")?.let { f ->
             try { nativeSetFacing(f == "front") } catch (_: Throwable) {}

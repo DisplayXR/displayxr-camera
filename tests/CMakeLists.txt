@@ -22,12 +22,14 @@ endif()
 
 add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/convergence.cpp
+    ${REPO_ROOT}/src/touch.cpp
+    ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/view_math.cpp)
 target_include_directories(dxrcam_core PUBLIC ${REPO_ROOT}/src)
 target_link_libraries(dxrcam_core PUBLIC dxr_autoconv)
 
 enable_testing()
-foreach(t test_convergence test_view_math)
+foreach(t test_convergence test_view_math test_touch test_ui_inputs)
     add_executable(${t} ${t}.cpp)
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})

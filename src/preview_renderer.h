@@ -4,8 +4,9 @@
  * @file
  * @brief  The 3D viewfinder renderer: both eyes of a RectifiedStereoPair into
  *         their tiles of the OpenXR swapchain image (view_math.h decides what
- *         each eye samples), the debug HUD at the screen plane, and an optional
- *         read-back of the composed tiles for a debug dump.
+ *         each eye samples), then the overlay hook (overlay.h) once per eye at
+ *         the screen plane, and an optional read-back of the composed tiles
+ *         (encoded to PNG on a worker thread, never on the render thread).
  *
  * Frames in flight: a small ring of command buffers + fences; one submit per
  * frame, never a wait on the frame just submitted (runtime INV-4.10).
@@ -13,12 +14,13 @@
 
 #pragma once
 
+#include "overlay.h"
 #include "stereo_source.h"
 #include "view_math.h"
 #include "vk_util.h"
 
+#include <atomic>
 #include <cstdint>
-#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -32,23 +34,31 @@ struct TileLayout
 	uint32_t cols = 2, rows = 1;
 };
 
-struct HudPlacement
-{
-	float x0 = 0, y0 = 0, x1 = 0, y1 = 0; //!< canvas UV (0..1, y down); x1 <= x0 = hidden
-};
-
 class PreviewRenderer
 {
 public:
+	/*!
+	 * @param mutable_format the swapchain was created with
+	 *        XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT: an _SRGB swapchain then gets
+	 *        a UNORM view for the overlay pass.
+	 */
 	bool
-	init(const VkCtx &ctx, VkFormat target_format, uint32_t frames_in_flight);
+	init(const VkCtx &ctx, VkFormat target_format, bool mutable_format, uint32_t frames_in_flight);
 	void
 	destroy();
 
-	uint32_t
-	frames_in_flight() const
+	//! What an overlay builds its pipelines against.
+	const OverlayTarget &
+	overlay_target() const
 	{
-		return frames_;
+		return overlay_target_;
+	}
+
+	//! The overlay drawn after the picture (null = none). Not owned.
+	void
+	set_overlay(EyeOverlay *o)
+	{
+		overlay_ = o;
 	}
 
 	//! Begin a frame: waits for this ring slot's previous use; returns its index.
@@ -56,10 +66,10 @@ public:
 	begin_frame(VkCommandBuffer *out_cmd);
 
 	/*!
-	 * Record the eyes + HUD into @p image (a swapchain image in
+	 * Record the eyes + the overlay into @p image (a swapchain image in
 	 * COLOR_ATTACHMENT_OPTIMAL) and submit. @p pair may be null (black). With
-	 * @p dump_path set, the composed tiles are read back and written as a PNG
-	 * after the GPU finished (blocking: a debug path).
+	 * @p dump_path set, the composed tiles are read back; after the GPU is done
+	 * a worker thread writes the PNG.
 	 */
 	bool
 	render_and_submit(VkCommandBuffer cmd,
@@ -70,40 +80,32 @@ public:
 	                  const TileLayout &tiles,
 	                  const RectifiedStereoPair *pair,
 	                  const ViewMapping &mapping,
-	                  const HudPlacement &hud,
 	                  const char *dump_path);
-
-	//! Any thread: the HUD's new pixels (RGBA8, straight alpha).
-	void
-	set_hud_pixels(const uint8_t *rgba, uint32_t w, uint32_t h);
 
 	void
 	wait_idle();
-
-	//! Render thread: the size of the HUD pixels last uploaded (0 = none yet).
-	void
-	hud_size(uint32_t *w, uint32_t *h) const
-	{
-		*w = hud_w_;
-		*h = hud_h_;
-	}
 
 private:
 	struct Target
 	{
 		VkImageView view = VK_NULL_HANDLE;
 		VkFramebuffer fb = VK_NULL_HANDLE;
+		VkImageView unorm_view = VK_NULL_HANDLE;
+		VkFramebuffer unorm_fb = VK_NULL_HANDLE;
 		uint32_t w = 0, h = 0;
 	};
 	const Target *
 	target_for(VkImage image, uint32_t w, uint32_t h);
 	bool
 	create_pipelines();
-	bool
-	write_dump(const char *path, uint32_t w, uint32_t h);
+	VkRenderPass
+	make_pass(VkFormat format, bool clear);
+	void
+	collect_dump();
 
 	VkCtx ctx_;
 	VkFormat format_ = VK_FORMAT_UNDEFINED;
+	VkFormat unorm_format_ = VK_FORMAT_UNDEFINED;
 	bool srgb_ = false;
 	uint32_t frames_ = 0;
 	uint32_t next_ = 0;
@@ -113,29 +115,23 @@ private:
 	VkCommandBuffer cmds_[kMaxFrames] = {};
 	VkFence fences_[kMaxFrames] = {};
 
-	VkRenderPass render_pass_ = VK_NULL_HANDLE;
+	VkRenderPass render_pass_ = VK_NULL_HANDLE;  //!< picture: clear + both eyes
+	VkRenderPass overlay_pass_ = VK_NULL_HANDLE; //!< UNORM, load (only with a UNORM view)
+	OverlayTarget overlay_target_;
+	EyeOverlay *overlay_ = nullptr;
 	VkSampler sampler_ = VK_NULL_HANDLE;
 	VkDescriptorSetLayout eye_layout_ = VK_NULL_HANDLE;
-	VkDescriptorSetLayout hud_layout_ = VK_NULL_HANDLE;
 	VkPipelineLayout eye_pl_ = VK_NULL_HANDLE;
-	VkPipelineLayout hud_pl_ = VK_NULL_HANDLE;
 	VkPipeline eye_pipe_ = VK_NULL_HANDLE;
-	VkPipeline hud_pipe_ = VK_NULL_HANDLE;
 	VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
 	VkDescriptorSet eye_sets_[kMaxFrames][2] = {};
-	VkDescriptorSet hud_sets_[kMaxFrames] = {};
 
-	// HUD texture (fixed capacity; the used part grows with the text).
-	static constexpr uint32_t kHudW = 1024, kHudH = 512;
-	VkImageMem hud_img_;
-	VkBufferMem hud_staging_[kMaxFrames];
-	std::mutex hud_mutex_;
-	std::vector<uint8_t> hud_pending_;
-	uint32_t hud_pending_w_ = 0, hud_pending_h_ = 0;
-	bool hud_dirty_ = false;
-	uint32_t hud_w_ = 0, hud_h_ = 0;
-
+	// Debug dump: read back in the frame, collected when its fence signals.
 	VkBufferMem dump_buf_;
+	int dump_slot_ = -1;
+	uint32_t dump_w_ = 0, dump_h_ = 0;
+	std::string dump_path_;
+	std::atomic<int> dump_workers_{0};
 	std::unordered_map<VkImage, Target> targets_;
 };
 

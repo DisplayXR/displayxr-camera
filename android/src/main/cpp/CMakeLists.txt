@@ -48,8 +48,11 @@ add_library(displayxr_camera SHARED
     main.cpp
     ${REPO_ROOT}/src/camera_stream.cpp
     ${REPO_ROOT}/src/convergence.cpp
+    ${REPO_ROOT}/src/debug_hud.cpp
     ${REPO_ROOT}/src/nv12_pair_source.cpp
     ${REPO_ROOT}/src/preview_renderer.cpp
+    ${REPO_ROOT}/src/touch.cpp
+    ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/view_math.cpp
     ${REPO_ROOT}/src/vk_util.cpp
     ${SHADER_HEADERS})

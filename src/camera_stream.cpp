@@ -4,6 +4,20 @@
  * @file
  * @brief  XR_DXR_stereo_camera consumer, see camera_stream.h. Follows the
  *         runtime's test_apps/camera/camera_probe_android (re-typed).
+ *
+ * WHY ONE INSTANCE (and so one IPC connection) for session and camera. The
+ * clean arrangement would be a second, CAMERA_CONSUMER-only XrInstance for the
+ * camera (spec §2a: its own IPC connection, so a consent wait could never stall
+ * the session). The runtime would allow it: a declared consumer always goes to
+ * the service (runtime src/xrt/targets/openxr/target.c, the
+ * XRT_CLIENT_CLASS_CAMERA_CONSUMER branch), the Android consent subject is the
+ * peer uid's package + certificate (§7.1.2), and the front-camera rule looks at
+ * EVERY connection of the same uid (uid_presenting() in
+ * ipc_server_stereo_camera.c), so the session connection would satisfy it. What
+ * forbids it is the Khronos loader: OpenXR-SDK release-1.1.63
+ * src/loader/loader_core.cpp:240-246 returns XR_ERROR_LIMIT_REACHED ("Loader
+ * does not support simultaneous XrInstances") for a second live instance in
+ * the process. Hence ConnectionGate.
  */
 
 #include <time.h>
@@ -140,6 +154,11 @@ CameraStream::on_event(const XrEventDataBuffer &ev)
 		std::lock_guard<std::mutex> lk(mutex_);
 		if (e->cameraId == stats_.camera.id) {
 			stats_.camera.state = (int32_t)e->state;
+			if (stream_ != XR_NULL_HANDLE && e->state != XR_STEREO_CAMERA_STATE_AVAILABLE_DXR) {
+				stats_.phase = e->state == XR_STEREO_CAMERA_STATE_UNAVAILABLE_DXR ? CameraPhase::Unavailable
+				                                                                  : CameraPhase::Suspended;
+				stats_.status = "paused by the runtime";
+			}
 		}
 	} else if (ev.type == XR_TYPE_EVENT_DATA_STEREO_CAMERAS_CHANGED_DXR) {
 		LOGW("camera: the camera list changed");
@@ -161,10 +180,11 @@ CameraStream::stats() const
 }
 
 void
-CameraStream::set_status(const std::string &s, bool warn)
+CameraStream::set_status(const std::string &s, bool warn, CameraPhase phase)
 {
 	std::lock_guard<std::mutex> lk(mutex_);
 	stats_.status = s;
+	stats_.phase = phase;
 	if (s != last_status_) {
 		last_status_ = s;
 		if (warn) {
@@ -191,7 +211,7 @@ CameraStream::open_stream()
 	if (XR_FAILED(r) || n == 0) {
 		set_status(XR_FAILED(r) ? std::string("enumerate failed: ") + result_name(r)
 		                        : "no camera (the runtime enumerates none)",
-		           true);
+		           true, CameraPhase::Unavailable);
 		return false;
 	}
 	std::vector<XrStereoCameraPropertiesDXR> props(n);
@@ -205,7 +225,7 @@ CameraStream::open_stream()
 	}
 	r = enumerate_(instance_, system_, n, &n, props.data());
 	if (XR_FAILED(r)) {
-		set_status(std::string("enumerate failed: ") + result_name(r), true);
+		set_status(std::string("enumerate failed: ") + result_name(r), true, CameraPhase::Unavailable);
 		return false;
 	}
 	int pick = -1;
@@ -232,7 +252,7 @@ CameraStream::open_stream()
 		}
 	}
 	if (pick < 0) {
-		set_status(std::string("no rectifiable ") + (want == Facing::Front ? "front" : "rear") + " camera", true);
+		set_status(std::string("no rectifiable ") + (want == Facing::Front ? "front" : "rear") + " camera", true, CameraPhase::Unavailable);
 		return false;
 	}
 	const auto &cam = props[pick];
@@ -258,15 +278,30 @@ CameraStream::open_stream()
 	ci.maxFrameRate = 30.0f;
 	r = create_(instance_, &ci, &stream_);
 	if (XR_FAILED(r)) {
-		set_status(std::string("create stream: ") + result_name(r), true);
+		set_status(std::string("create stream: ") + result_name(r), true, CameraPhase::Unavailable);
 		stream_ = XR_NULL_HANDLE;
 		return false;
 	}
-	set_status("waiting for the runtime (consent?)", true);
+	set_status("waiting for camera permission (the runtime's dialog)", true, CameraPhase::WaitingForRuntime);
 	const int64_t t0 = mono_ns();
+	// May block for the consent dialog: keep the render thread off the shared
+	// connection meanwhile (ConnectionGate).
+	if (conn_gate_ != nullptr) {
+		conn_gate_->begin_blocking_call();
+	}
 	r = start_(stream_);
+	XrStereoCameraCalibrationDXR cal = {XR_TYPE_STEREO_CAMERA_CALIBRATION_DXR};
+	cal.output = XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
+	XrResult rcal = XR_ERROR_RUNTIME_FAILURE;
+	if (XR_SUCCEEDED(r)) {
+		rcal = calib_(instance_, cam.cameraId, &cal); // also a consent point (§7.1)
+	}
+	if (conn_gate_ != nullptr) {
+		conn_gate_->end_blocking_call();
+	}
 	if (XR_FAILED(r)) {
-		set_status(std::string("start: ") + result_name(r) + " (" + std::to_string((int)r) + ")", true);
+		set_status(std::string("start: ") + result_name(r) + " (" + std::to_string((int)r) + ")", true,
+		           r == XR_ERROR_STEREO_CAMERA_BUSY_DXR ? CameraPhase::Suspended : CameraPhase::Unavailable);
 		destroy_(stream_);
 		stream_ = XR_NULL_HANDLE;
 		return false;
@@ -275,9 +310,7 @@ CameraStream::open_stream()
 	     want == Facing::Front ? "front" : "rear", (mono_ns() - t0) / 1e6);
 
 	RectifiedCalibration rc;
-	XrStereoCameraCalibrationDXR cal = {XR_TYPE_STEREO_CAMERA_CALIBRATION_DXR};
-	cal.output = XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
-	r = calib_(instance_, cam.cameraId, &cal);
+	r = rcal;
 	if (XR_SUCCEEDED(r)) {
 		rc.valid = true;
 		rc.eye_w = (uint32_t)cal.eye[0].imageExtent.width;
@@ -301,14 +334,14 @@ CameraStream::open_stream()
 	section_fd_ = (int)tr.sectionHandle;
 	wake_fd_ = (int)tr.wakeHandle;
 	if (XR_FAILED(r) || section_fd_ < 0 || tr.sectionSize == 0) {
-		set_status(std::string("stream info: ") + result_name(r), true);
+		set_status(std::string("stream info: ") + result_name(r), true, CameraPhase::Unavailable);
 		close_stream();
 		return false;
 	}
 	map_ = mmap(nullptr, tr.sectionSize, PROT_READ, MAP_SHARED, section_fd_, 0);
 	if (map_ == MAP_FAILED) {
 		map_ = nullptr;
-		set_status("cannot map the frame ring", true);
+		set_status("cannot map the frame ring", true, CameraPhase::Unavailable);
 		close_stream();
 		return false;
 	}
@@ -330,7 +363,7 @@ CameraStream::open_stream()
 		stats_.extent_h = (uint32_t)si.extent.height;
 		latest_.reset();
 	}
-	set_status("waiting for frames", false);
+	set_status("waiting for frames", false, CameraPhase::Suspended);
 	return true;
 }
 
@@ -371,7 +404,8 @@ CameraStream::run()
 			if (stream_ != XR_NULL_HANDLE) {
 				close_stream();
 			}
-			set_status(!permission_ ? "waiting for the CAMERA permission" : "waiting for the session", false);
+			set_status(!permission_ ? "waiting for the CAMERA permission" : "waiting for the session", false,
+			           !permission_ ? CameraPhase::WaitingForPermission : CameraPhase::Starting);
 			sleep_for_ms(200);
 			continue;
 		}
@@ -406,13 +440,13 @@ CameraStream::run()
 		XrStereoCameraFrameDXR fr = {XR_TYPE_STEREO_CAMERA_FRAME_DXR};
 		XrResult r = acquire_(stream_, &fr);
 		if (r == XR_ERROR_STEREO_CAMERA_STREAM_ENDED_DXR) {
-			set_status("stream ended by the runtime; reopening", true);
+			set_status("stream ended by the runtime; reopening", true, CameraPhase::Suspended);
 			close_stream();
 			sleep_for_ms(500);
 			continue;
 		}
 		if (XR_FAILED(r)) {
-			set_status(std::string("acquire: ") + result_name(r), true);
+			set_status(std::string("acquire: ") + result_name(r), true, CameraPhase::Unavailable);
 			close_stream();
 			sleep_for_ms(1000);
 			continue;
@@ -477,6 +511,7 @@ CameraStream::run()
 			stats_.frames++;
 			stats_.streaming = true;
 			stats_.status = "streaming";
+			stats_.phase = CameraPhase::Streaming;
 			window_frames++;
 			latest_ = f;
 		}

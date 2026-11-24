@@ -25,32 +25,14 @@
 
 #pragma once
 
+#include "camera_types.h"
+
 #include <vulkan/vulkan.h>
 
 #include <cstdint>
 #include <memory>
 
 namespace dxrcam {
-
-//! Rectified pinhole model of the pair (XrStereoCameraCalibrationDXR with
-//! output RECTIFIED): one focal length, one cy, a pure +x baseline.
-struct RectifiedCalibration
-{
-	bool valid = false;
-	uint32_t eye_w = 0, eye_h = 0; //!< the image these numbers describe
-	float fx = 0, fy = 0;
-	float cx_left = 0, cx_right = 0, cy = 0;
-	float baseline_mm = 0;
-	uint32_t generation = 0; //!< bumps when the runtime's rectification changed
-};
-
-struct StereoTimestamps
-{
-	uint64_t frame_index = 0;
-	int64_t left_ns = 0;  //!< CLOCK_MONOTONIC; start of exposure when exposure_time
-	int64_t right_ns = 0; //!< same clock; equal to left_ns when the source has one stamp per pair
-	bool exposure_time = false;
-};
 
 enum class PixelKind : uint32_t
 {

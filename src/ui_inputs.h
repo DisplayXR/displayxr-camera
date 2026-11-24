@@ -1,0 +1,114 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  What the viewfinder tells the UI each frame: the host-owned state the
+ *         UI module (camui, PR #4) draws. Every field maps onto a camui::State
+ *         field of the same name (see the table in the PR / below); the debug
+ *         HUD prints the same struct until camui is merged.
+ *
+ *   UiInputs                     camui::State
+ *   camera_name                  camera_name
+ *   capture_text                 capture_text
+ *   viewer_tracked               viewer_tracked
+ *   can_focus                    can_focus
+ *   camera_status                camera_status   (WaitingForPermission -> Paused)
+ *   reticle.{visible,x,y,distance_m,locked,serial}   reticle.*  (x, y: canvas; see below)
+ *   meter.{visible,comfort_far,comfort_near,scene_far,scene_near,screen}  meter.*
+ *   warning.{kind,suggest_m,offer_front_camera}       warning.*
+ *
+ * Reticle x, y are normalised to the CANVAS (the whole surface the picture
+ * fills). camui normalises to its picture rect (the surface left of the rail);
+ * convert with that rect at integration (same pixels, different origin/scale).
+ *
+ * Depth meter: fractions of the bar, 0 = FAR end (top), 1 = NEAR end (bottom),
+ * on the ON-SCREEN disparity d - c (eye widths): 0 at the screen plane, > 0 in
+ * front. The bar spans 1.5x the comfort bounds each way, so the comfort box
+ * sits inside it; the scene's range and the screen tick are placed on it.
+ */
+
+#pragma once
+
+#include "camera_types.h"
+#include "convergence.h"
+#include "view_math.h"
+
+#include <cstdint>
+#include <string>
+
+namespace dxrcam {
+
+enum class UiCameraStatus : uint32_t
+{
+	Live,
+	Paused,               //!< the runtime suspended frames (tracking, lock screen, background)
+	Unavailable,          //!< no camera / an error
+	WaitingForPermission, //!< the app's CAMERA permission, or the runtime's consent dialog
+};
+
+enum class UiWarning : uint32_t
+{
+	None,
+	TooNear, //!< the nearest content sits in front of the comfort bound even at the best convergence
+	TooDeep, //!< the scene's depth range is wider than the comfort zone
+};
+
+struct UiReticle
+{
+	bool visible = false;
+	float x = 0.5f, y = 0.5f; //!< canvas, 0..1
+	float distance_m = 0;     //!< <= 0: none
+	bool locked = false;
+	uint32_t serial = 0;
+};
+
+struct UiMeter
+{
+	bool visible = false;
+	float comfort_far = 0, comfort_near = 1;
+	float scene_far = 0, scene_near = 1;
+	float screen = 0.5f;
+};
+
+struct UiWarningState
+{
+	UiWarning kind = UiWarning::None;
+	float suggest_m = 0;
+	bool offer_front_camera = false;
+};
+
+struct UiInputs
+{
+	std::string camera_name;  //!< "Rear camera" / "Front camera" (the UI's words; no device names)
+	std::string capture_text; //!< "1280 × 720 per eye"
+	bool viewer_tracked = false;
+	bool can_focus = false; //!< no focus control in XR_DXR_stereo_camera v7
+	UiCameraStatus camera_status = UiCameraStatus::Unavailable;
+	UiReticle reticle;
+	UiMeter meter;
+	UiWarningState warning;
+	// Not in camui::State, for the HUD / logs.
+	std::string status_detail;
+	float convergence = 0;
+	bool convergence_valid = false;
+};
+
+struct UiSources
+{
+	CameraStats camera;
+	ConvStatus conv;
+	float applied_convergence = 0;
+	bool convergence_valid = false;
+	bool viewer_tracked = false;
+	ViewParams view;           //!< the frame's view parameters (reticle mapping)
+	uint32_t reticle_serial = 0;
+};
+
+UiInputs
+build_ui_inputs(const UiSources &s);
+
+//! Bar position (0 far .. 1 near) of an on-screen disparity, for the given comfort bounds.
+float
+meter_fraction(float on_screen_d, float front, float behind);
+
+} // namespace dxrcam

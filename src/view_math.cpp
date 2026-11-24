@@ -142,6 +142,15 @@ canvas_to_upright_left(const ViewParams &p, float cx, float cy, float *u, float 
 	*v = cv;
 }
 
+void
+upright_left_to_canvas(const ViewParams &p, float u, float v, float *cx, float *cy)
+{
+	const ViewMapping m = compute_view_mapping(p);
+	const float cu = p.mirror ? 1.0f - u : u;
+	*cx = 0.5f + (cu - 0.5f * p.convergence - 0.5f) / m.visible_u;
+	*cy = 0.5f + (v - 0.5f) / m.visible_v;
+}
+
 bool
 sample_source(const EyeSampling &e, float x, float y, float *s, float *t)
 {

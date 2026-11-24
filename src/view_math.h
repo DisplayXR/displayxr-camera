@@ -85,6 +85,11 @@ compute_view_mapping(const ViewParams &p);
 void
 canvas_to_upright_left(const ViewParams &p, float cx, float cy, float *u, float *v);
 
+//! The inverse of canvas_to_upright_left(): where a point of the upright left
+//! eye (content UV) shows on the canvas (0..1, may fall outside when cropped).
+void
+upright_left_to_canvas(const ViewParams &p, float u, float v, float *cx, float *cy);
+
 //! Sample a mapping at tile UV (x, y): the source-frame UV (s, t) of the WHOLE
 //! side-by-side frame, or false when the point is outside the picture.
 bool

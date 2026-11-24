@@ -40,14 +40,20 @@
 
 #include "camera_stream.h"
 #include "convergence.h"
+#include "debug_hud.h"
 #include "log.h"
 #include "nv12_pair_source.h"
 #include "preview_renderer.h"
+#include "touch.h"
+#include "ui_inputs.h"
 #include "view_math.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -83,8 +89,8 @@ XrInstance g_instance = XR_NULL_HANDLE;
 XrSystemId g_system = XR_NULL_SYSTEM_ID;
 XrSession g_session = XR_NULL_HANDLE;
 XrSessionState g_state = XR_SESSION_STATE_UNKNOWN;
-bool g_running = false;
-bool g_exit = false;
+std::atomic<bool> g_running{false};
+std::atomic<bool> g_exit{false};
 XrSpace g_space = XR_NULL_HANDLE;
 XrViewConfigurationType g_view_config = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
 XrVersion g_vk_version = XR_MAKE_VERSION(1, 1, 0);
@@ -122,6 +128,7 @@ struct Atlas
 	XrSwapchainImageVulkanKHR images[8] = {};
 	uint32_t count = 0;
 	VkFormat format = VK_FORMAT_UNDEFINED;
+	bool mutable_format = false; //!< created with XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT
 };
 Atlas g_atlas;
 
@@ -129,7 +136,30 @@ PreviewRenderer g_renderer;
 CameraStream g_camera;
 Nv12PairSource g_source;
 Convergence g_conv;
-bool g_pipeline_ready = false;
+DebugHud g_hud;
+ConnectionGate g_gate; //!< camera calls that may block vs the frame loop (camera_stream.h)
+std::atomic<bool> g_pipeline_ready{false};
+
+// ---- threads ----
+// android_main only runs the Android looper (lifecycle + input stay responsive);
+// every OpenXR call happens on the render thread (or the camera worker).
+std::thread g_render_thread;
+std::atomic<bool> g_render_quit{false};
+std::mutex g_win_mutex;
+std::condition_variable g_win_cv;
+ANativeWindow *g_pending_window = nullptr;
+uint64_t g_window_seq = 0;     //!< bumped by android_main on INIT/TERM_WINDOW
+uint64_t g_window_applied = 0; //!< the render thread has published up to here
+struct android_app *g_app = nullptr;
+
+// ---- touch: UI thread -> queue -> render thread (UI first, then intents) ----
+std::mutex g_touch_mutex;
+std::deque<TouchEvent> g_touch_queue;
+PictureTapDetector g_taps; //!< stands in for camui until it is merged (touch.h)
+std::atomic<uint32_t> g_reticle_serial{0};
+std::atomic<bool> g_viewer_tracked{false};
+std::mutex g_ui_mutex;
+UiInputs g_ui_inputs; //!< the frame's UI state (HUD text reads it)
 
 std::atomic<bool> g_runtime_unavailable{false};
 std::atomic<ANativeWindow *> g_window{nullptr};
@@ -491,7 +521,10 @@ create_swapchain()
 		ah = std::max(ah, (uint32_t)(g_modes[i].rows * g_modes[i].sy * small));
 	}
 	XrSwapchainCreateInfo ci = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
-	ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT;
+	// MUTABLE_FORMAT: an _SRGB swapchain can then be drawn through a UNORM view
+	// (the UI blends in the encoded space; overlay.h). TRANSFER_SRC: the debug dump.
+	ci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_SRC_BIT |
+	                XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
 	ci.format = g_atlas.format;
 	ci.sampleCount = 1;
 	ci.width = aw;
@@ -500,6 +533,12 @@ create_swapchain()
 	ci.arraySize = 1;
 	ci.mipCount = 1;
 	XrResult r = xrCreateSwapchain(g_session, &ci, &g_atlas.sc);
+	g_atlas.mutable_format = XR_SUCCEEDED(r);
+	if (XR_FAILED(r)) {
+		LOGW("xrCreateSwapchain with MUTABLE_FORMAT -> %d; retrying without (overlay in the picture pass)", (int)r);
+		ci.usageFlags &= ~(XrSwapchainUsageFlags)XR_SWAPCHAIN_USAGE_MUTABLE_FORMAT_BIT;
+		r = xrCreateSwapchain(g_session, &ci, &g_atlas.sc);
+	}
 	if (XR_FAILED(r)) {
 		// The debug dump reads the swapchain back; without TRANSFER_SRC it is simply off.
 		LOGW("xrCreateSwapchain with TRANSFER_SRC -> %d; retrying without (no debug dump)", (int)r);
@@ -520,7 +559,9 @@ create_swapchain()
 	}
 	xrEnumerateSwapchainImages(g_atlas.sc, n, &n, (XrSwapchainImageBaseHeader *)g_atlas.images);
 	g_atlas.count = n;
-	LOGW("swapchain %ux%u format %d, %u images", aw, ah, (int)g_atlas.format, n);
+	LOGW("swapchain %ux%u format %d (%s), MUTABLE_FORMAT %s, %u images", aw, ah, (int)g_atlas.format,
+	     (g_atlas.format == VK_FORMAT_B8G8R8A8_SRGB || g_atlas.format == VK_FORMAT_R8G8B8A8_SRGB) ? "_SRGB" : "UNORM",
+	     g_atlas.mutable_format ? "yes" : "no", n);
 	return true;
 }
 
@@ -715,11 +756,13 @@ maybe_dump(bool *dump_now, std::string *path)
 		}
 		const std::string raw = g_files_dir + "/source_luma_" + std::to_string(l.eye_w * 2) + "x" +
 		                        std::to_string(l.eye_h) + ".y8";
-		FILE *f = std::fopen(raw.c_str(), "wb");
-		if (f != nullptr) {
-			std::fwrite(y.data(), 1, y.size(), f);
-			std::fclose(f);
-		}
+		std::thread([raw, y = std::move(y)]() { // file I/O off the render thread
+			FILE *f = std::fopen(raw.c_str(), "wb");
+			if (f != nullptr) {
+				std::fwrite(y.data(), 1, y.size(), f);
+				std::fclose(f);
+			}
+		}).detach();
 	}
 	const ConvStatus s = g_conv.status();
 	LOGW("dump: conv applied %.4f (valid %d) target %.4f mode %u; near %.4f screen %.4f far %.4f; rot %u",
@@ -727,10 +770,56 @@ maybe_dump(bool *dump_now, std::string *path)
 	     g_upright_rot.load());
 }
 
+// Touch first goes to the UI (today: the picture-tap stand-in, touch.h), then
+// the intents it returns are applied. Render thread.
+void
+apply_touch_and_intents(const WinRect &wr)
+{
+	std::deque<TouchEvent> q;
+	{
+		std::lock_guard<std::mutex> lk(g_touch_mutex);
+		q.swap(g_touch_queue);
+	}
+	const float density = wr.w > 0 ? (float)wr.w / 1280.0f : 2.0f; // px per dp, 1280 dp reference (camui)
+	g_taps.set_viewport((float)(wr.w > 0 ? wr.w : 2560), (float)(wr.h > 0 ? wr.h : 1600), density);
+	for (const TouchEvent &e : q) {
+		g_taps.touch(e);
+	}
+	for (const Intent &it : g_taps.take_intents()) {
+		switch (it.kind) {
+		case IntentKind::TapPicture: {
+			// x, y are normalised to the picture rect; here the picture is the
+			// whole canvas (with camui: convert from ui.picture_rect()).
+			ViewParams vp;
+			{
+				std::lock_guard<std::mutex> lk(g_view_mutex);
+				vp = g_view_params;
+			}
+			float u, v;
+			canvas_to_upright_left(vp, it.x, it.y, &u, &v);
+			LOGW("tap at %.3f,%.3f -> left eye %.3f,%.3f: converge there and track it", it.x, it.y, u, v);
+			g_conv.tap(u, v);
+			g_reticle_serial++;
+			break;
+		}
+		case IntentKind::DoubleTapPicture:
+			LOGW("double tap: automatic convergence");
+			g_conv.automatic();
+			break;
+		case IntentKind::Flip: {
+			const Facing nf = g_camera.stats().facing == Facing::Front ? Facing::Rear : Facing::Front;
+			g_want_front = nf == Facing::Front ? 1 : 0;
+			break;
+		}
+		}
+	}
+}
+
 void
 render_frame()
 {
 	push_geometry();
+	apply_touch_and_intents(window_rect());
 
 	XrFrameState fs = {XR_TYPE_FRAME_STATE};
 	XrFrameWaitInfo wi = {XR_TYPE_FRAME_WAIT_INFO};
@@ -749,8 +838,14 @@ render_frame()
 		XrViewState vs = {XR_TYPE_VIEW_STATE};
 		XrStereoComfortDXR comfort = {XR_TYPE_STEREO_COMFORT_DXR};
 		comfort.zone = XR_STEREO_COMFORT_ZONE_DEFAULT_DXR; // "not filled" marker
+		XrViewEyeTrackingStateDXR eyes = {XR_TYPE_VIEW_EYE_TRACKING_STATE_DXR};
+		void **tail = &vs.next;
 		if (g_has_comfort) {
-			vs.next = &comfort;
+			*tail = &comfort;
+			tail = &comfort.next;
+		}
+		if (g_has_display_info) {
+			*tail = &eyes; // the viewer is tracked: the UI's "2D" chip when not
 		}
 		XrViewLocateInfo li = {XR_TYPE_VIEW_LOCATE_INFO};
 		li.viewConfigurationType = g_view_config;
@@ -764,6 +859,7 @@ render_frame()
 		const Mode &m = active_mode();
 		const uint32_t submit = std::min(m.views, 2u);
 		if (XR_SUCCEEDED(xrLocateViews(g_session, &li, &vs, g_max_views, &located, views)) && located >= submit) {
+			g_viewer_tracked = g_has_display_info && eyes.isTracking == XR_TRUE;
 			// Tile size: the landscape panel x the mode's view scale.
 			const WinRect wr = window_rect();
 			const uint32_t big = std::max(g_panel_w, g_panel_h), small = std::min(g_panel_w, g_panel_h);
@@ -823,15 +919,24 @@ render_frame()
 				update_comfort(comfort, canvas_m, mapping.visible_u);
 			}
 
-			// HUD: top-left of the canvas, one texel per canvas pixel.
-			HudPlacement hp;
+			// The frame's UI state (what camui will get; the debug HUD prints it).
+			{
+				UiSources src;
+				src.camera = cs;
+				src.conv = g_conv.status();
+				src.applied_convergence = vp.convergence;
+				src.convergence_valid = cv;
+				src.viewer_tracked = g_viewer_tracked.load();
+				src.view = vp;
+				src.reticle_serial = g_reticle_serial.load();
+				UiInputs ui = build_ui_inputs(src);
+				std::lock_guard<std::mutex> lk(g_ui_mutex);
+				g_ui_inputs = std::move(ui);
+			}
+
+			// Debug HUD: top-left of the canvas, one texel per canvas pixel.
 			const float cw = wr.w > 0 ? (float)wr.w : (float)big, ch = wr.h > 0 ? (float)wr.h : (float)small;
-			uint32_t hw = 0, hh = 0;
-			g_renderer.hud_size(&hw, &hh);
-			hp.x0 = 40.0f / cw;
-			hp.y0 = 40.0f / ch;
-			hp.x1 = hp.x0 + (float)hw / cw;
-			hp.y1 = hp.y0 + (float)hh / ch;
+			g_hud.set_placement(40.0f / cw, 40.0f / ch, cw, ch);
 
 			bool dump = false;
 			std::string dump_path;
@@ -839,8 +944,7 @@ render_frame()
 
 			if (XR_SUCCEEDED(r)) {
 				g_renderer.render_and_submit(cmd, slot, g_atlas.images[idx].image, g_atlas.w, g_atlas.h, tl,
-				                             have_pair ? &pair : nullptr, mapping, hp,
-				                             dump ? dump_path.c_str() : nullptr);
+				                             have_pair ? &pair : nullptr, mapping, dump ? dump_path.c_str() : nullptr);
 				XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 				r = xrReleaseSwapchainImage(g_atlas.sc, &ri);
 			}
@@ -921,11 +1025,18 @@ bring_up(struct android_app *app)
 	if (!create_swapchain()) {
 		return false;
 	}
-	if (!g_renderer.init(g_vk, g_atlas.format, kFramesInFlight)) {
+	if (!g_renderer.init(g_vk, g_atlas.format, g_atlas.mutable_format, kFramesInFlight)) {
 		LOGE("renderer init failed");
 		return false;
 	}
+	// The overlay hook: the debug HUD today, camui's VkRenderer later (overlay.h).
+	if (g_hud.init(g_vk, g_renderer.overlay_target())) {
+		g_renderer.set_overlay(&g_hud);
+	} else {
+		LOGW("debug HUD init failed: running without it");
+	}
 	g_source.init(g_vk, &g_camera, kFramesInFlight);
+	g_camera.set_connection_gate(&g_gate);
 	if (g_has_camera && g_camera.init(g_instance, g_system, g_camera_spec)) {
 		const int wf = g_want_front.load();
 		const std::string f = sysprop("debug.dxrcam.facing");
@@ -952,8 +1063,12 @@ tear_down()
 	if (g_conv_thread.joinable()) {
 		g_conv_thread.join();
 	}
+	// Known limit: a camera start blocked in the runtime's consent dialog cannot be
+	// interrupted; stop() waits for it (at most the dialog's 60 s).
 	g_camera.stop();
 	g_renderer.wait_idle();
+	g_renderer.set_overlay(nullptr);
+	g_hud.destroy();
 	g_source.destroy();
 	g_renderer.destroy();
 	if (g_atlas.sc != XR_NULL_HANDLE) {
@@ -982,27 +1097,119 @@ tear_down()
 	}
 }
 
+// ============================================================================
+// The render thread: every OpenXR call of the frame loop happens here, so the
+// thread Android watches (android_main, which serves the activity's lifecycle
+// and input) never waits on the runtime.
+// ============================================================================
+
+void
+render_thread_main()
+{
+	if (!init_loader(g_app)) {
+		LOGE("OpenXR loader init failed");
+	}
+	bool waiting_logged = false;
+	while (!g_render_quit) {
+		// Window changes from android_main.
+		ANativeWindow *win = nullptr;
+		uint64_t seq = 0;
+		{
+			std::lock_guard<std::mutex> lk(g_win_mutex);
+			win = g_pending_window;
+			seq = g_window_seq;
+		}
+		const bool window_changed = seq != g_window_applied;
+
+		// A camera call that may block (the consent dialog) owns the connection:
+		// do not touch it, keep the thread alive and say so in the UI state.
+		if (g_instance != XR_NULL_HANDLE && !g_gate.try_enter_frame()) {
+			if (!waiting_logged) {
+				waiting_logged = true;
+				LOGW("frame loop paused: the camera is waiting for the runtime (consent dialog)");
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			continue;
+		}
+		const bool in_gate = g_instance != XR_NULL_HANDLE;
+		if (waiting_logged) {
+			waiting_logged = false;
+			LOGW("frame loop resumed");
+		}
+
+		if (window_changed) {
+			const bool first = g_instance == XR_NULL_HANDLE && win != nullptr;
+			if (first) {
+				g_window = win;
+				if (bring_up(g_app)) {
+					LOGW("bring-up complete");
+				} else {
+					LOGE("bring-up failed");
+				}
+			} else {
+				publish_surface(win);
+			}
+			{
+				std::lock_guard<std::mutex> lk(g_win_mutex);
+				g_window_applied = seq;
+			}
+			g_win_cv.notify_all();
+			if (first) {
+				continue; // the gate was not entered for this pass (no instance before it)
+			}
+		}
+
+		if (g_instance == XR_NULL_HANDLE) {
+			if (in_gate) {
+				g_gate.leave_frame();
+			}
+			std::unique_lock<std::mutex> lk(g_win_mutex);
+			g_win_cv.wait_for(lk, std::chrono::milliseconds(100));
+			continue;
+		}
+		poll_events();
+		if (g_exit) {
+			g_gate.leave_frame();
+			LOGW("session exiting: finishing the activity");
+			ANativeActivity_finish(g_app->activity);
+			break;
+		}
+		const bool have_window = g_window.load() != nullptr;
+		if (have_window && g_running) {
+			render_frame();
+			g_gate.leave_frame();
+		} else {
+			g_gate.leave_frame();
+			std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		}
+	}
+	tear_down();
+}
+
 void
 handle_cmd(struct android_app *app, int32_t cmd)
 {
 	switch (cmd) {
 	case APP_CMD_INIT_WINDOW:
-		publish_surface(app->window);
-		if (g_instance == XR_NULL_HANDLE) {
-			if (bring_up(app)) {
-				LOGW("bring-up complete");
-			} else {
-				LOGE("bring-up failed");
-			}
+	case APP_CMD_TERM_WINDOW: {
+		std::unique_lock<std::mutex> lk(g_win_mutex);
+		g_pending_window = cmd == APP_CMD_INIT_WINDOW ? app->window : nullptr;
+		const uint64_t seq = ++g_window_seq;
+		g_win_cv.notify_all();
+		if (cmd == APP_CMD_TERM_WINDOW) {
+			// The Surface goes away when this returns: give the render thread a
+			// moment to tell the runtime first, but never block the looper long
+			// (if the connection is held by a consent wait, it publishes later;
+			// the runtime holds its own ANativeWindow reference).
+			g_win_cv.wait_for(lk, std::chrono::milliseconds(500), [seq] { return g_window_applied >= seq; });
 		}
 		break;
-	case APP_CMD_TERM_WINDOW: publish_surface(nullptr); break;
-	case APP_CMD_DESTROY: tear_down(); break;
+	}
 	default: break;
 	}
 }
 
-// ---- HUD text ----
+// ---- HUD text: the UI state, printed ----
 std::string
 fmt_d(float d, uint32_t eye_w)
 {
@@ -1011,17 +1218,34 @@ fmt_d(float d, uint32_t eye_w)
 	return b;
 }
 
+const char *
+status_name(UiCameraStatus s)
+{
+	switch (s) {
+	case UiCameraStatus::Live: return "LIVE";
+	case UiCameraStatus::Paused: return "PAUSED";
+	case UiCameraStatus::Unavailable: return "UNAVAILABLE";
+	case UiCameraStatus::WaitingForPermission: return "WAITING FOR CAMERA PERMISSION";
+	}
+	return "?";
+}
+
 std::string
 hud_text()
 {
 	const CameraStats cs = g_camera.stats();
 	const ConvStatus s = g_conv.status();
+	UiInputs ui;
+	{
+		std::lock_guard<std::mutex> lk(g_ui_mutex);
+		ui = g_ui_inputs;
+	}
 	const uint32_t ew = cs.camera.eye_w ? cs.camera.eye_w : 1;
-	char l[6][192];
-	std::snprintf(l[0], sizeof(l[0]), "%s | %s | %s", cs.camera.name.empty() ? "(no camera)" : cs.camera.name.c_str(),
-	              cs.facing == Facing::Front ? "FRONT" : "REAR", cs.status.c_str());
-	std::snprintf(l[1], sizeof(l[1]), "stream %.1f fps (src %.1f) %ux%u | render %.1f fps | turn %u", cs.fps,
-	              cs.source_fps, cs.extent_w, cs.extent_h, g_render_fps.load(), g_upright_rot.load());
+	char l[8][224];
+	std::snprintf(l[0], sizeof(l[0]), "%s | %s | %s | viewer %s", ui.camera_name.c_str(), ui.capture_text.c_str(),
+	              status_name(ui.camera_status), ui.viewer_tracked ? "tracked" : "not tracked (2D)");
+	std::snprintf(l[1], sizeof(l[1]), "%s | stream %.1f fps (src %.1f) | render %.1f fps | turn %u", cs.status.c_str(),
+	              cs.fps, cs.source_fps, g_render_fps.load(), g_upright_rot.load());
 	if (s.measured) {
 		std::snprintf(l[2], sizeof(l[2]), "disparity near %s far %s | %u blocks", fmt_d(s.near_d, ew).c_str(),
 		              fmt_d(s.far_d, ew).c_str(), s.blocks);
@@ -1031,15 +1255,28 @@ hud_text()
 	const char *mode = s.mode == ConvMode::Auto ? "AUTO" : (s.mode == ConvMode::Tap ? "TAP" : "TAP LOST (holding)");
 	std::snprintf(l[3], sizeof(l[3]), "screen plane %s -> target %s%s", fmt_d(s.screen_d, ew).c_str(),
 	              fmt_d(s.target, ew).c_str(), s.clamped ? " (clamped)" : "");
-	std::snprintf(l[4], sizeof(l[4]), "convergence %s %s | cuts %u", g_conv_valid ? fmt_d(g_applied_conv, ew).c_str() : "--",
-	              mode, s.cuts);
+	std::snprintf(l[4], sizeof(l[4]), "convergence %s %s | cuts %u",
+	              ui.convergence_valid ? fmt_d(ui.convergence, ew).c_str() : "--", mode, s.cuts);
 	std::snprintf(l[5], sizeof(l[5]), "comfort front %.2f%% behind %.2f%% (%s) cap %.0f%%", s.comfort_front * 100,
 	              s.comfort_behind > 100 ? 9999.0f : s.comfort_behind * 100,
 	              s.comfort_from_runtime ? "XR_DXR_stereo_comfort" : "fixed", s.cap * 100);
+	if (ui.meter.visible) {
+		std::snprintf(l[6], sizeof(l[6]), "meter (0 far..1 near): comfort %.2f-%.2f scene %.2f-%.2f screen %.2f",
+		              ui.meter.comfort_far, ui.meter.comfort_near, ui.meter.scene_far, ui.meter.scene_near,
+		              ui.meter.screen);
+	} else {
+		std::snprintf(l[6], sizeof(l[6]), "meter hidden (no estimate)");
+	}
+	const char *warn = ui.warning.kind == UiWarning::TooNear ? "TOO NEAR" : (ui.warning.kind == UiWarning::TooDeep ? "TOO DEEP" : "none");
+	std::snprintf(l[7], sizeof(l[7]), "reticle %s %.2f,%.2f %.2f m | warning %s%s", ui.reticle.visible ? "on" : "off",
+	              ui.reticle.x, ui.reticle.y, ui.reticle.distance_m, warn,
+	              ui.warning.kind == UiWarning::TooNear ? (std::string(" (step back to ") +
+	                                                       std::to_string(ui.warning.suggest_m).substr(0, 4) + " m)").c_str()
+	                                                    : "");
 	std::string out;
-	for (int i = 0; i < 6; i++) {
+	for (int i = 0; i < 8; i++) {
 		out += l[i];
-		if (i < 5) {
+		if (i < 7) {
 			out += '\n';
 		}
 	}
@@ -1049,7 +1286,7 @@ hud_text()
 } // namespace
 
 // ============================================================================
-// JNI (MainActivity)
+// JNI (MainActivity). None of these call OpenXR: they only hand values over.
 // ============================================================================
 
 extern "C" JNIEXPORT void JNICALL
@@ -1068,25 +1305,28 @@ Java_com_displayxr_camera_MainActivity_nativeSetWindowRect(
 	g_rect_seq++;
 }
 
+//! Raw touch (MotionEvent actionMasked, pointer id, surface px, uptime ns): queued
+//! for the render thread, where it goes to the UI first.
 extern "C" JNIEXPORT void JNICALL
-Java_com_displayxr_camera_MainActivity_nativeTap(JNIEnv *, jobject, jfloat nx, jfloat ny)
+Java_com_displayxr_camera_MainActivity_nativeTouch(
+    JNIEnv *, jobject, jint action, jint pointer_id, jfloat x, jfloat y, jlong time_ns)
 {
-	ViewParams vp;
-	{
-		std::lock_guard<std::mutex> lk(g_view_mutex);
-		vp = g_view_params;
+	TouchEvent e;
+	switch (action) {
+	case 0: // ACTION_DOWN
+	case 5: e.type = TouchType::Down; break; // ACTION_POINTER_DOWN
+	case 1: // ACTION_UP
+	case 6: e.type = TouchType::Up; break;   // ACTION_POINTER_UP
+	case 2: e.type = TouchType::Move; break;
+	case 3: e.type = TouchType::Cancel; break;
+	default: return;
 	}
-	float u, v;
-	canvas_to_upright_left(vp, nx, ny, &u, &v);
-	LOGW("tap at canvas %.3f,%.3f -> left eye %.3f,%.3f: converge there and track it", nx, ny, u, v);
-	g_conv.tap(u, v);
-}
-
-extern "C" JNIEXPORT void JNICALL
-Java_com_displayxr_camera_MainActivity_nativeDoubleTap(JNIEnv *, jobject)
-{
-	LOGW("double tap: automatic convergence");
-	g_conv.automatic();
+	e.pointer_id = pointer_id;
+	e.x = x;
+	e.y = y;
+	e.t = (double)time_ns / 1e9; // SystemClock.uptimeNanos: CLOCK_MONOTONIC, the render loop's clock
+	std::lock_guard<std::mutex> lk(g_touch_mutex);
+	g_touch_queue.push_back(e);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -1117,7 +1357,7 @@ Java_com_displayxr_camera_MainActivity_nativeSetHudBitmap(JNIEnv *env, jobject, 
 		return;
 	}
 	jbyte *p = env->GetByteArrayElements(rgba, nullptr);
-	g_renderer.set_hud_pixels((const uint8_t *)p, (uint32_t)w, (uint32_t)h);
+	g_hud.set_pixels((const uint8_t *)p, (uint32_t)w, (uint32_t)h);
 	env->ReleaseByteArrayElements(rgba, p, JNI_ABORT);
 }
 
@@ -1137,37 +1377,30 @@ extern "C" void
 android_main(struct android_app *app)
 {
 	LOGW("DisplayXR Camera: android_main");
+	g_app = app;
 	app->onAppCmd = handle_cmd;
 	if (app->activity->externalDataPath != nullptr) {
 		g_files_dir = app->activity->externalDataPath;
 	}
-	if (!init_loader(app)) {
-		LOGE("OpenXR loader init failed");
-	}
+	g_render_quit = false;
+	g_render_thread = std::thread(render_thread_main);
+	// This thread only serves the looper: lifecycle commands and input stay
+	// responsive whatever the runtime is doing.
 	while (true) {
 		int events;
 		struct android_poll_source *source;
-		const int timeout = g_running ? 0 : 250;
-		while (ALooper_pollAll(timeout, nullptr, &events, (void **)&source) >= 0) {
+		while (ALooper_pollAll(-1, nullptr, &events, (void **)&source) >= 0) {
 			if (source != nullptr) {
 				source->process(app, source);
 			}
 			if (app->destroyRequested != 0) {
-				tear_down();
+				g_render_quit = true;
+				g_win_cv.notify_all();
+				if (g_render_thread.joinable()) {
+					g_render_thread.join();
+				}
 				return;
 			}
-		}
-		if (g_instance == XR_NULL_HANDLE) {
-			continue;
-		}
-		poll_events();
-		if (g_exit) {
-			tear_down();
-			ANativeActivity_finish(app->activity);
-			return;
-		}
-		if (app->window != nullptr && g_running) {
-			render_frame();
 		}
 	}
 }
