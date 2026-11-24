@@ -1,0 +1,297 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Thin NativeActivity wrapper for DisplayXR Camera (viewfinder stage). Jobs:
+//   1. The display rotation and the window's on-screen rect, pushed to native
+//      (XR_DXR_android_surface_binding geometry; the frame orientation math).
+//   2. Touch: a single tap converges on the tapped point, a double tap goes
+//      back to automatic convergence (GestureDetector; native does the rest).
+//   3. The CAMERA permission: the runtime only serves frames to an app that
+//      holds it, even though the app never opens a camera.
+//   4. The debug HUD's text is laid out here with the platform's fonts and
+//      handed to native as a small RGBA bitmap, drawn at the screen plane.
+//   5. Full screen, screen kept on.
+// The DisplayXR client library (androidx.startup) wakes the runtime; nothing
+// to call from here.
+
+package com.displayxr.camera
+
+import android.Manifest
+import android.app.AlertDialog
+import android.app.NativeActivity
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Point
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.hardware.display.DisplayManager
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.Choreographer
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+
+class MainActivity : NativeActivity() {
+
+    companion object {
+        private const val TAG = "displayxr_camera"
+        private const val REQUEST_CAMERA = 7
+
+        init {
+            System.loadLibrary("displayxr_camera")
+        }
+    }
+
+    // ---- native (android/src/main/cpp/main.cpp) ----
+    private external fun nativeSetRotation(rotation: Int, naturalPortrait: Boolean)
+    private external fun nativeSetWindowRect(x: Int, y: Int, w: Int, h: Int, panelW: Int, panelH: Int, displayId: Int)
+    private external fun nativeTap(nx: Float, ny: Float)
+    private external fun nativeDoubleTap()
+    private external fun nativeSetCameraPermission(granted: Boolean)
+    private external fun nativeSetFacing(front: Boolean)
+    private external fun nativeHudText(): String?
+    private external fun nativeSetHudBitmap(rgba: ByteArray, w: Int, h: Int)
+    private external fun nativeRuntimeUnavailable(): Boolean
+    private external fun nativeXrReady(): Boolean
+
+    private val locationOnScreen = IntArray(2)
+    private var lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
+    private var pollRunning = false
+    private var lastHud: String? = null
+    private var lastHudMs = 0L
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!pollRunning) return
+            sampleWindowRect()
+            val now = frameTimeNanos / 1_000_000
+            if (now - lastHudMs >= 250) {
+                lastHudMs = now
+                updateHud()
+            }
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    // The window's live on-screen rect (a pure move is reported to nobody else).
+    private fun sampleWindowRect() {
+        val view = window?.decorView ?: return
+        val w = view.width
+        val h = view.height
+        if (w <= 0 || h <= 0) return
+        view.getLocationOnScreen(locationOnScreen)
+        val display = view.display ?: return
+        val real = Point()
+        @Suppress("DEPRECATION")
+        display.getRealSize(real)
+        val next = intArrayOf(locationOnScreen[0], locationOnScreen[1], w, h, real.x, real.y, display.displayId)
+        if (next.contentEquals(lastRect)) return
+        lastRect = next
+        try {
+            nativeSetWindowRect(next[0], next[1], next[2], next[3], next[4], next[5], next[6])
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ---- HUD: text laid out with the platform font, drawn natively at zero disparity ----
+    private val hudPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        typeface = Typeface.MONOSPACE
+        textSize = 26f
+    }
+    private val hudBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(150, 0, 0, 0) }
+
+    private fun updateHud() {
+        val text = try { nativeHudText() } catch (_: Throwable) { null } ?: return
+        if (text == lastHud) return
+        lastHud = text
+        val lines = text.split('\n')
+        val lineH = (hudPaint.fontSpacing).toInt()
+        val w = 760
+        val h = lineH * lines.size + 20
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(bmp)
+        c.drawRoundRect(RectF(0f, 0f, w.toFloat(), h.toFloat()), 14f, 14f, hudBg)
+        var y = 10f - hudPaint.ascent()
+        for (line in lines) {
+            c.drawText(line, 14f, y, hudPaint)
+            y += lineH
+        }
+        val px = IntArray(w * h)
+        bmp.getPixels(px, 0, w, 0, 0, w, h)
+        bmp.recycle()
+        val rgba = ByteArray(w * h * 4)
+        for (i in px.indices) {
+            val p = px[i]
+            rgba[i * 4] = (p shr 16 and 0xff).toByte()
+            rgba[i * 4 + 1] = (p shr 8 and 0xff).toByte()
+            rgba[i * 4 + 2] = (p and 0xff).toByte()
+            rgba[i * 4 + 3] = (p ushr 24).toByte()
+        }
+        try {
+            nativeSetHudBitmap(rgba, w, h)
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ---- touch ----
+    private lateinit var gestures: GestureDetector
+
+    private fun normalized(e: MotionEvent): Pair<Float, Float> {
+        val decor = window?.decorView
+        val w = (decor?.width ?: 0).takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val h = (decor?.height ?: 0).takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        return Pair(e.x / w.toFloat(), e.y / h.toFloat())
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        gestures.onTouchEvent(event)
+        return super.dispatchTouchEvent(event)
+    }
+
+    // ---- rotation ----
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayChanged(displayId: Int) = pushRotation()
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+    }
+
+    private fun pushRotation() {
+        @Suppress("DEPRECATION")
+        val display = windowManager.defaultDisplay
+        val rotation = display.rotation
+        val real = Point()
+        @Suppress("DEPRECATION")
+        display.getRealSize(real)
+        // Natural orientation: the panel's shape at rotation 0.
+        val swapped = rotation == 1 || rotation == 3
+        val naturalPortrait = if (swapped) real.x > real.y else real.y > real.x
+        try {
+            nativeSetRotation(rotation, naturalPortrait)
+        } catch (_: Throwable) {
+        }
+    }
+
+    // ---- permission ----
+    private fun checkCameraPermission() {
+        val granted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        try {
+            nativeSetCameraPermission(granted)
+        } catch (_: Throwable) {
+        }
+        if (!granted) requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_CAMERA) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            Log.w(TAG, "CAMERA permission ${if (granted) "granted" else "refused"}")
+            try {
+                nativeSetCameraPermission(granted)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    // ---- runtime missing ----
+    private fun watchForRuntimeUnavailable() {
+        val handler = Handler(Looper.getMainLooper())
+        handler.postDelayed(object : Runnable {
+            var tries = 0
+            override fun run() {
+                if (isFinishing) return
+                val unavailable = try { nativeRuntimeUnavailable() } catch (_: Throwable) { false }
+                if (unavailable) {
+                    AlertDialog.Builder(this@MainActivity)
+                        .setTitle("DisplayXR not running")
+                        .setMessage("Couldn't reach the DisplayXR runtime. Open the DisplayXR app once, then reopen this app.")
+                        .setCancelable(false)
+                        .setPositiveButton("Close") { _, _ -> finish() }
+                        .show()
+                    return
+                }
+                val ready = try { nativeXrReady() } catch (_: Throwable) { false }
+                if (!ready && tries++ < 15) handler.postDelayed(this, 1000)
+            }
+        }, 2000)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            @Suppress("DEPRECATION")
+            window.setDecorFitsSystemWindows(false)
+        }
+        gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                val (x, y) = normalized(e)
+                try { nativeTap(x, y) } catch (_: Throwable) {}
+                return true
+            }
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                try { nativeDoubleTap() } catch (_: Throwable) {}
+                return true
+            }
+        })
+        // Debug: `adb shell am start -n com.displayxr.camera/.MainActivity --es facing front`.
+        intent?.getStringExtra("facing")?.let { f ->
+            try { nativeSetFacing(f == "front") } catch (_: Throwable) {}
+        }
+        pushRotation()
+        (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, null)
+        checkCameraPermission()
+        watchForRuntimeUnavailable()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let {
+                it.hide(WindowInsets.Type.systemBars())
+                it.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        pushRotation()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        pushRotation()
+        if (!pollRunning) {
+            lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
+            lastHud = null
+            pollRunning = true
+            Choreographer.getInstance().postFrameCallback(frameCallback)
+        }
+    }
+
+    override fun onPause() {
+        pollRunning = false
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        try {
+            (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
+        } catch (_: Throwable) {
+        }
+        super.onDestroy()
+    }
+}

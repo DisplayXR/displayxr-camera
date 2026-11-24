@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Copyright 2026, The DisplayXR Project and its contributors
+    SPDX-License-Identifier: Apache-2.0
+
+    DisplayXR Camera. A vendor-neutral OpenXR client: it presents woven 3D
+    through the installed DisplayXR runtime and reads the stereo camera
+    through XR_DXR_stereo_camera. It never opens a camera itself; the runtime
+    does, so eye tracking keeps working on the front pair.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Android 11+ package visibility: the Khronos loader's broker lookup and
+         the IPC bind to the runtime need these (runtime#510). -->
+    <queries>
+        <intent>
+            <action android:name="org.khronos.openxr.OpenXRRuntimeService" />
+        </intent>
+        <provider
+            android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker"
+            tools:replace="android:authorities" />
+        <package android:name="org.freedesktop.monado.openxr_runtime.out_of_process" />
+        <package android:name="org.freedesktop.monado.openxr_runtime.in_process" />
+        <intent>
+            <action android:name="org.freedesktop.monado.ipc.CONNECT" />
+        </intent>
+    </queries>
+
+    <!-- The runtime checks that the APP holds CAMERA before it hands it frames
+         (XR_DXR_stereo_camera §7.1.2 row 4), although the app opens nothing. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="DisplayXR Camera">
+
+        <!--
+            ONE OpenXR instance does both jobs: it creates the session that
+            presents the woven viewfinder AND it reads the camera. That needs the
+            SERVICE path: an in-process instance enumerates zero cameras
+            (XR_DXR_stereo_camera §2), and a CAMERA_CONSUMER-only instance may
+            not create a session (§2a). This per-app switch routes the hybrid
+            runtime's instance to the service (runtime target.c, #1031), where
+            the connection is an ordinary APP-class client that may do both, and
+            where a front camera's "live weave from the same app" rule (§7.2) is
+            met by this same connection's visible session.
+        -->
+        <meta-data
+            android:name="com.displayxr.force_ipc"
+            android:value="true" />
+
+        <!-- XR_DXR_android_surface_binding: the weave phase is anchored at the
+             window's on-screen origin; an OEM sandboxing view bounds would make
+             getLocationOnScreen return (0,0) silently. -->
+        <property
+            android:name="android.window.PROPERTY_COMPAT_ALLOW_SANDBOXING_VIEW_BOUNDS_APIS"
+            android:value="false" />
+
+        <!--
+            Landscape first: the activity asks for landscape (either way up).
+            This is the app's own orientation request, not a device rotation
+            setting; nothing here writes system settings.
+        -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize|density|uiMode"
+            android:resizeableActivity="true"
+            android:launchMode="singleTask">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="displayxr_camera" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

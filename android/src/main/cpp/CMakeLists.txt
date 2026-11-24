@@ -1,0 +1,75 @@
+# Copyright 2026, The DisplayXR Project and its contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Native build of DisplayXR Camera (Android). The shared C++ lives in the repo's
+# src/, the shaders in shaders/, the pinned vendored code in third_party/; this
+# file names every source individually (no globs: a missing file must fail here).
+
+cmake_minimum_required(VERSION 3.22.1)
+project(displayxr_camera C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+
+# ── Shaders -> SPIR-V headers (<name>.<stage>.h, array <name>_<stage>_data) ──
+find_program(GLSLANG glslangValidator)
+if(NOT GLSLANG)
+    message(FATAL_ERROR "glslangValidator is required (the Vulkan SDK or `brew install glslang`)")
+endif()
+set(SHADER_HEADERS "")
+foreach(S fullscreen.vert preview.frag hud.vert hud.frag)
+    string(REPLACE "." "_" VN "${S}")
+    set(HDR "${CMAKE_CURRENT_BINARY_DIR}/${S}.h")
+    add_custom_command(
+        OUTPUT ${HDR}
+        COMMAND ${GLSLANG} -V --target-env vulkan1.1 ${REPO_ROOT}/shaders/${S} --vn ${VN}_data -o ${HDR}
+        DEPENDS ${REPO_ROOT}/shaders/${S}
+        COMMENT "SPIR-V: ${S}")
+    list(APPEND SHADER_HEADERS ${HDR})
+endforeach()
+
+# ── NativeActivity glue (NDK) ──
+add_library(native_app_glue STATIC ${ANDROID_NDK}/sources/android/native_app_glue/android_native_app_glue.c)
+target_include_directories(native_app_glue PUBLIC ${ANDROID_NDK}/sources/android/native_app_glue)
+
+# ── The runtime's convergence rule, verbatim (third_party/dxr_autoconv/VENDOR.md) ──
+add_library(dxr_autoconv STATIC
+    ${REPO_ROOT}/third_party/dxr_autoconv/util/u_stereo_auto.c
+    ${REPO_ROOT}/third_party/dxr_autoconv/util/u_lift_autoconv.c)
+target_include_directories(dxr_autoconv PUBLIC ${REPO_ROOT}/third_party/dxr_autoconv)
+target_link_libraries(dxr_autoconv PUBLIC m)
+
+find_package(OpenXR REQUIRED CONFIG)
+
+add_library(displayxr_camera SHARED
+    main.cpp
+    ${REPO_ROOT}/src/camera_stream.cpp
+    ${REPO_ROOT}/src/convergence.cpp
+    ${REPO_ROOT}/src/nv12_pair_source.cpp
+    ${REPO_ROOT}/src/preview_renderer.cpp
+    ${REPO_ROOT}/src/view_math.cpp
+    ${REPO_ROOT}/src/vk_util.cpp
+    ${SHADER_HEADERS})
+
+# The pinned extension headers FIRST, so they (and their openxr.h, 1.1.63) win
+# over the loader AAR's copy.
+target_include_directories(displayxr_camera BEFORE PRIVATE ${REPO_ROOT}/third_party/displayxr-openxr)
+target_include_directories(displayxr_camera PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_BINARY_DIR}
+    ${REPO_ROOT}/src
+    ${REPO_ROOT}/third_party/stb)
+
+set_target_properties(displayxr_camera PROPERTIES LINK_FLAGS "-u ANativeActivity_onCreate")
+target_compile_options(displayxr_camera PRIVATE -Wall -Wno-unused-function)
+
+target_link_libraries(displayxr_camera
+    native_app_glue
+    dxr_autoconv
+    OpenXR::openxr_loader
+    vulkan
+    android
+    log)

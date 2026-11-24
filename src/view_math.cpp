@@ -1,0 +1,158 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  Viewfinder geometry, see view_math.h.
+ */
+
+#include "view_math.h"
+
+namespace dxrcam {
+
+namespace {
+
+//! An affine form f(x, y) = cx*x + cy*y + c0.
+struct Lin
+{
+	float cx, cy, c0;
+};
+
+Lin
+lin(float cx, float cy, float c0)
+{
+	return Lin{cx, cy, c0};
+}
+
+Lin
+one_minus(const Lin &l)
+{
+	return Lin{-l.cx, -l.cy, 1.0f - l.c0};
+}
+
+uint32_t
+norm_deg(int32_t d)
+{
+	d %= 360;
+	if (d < 0) {
+		d += 360;
+	}
+	// Snap to the nearest quarter turn: the field is 0/90/180/270 by contract.
+	return (uint32_t)(((d + 45) / 90) % 4) * 90u;
+}
+
+} // namespace
+
+uint32_t
+upright_rotation(int32_t frame_orientation_deg, uint32_t display_rotation, Facing facing, bool natural_portrait)
+{
+	int32_t s = frame_orientation_deg;
+	if (s < 0) {
+		// Unknown: a landscape SBS frame on a portrait-natural device is turned
+		// a quarter (rear 90, front 270: the common sensor mountings).
+		s = natural_portrait ? (facing == Facing::Front ? 270 : 90) : 0;
+	}
+	const int32_t r = (int32_t)(display_rotation & 3u) * 90;
+	// Android Camera2: rear (S - R), front (S + R), R = the display rotation.
+	return norm_deg(facing == Facing::Front ? s + r : s - r);
+}
+
+ViewMapping
+compute_view_mapping(const ViewParams &p)
+{
+	ViewMapping m = {};
+	const bool quarter = p.rotation_cw == 90 || p.rotation_cw == 270;
+	m.stereo = !quarter;
+	m.upright_w = (float)(quarter ? p.eye_h : p.eye_w);
+	m.upright_h = (float)(quarter ? p.eye_w : p.eye_h);
+	const float content_aspect = (m.upright_h > 0.0f) ? m.upright_w / m.upright_h : 1.0f;
+	const float canvas = p.canvas_aspect > 0.0f ? p.canvas_aspect : content_aspect;
+	// Fill + centre crop: the picture covers the canvas, the excess is cut evenly.
+	if (content_aspect > canvas) {
+		m.visible_u = canvas / content_aspect;
+		m.visible_v = 1.0f;
+	} else {
+		m.visible_u = 1.0f;
+		m.visible_v = content_aspect / canvas;
+	}
+
+	for (uint32_t e = 0; e < 2; e++) {
+		// 1. Tile -> displayed content (fill + crop), then the convergence shift:
+		//    the displayed LEFT view moves by -c/2, i.e. it shows content from
+		//    u + c/2; the right view the opposite.
+		const float shift = (e == 0 ? 0.5f : -0.5f) * p.convergence;
+		Lin u = lin(m.visible_u, 0.0f, 0.5f - 0.5f * m.visible_u + shift);
+		const Lin v = lin(0.0f, m.visible_v, 0.5f - 0.5f * m.visible_v);
+
+		// 2. Displayed eye -> upright eye. A mirror flips the picture AND swaps
+		//    the eyes (each lens is now seen by the other eye).
+		uint32_t upright_eye = e;
+		if (p.mirror) {
+			u = one_minus(u);
+			upright_eye = 1u - e;
+		}
+
+		// 3. Upright eye -> source half (the turn applied to the whole frame).
+		Lin s, t;
+		uint32_t half = upright_eye;
+		switch (p.rotation_cw) {
+		case 180:
+			half = 1u - upright_eye;
+			s = one_minus(u);
+			t = one_minus(v);
+			break;
+		case 90: // source (s, t) -> upright (1 - t, s)
+			half = 0;
+			s = v;
+			t = one_minus(u);
+			break;
+		case 270: // source (s, t) -> upright (t, 1 - s)
+			half = 0;
+			s = one_minus(v);
+			t = u;
+			break;
+		default:
+			s = u;
+			t = v;
+			break;
+		}
+		EyeSampling &out = m.eye[e];
+		out.a[0] = s.cx;
+		out.a[1] = s.cy;
+		out.a[2] = s.c0;
+		out.a[3] = t.cx;
+		out.a[4] = t.cy;
+		out.a[5] = t.c0;
+		out.source_half = half;
+	}
+	return m;
+}
+
+void
+canvas_to_upright_left(const ViewParams &p, float cx, float cy, float *u, float *v)
+{
+	const ViewMapping m = compute_view_mapping(p);
+	float cu = 0.5f + (cx - 0.5f) * m.visible_u + 0.5f * p.convergence;
+	const float cv = 0.5f + (cy - 0.5f) * m.visible_v;
+	if (p.mirror) {
+		// The displayed left eye is the mirrored right lens; the scene point is
+		// at about the same place in the left lens (off by its own disparity).
+		cu = 1.0f - cu;
+	}
+	*u = cu;
+	*v = cv;
+}
+
+bool
+sample_source(const EyeSampling &e, float x, float y, float *s, float *t)
+{
+	const float hs = e.a[0] * x + e.a[1] * y + e.a[2];
+	const float ht = e.a[3] * x + e.a[4] * y + e.a[5];
+	if (hs < 0.0f || hs > 1.0f || ht < 0.0f || ht > 1.0f) {
+		return false;
+	}
+	*s = 0.5f * ((float)e.source_half + hs);
+	*t = ht;
+	return true;
+}
+
+} // namespace dxrcam

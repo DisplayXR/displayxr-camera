@@ -1,0 +1,213 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+//
+// DisplayXR Camera, Android. A vendor-neutral OpenXR client (Vulkan,
+// NativeActivity) that reads the stereo camera through XR_DXR_stereo_camera and
+// presents woven 3D through the runtime. It never opens a camera itself.
+// Skeleton adapted from displayxr-demo-mediaplayer/android.
+
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+// ***
+// Git-derived APK version stamps — the scheme of displayxr-demo-mediaplayer#60
+// and the runtime (runtime#1379 / #1384), kept verbatim:
+//
+//     versionCode = major * 100_000_000 + minor * 1_000_000 + patch * 10_000 + commits
+//     versionName = `git describe --tags --dirty --match 'v[0-9]*'`
+//
+// from `git describe --tags --long --match 'v[0-9]*'`. Lightweight tags count
+// (--tags); a shallow or tagless CLONE fails the build loudly, never guesses
+// (runtime#1226).
+//
+// One addition for this repo: it has NO release tag yet. A complete clone whose
+// history carries no v* tag at all is version 0.0.0 + the commit count, i.e.
+// exactly what `git describe` would print with a v0.0.0 tag on the root commit.
+// That is deterministic and monotonic, and it stops applying at the first real
+// tag. A SHALLOW clone still fails (its count would be wrong).
+// ***
+def ANDROID_VERSION_CODE_MAX = 2147483647
+def gitDescribeLongPattern = ~/v(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)-(?<commits>\d+)-g(?<hash>[0-9a-f]+)/
+
+def gitOrDie = { List<String> args, String what, boolean allowFail = false ->
+    def stdout = new ByteArrayOutputStream()
+    def stderr = new ByteArrayOutputStream()
+    def result
+    try {
+        result = exec {
+            commandLine args
+            standardOutput = stdout
+            errorOutput = stderr
+            ignoreExitValue = true
+            workingDir rootDir
+        }
+    } catch (Exception e) {
+        throw new GradleException("android: cannot determine ${what} -- failed to run `${args.join(' ')}`: ${e.message}")
+    }
+    def out = stdout.toString().trim()
+    if (result.exitValue != 0 || out.isEmpty()) {
+        if (allowFail) return null
+        throw new GradleException(
+            "android: cannot determine ${what} -- `${args.join(' ')}` exited ${result.exitValue}: " +
+            "${stderr.toString().trim()}\nRun `git fetch --tags` (CI: fetch-depth: 0 + fetch-tags: true). " +
+            "Refusing to build an APK with a missing/guessed versionCode.")
+    }
+    return out
+}
+
+// The pre-release case: no v* tag anywhere in a complete clone.
+def preReleaseDescribe = { ->
+    def tags = gitOrDie(['git', 'tag', '-l', 'v[0-9]*'], 'the release tags', true)
+    if (tags != null) return null
+    if (gitOrDie(['git', 'rev-parse', '--is-shallow-repository'], 'the clone depth') != 'false') {
+        throw new GradleException("android: a shallow clone with no v* tag cannot be versioned; fetch the full history.")
+    }
+    def count = gitOrDie(['git', 'rev-list', '--count', 'HEAD'], 'the commit count')
+    def sha = gitOrDie(['git', 'rev-parse', '--short=8', 'HEAD'], 'the commit')
+    def dirty = gitOrDie(['git', 'status', '--porcelain', '--untracked-files=no'], 'the tree state', true) != null
+    return [long: "v0.0.0-${count}-g${sha}", name: "v0.0.0-${count}-g${sha}" + (dirty ? '-dirty' : '')]
+}
+
+def getVersionCode = { ->
+    def pre = preReleaseDescribe()
+    def longOutput = pre != null ? pre.long : gitOrDie(
+        ['git', 'describe', '--tags', '--long', '--match', 'v[0-9]*'], 'the Android versionCode')
+    def matcher = longOutput =~ gitDescribeLongPattern
+    if (!matcher.matches()) {
+        throw new GradleException("android: '${longOutput}' is not vMAJOR.MINOR.PATCH-<commits>-g<sha>.")
+    }
+    int major = Integer.parseInt(matcher.group('major'))
+    int minor = Integer.parseInt(matcher.group('minor'))
+    int patch = Integer.parseInt(matcher.group('patch'))
+    int commits = Integer.parseInt(matcher.group('commits'))
+    if (minor > 99 || patch > 99 || commits > 9999 || major > 20) {
+        throw new GradleException("android: version ${major}.${minor}.${patch}+${commits} does not fit the versionCode encoding.")
+    }
+    long code = (long) major * 100000000L + (long) minor * 1000000L + (long) patch * 10000L + (long) commits
+    if (code > ANDROID_VERSION_CODE_MAX || code < 1) {
+        throw new GradleException("android: computed versionCode ${code} is out of range for ${longOutput}.")
+    }
+    return (int) code
+}
+
+def getVersionString = { ->
+    def pre = preReleaseDescribe()
+    return pre != null ? pre.name : gitOrDie(['git', 'describe', '--tags', '--dirty', '--match', 'v[0-9]*'], 'the Android versionName')
+}
+
+android {
+    namespace 'com.displayxr.camera'
+    compileSdk project.sharedCompileSdk
+    buildToolsVersion = buildToolsVersion
+    ndkVersion "${ndk_version}"
+
+    // prefab: libopenxr_loader.so + headers from the Khronos loader AAR.
+    buildFeatures {
+        prefab true
+    }
+
+    defaultConfig {
+        applicationId 'com.displayxr.camera'
+        minSdkVersion project.sharedMinSdk
+        targetSdkVersion project.sharedTargetSdk
+        versionCode getVersionCode()
+        versionName getVersionString()
+
+        externalNativeBuild {
+            cmake {
+                arguments "-DANDROID_PLATFORM=${project.sharedMinSdk}",
+                    "-DANDROID_STL=c++_shared",
+                    "-DANDROID_ARM_NEON=TRUE"
+            }
+        }
+        //noinspection ChromeOsAbiSupport
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    signingConfigs {
+        release {
+            def ksFile = System.getenv("ANDROID_KEYSTORE_FILE")
+            if (ksFile != null) {
+                storeFile file(ksFile)
+                storePassword System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+            debuggable true
+            jniDebuggable true
+        }
+        release {
+            minifyEnabled false
+            if (System.getenv("ANDROID_KEYSTORE_FILE") != null) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+            version "${cmake_version}"
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = JavaVersion.VERSION_17
+    }
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DisplayXR client wake library (an AAR published with every runtime release).
+// On OEM builds that block "related start" of another package's components the
+// Khronos loader cannot reach the runtime until it has been started once; the
+// library starts the runtime's no-display WakeActivity through androidx.startup
+// (runtime#1453 / #1454). Its MANIFEST is load-bearing (<queries> + the startup
+// provider), which is why it is an AAR and not a source copy.
+//
+// Resolution: -PdxrClientAar=<path> / DXR_CLIENT_AAR=<path>, else
+// android/libs/DisplayXR-Client-*.aar fetched by ./android/fetch-client-aar.sh
+// from the pinned runtime release below. No network access at configure time.
+// ---------------------------------------------------------------------------
+ext.dxrClientRuntimeTag = 'v2.70.5'
+
+def resolveDxrClientAar = {
+    def explicit = project.findProperty('dxrClientAar') ?: System.getenv('DXR_CLIENT_AAR')
+    if (explicit) {
+        def f = file(explicit)
+        if (!f.exists()) throw new GradleException("DXR_CLIENT_AAR points at a missing file: $f")
+        return f
+    }
+    def libs = file('libs')
+    def found = libs.exists() ? libs.listFiles({ d, n -> n.startsWith('DisplayXR-Client-') && n.endsWith('.aar') } as FilenameFilter) : null
+    if (found != null && found.length > 0) return found.sort { it.name }.last()
+    throw new GradleException(
+        "DisplayXR client wake library not found.\n" +
+        "  Fetch the pinned release asset:  ./android/fetch-client-aar.sh")
+}
+
+dependencies {
+    implementation files(resolveDxrClientAar())
+    // An AAR through files() carries no POM: androidx.startup (which runs the
+    // library's initializer) must be declared here or the wake silently never happens.
+    implementation 'androidx.startup:startup-runtime:1.1.1'
+    implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion"
+    // Khronos OpenXR loader, same revision as third_party/displayxr-openxr (1.1.63).
+    implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.63'
+}
