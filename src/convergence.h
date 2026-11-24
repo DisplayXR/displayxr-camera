@@ -124,6 +124,17 @@ public:
 	held() const;
 
 	/*!
+	 * Manual focus: the screen plane follows the focus distance. While on,
+	 * value() eases (first order, 95 % in 0.15 s) to @p c (file sign, eye
+	 * widths) instead of the rule's value; the rule keeps measuring. A Hold
+	 * still wins. Turning it off ramps back to the rule's value like a cut.
+	 */
+	void
+	set_manual(bool on, float c = 0.0f);
+	bool
+	manual() const;
+
+	/*!
 	 * One probe on the two upright eyes' grids (U_STEREO_AUTO_CELLS floats,
 	 * luma 0..255), taken at @p now_ns (any monotonic clock, the same one
 	 * value() gets).
@@ -164,6 +175,10 @@ private:
 	float held_value_ = 0.0f;
 	float last_value_ = 0.0f; //!< the last filtered value (what Hold freezes)
 	bool last_have_ = false;
+	bool manual_ = false;     //!< manual focus: the plane follows manual_target_
+	float manual_target_ = 0.0f;
+	float manual_x_ = 0.0f;   //!< the eased value shown
+	uint64_t manual_t_ = 0;
 };
 
 //! Map a convergence to the filter's 0..1 and back.

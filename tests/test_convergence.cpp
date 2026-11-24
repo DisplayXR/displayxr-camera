@@ -273,6 +273,26 @@ main()
 		CHECK(!c.held());
 	}
 
+	std::printf("manual focus: the plane eases to the focus distance's disparity, the rule keeps measuring\n");
+	{
+		grids(y, false, gl, gr);
+		Convergence c;
+		c.set_comfort(1.0f, 1.0f, false);
+		const float v0 = run(c, gl, gr, 4);
+		c.set_manual(true, 0.05f);
+		CHECK(c.manual());
+		const float v1 = run(c, gl, gr, 3); // 0.3 s
+		CHECK_NEAR(v1, 0.05, 1e-3);
+		CHECK(c.status().probes >= 7); // still measuring
+		c.set_manual(false);
+		CHECK(!c.manual());
+		const float v2 = run(c, gl, gr, 30); // back to the rule, ramped
+		CHECK_NEAR(v2, v0, 0.002);
+		c.set_manual(true, 0.08f);
+		c.reset();
+		CHECK(!c.manual());
+	}
+
 	std::printf("unit mapping round-trips\n");
 	CHECK_NEAR(unit_to_conv(conv_to_unit(0.123f)), 0.123, 1e-6);
 

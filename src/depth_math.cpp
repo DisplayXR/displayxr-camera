@@ -1,0 +1,133 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  Metric depth helpers, see depth_math.h.
+ */
+
+#include "depth_math.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace dxrcam {
+
+namespace {
+
+//! f * B in pixel-metres over the eye width: d = D * k_fb.
+float
+fb_over_w(const RectifiedCalibration &c)
+{
+	if (!c.valid || c.eye_w == 0 || !(c.fx > 0) || !(c.baseline_mm > 0)) {
+		return 0;
+	}
+	return c.fx * (c.baseline_mm / 1000.0f) / (float)c.eye_w;
+}
+
+} // namespace
+
+float
+dioptres_from_disparity(float d, const RectifiedCalibration &c)
+{
+	const float k = fb_over_w(c);
+	return (k > 0 && d > 0) ? d / k : 0.0f;
+}
+
+float
+disparity_from_dioptres(float dioptres, const RectifiedCalibration &c)
+{
+	return std::max(0.0f, dioptres) * fb_over_w(c);
+}
+
+float
+metres_from_dioptres(float dioptres)
+{
+	return dioptres > 0 ? 1.0f / dioptres : INFINITY;
+}
+
+float
+dioptres_from_metres(float m)
+{
+	return (m > 0 && std::isfinite(m)) ? 1.0f / m : 0.0f;
+}
+
+float
+step_back_distance_m(float near_d, float far_d, float c, float front, float behind, const RectifiedCalibration &k)
+{
+	const float c_max = (behind > 0 && behind < 1.0f) ? std::max(c, far_d + behind) : c;
+	const float d_ok = c_max + front;
+	const float dio = dioptres_from_disparity(d_ok, k);
+	(void)near_d;
+	return dio > 0 ? 1.0f / dio : 0.0f;
+}
+
+FormatCalibration
+format_calibration(const RectifiedCalibration &c)
+{
+	FormatCalibration f;
+	if (!c.valid || c.eye_w == 0 || c.eye_h == 0) {
+		return f;
+	}
+	f.focal_frac = c.fx / (float)c.eye_w;
+	f.focal_y_frac = c.fy / (float)c.eye_w;
+	f.cx_frac = (c.cx_left + 0.5f) / (float)c.eye_w;
+	f.cy_frac = (c.cy + 0.5f) / (float)c.eye_h;
+	f.baseline_mm = c.baseline_mm;
+	return f;
+}
+
+std::string
+format_exposure(int64_t ns, uint32_t iso)
+{
+	std::string e;
+	if (ns > 0) {
+		char b[32];
+		const double s = (double)ns / 1e9;
+		if (s >= 0.5) {
+			std::snprintf(b, sizeof(b), "%.1f s", s);
+		} else {
+			// Shutter-speed style: 1/N s, N rounded to two significant figures
+			// above 100 (1/120, 1/1000), to the unit below (1/30 for 33.25 ms).
+			double n = 1.0 / s;
+			if (n >= 100) {
+				const double p = std::pow(10.0, std::floor(std::log10(n)) - 1);
+				n = std::round(n / p) * p;
+			} else {
+				n = std::round(n);
+			}
+			std::snprintf(b, sizeof(b), "1/%.0f s", n);
+		}
+		e = b;
+	}
+	if (iso > 0) {
+		char b[24];
+		std::snprintf(b, sizeof(b), "ISO %u", iso);
+		e += (e.empty() ? "" : " \xC2\xB7 ") + std::string(b);
+	}
+	return e;
+}
+
+float
+gradient_energy(const uint8_t *p, uint32_t pitch, uint32_t pw, uint32_t ph, int x0, int y0, int w, int h)
+{
+	if (p == nullptr || pw < 2 || ph < 2) {
+		return 0;
+	}
+	const int xa = std::max(0, x0), ya = std::max(0, y0);
+	const int xb = std::min((int)pw - 1, x0 + w), yb = std::min((int)ph - 1, y0 + h);
+	if (xb <= xa || yb <= ya) {
+		return 0;
+	}
+	double sum = 0;
+	for (int y = ya; y < yb; y++) {
+		const uint8_t *r = p + (size_t)y * pitch, *rn = r + pitch;
+		for (int x = xa; x < xb; x++) {
+			const int gx = (int)r[x + 1] - (int)r[x], gy = (int)rn[x] - (int)r[x];
+			sum += (double)(gx * gx + gy * gy);
+		}
+	}
+	return (float)(sum / ((double)(xb - xa) * (yb - ya)));
+}
+
+} // namespace dxrcam
