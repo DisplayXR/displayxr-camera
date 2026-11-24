@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 
 namespace dxrcam {
@@ -54,6 +55,25 @@ local_of(const WallTime &t)
 	l.mi = (unsigned)(rem % 3600 / 60);
 	l.s = (unsigned)(rem % 60);
 	return l;
+}
+
+// A float as the double its shortest decimal spells (0.012f -> 0.012, not
+// 0.012000000104308128): the file then carries the value the app had.
+double
+from_float(float f)
+{
+	if (!std::isfinite(f)) {
+		return f;
+	}
+	char b[32];
+	for (int p = 6; p <= 9; p++) {
+		std::snprintf(b, sizeof(b), "%.*g", p, (double)f);
+		const double d = std::strtod(b, nullptr);
+		if ((float)d == f) {
+			return d;
+		}
+	}
+	return f;
 }
 
 bool
@@ -189,7 +209,7 @@ stereo_meta_of(const CaptureFacts &f)
 	s.rectified = true;
 	s.alignment = "parallel";
 	if (f.conv.valid && std::isfinite(f.conv.c)) {
-		s.convergence = f.conv.c;
+		s.convergence = from_float(f.conv.c);
 		static const char *kSrc[] = {"auto", "tap", "manual"};
 		s.convergenceSource = kSrc[std::min<uint8_t>(f.conv.source, 2)];
 		double mm;
@@ -198,8 +218,8 @@ stereo_meta_of(const CaptureFacts &f)
 		}
 	}
 	if (f.conv.range_valid && std::isfinite(f.conv.near_d) && std::isfinite(f.conv.far_d)) {
-		s.disparityNear = f.conv.near_d;
-		s.disparityFar = f.conv.far_d;
+		s.disparityNear = from_float(f.conv.near_d);
+		s.disparityFar = from_float(f.conv.far_d);
 	}
 	if (finite_pos(f.baseline_mm)) {
 		s.baselineMm = f.baseline_mm;

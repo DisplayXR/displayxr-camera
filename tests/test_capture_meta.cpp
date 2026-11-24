@@ -110,7 +110,8 @@ test_meta()
 	CaptureFacts f = facts(&rect, &raw);
 	dxrmedia::StereoMeta s = stereo_meta_of(f);
 	CHECK(s.eyeWidth == 64 && s.eyeHeight == 48);
-	CHECK(s.convergence && std::fabs(*s.convergence - 0.02) < 1e-7);
+	CHECK(s.convergence && *s.convergence == 0.02); // the float's shortest decimal, not 0.0199999995529651
+	CHECK(s.disparityNear && *s.disparityNear == 0.035);
 	CHECK(s.convergenceSource == "tap");
 	// Z = f/W * B / c
 	CHECK(s.convergenceDistanceMm && std::fabs(*s.convergenceDistanceMm - rect.f / 1920.0 * rect.baseline_mm / 0.02) < 1e-3);
