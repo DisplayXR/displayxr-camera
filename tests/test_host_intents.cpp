@@ -77,8 +77,23 @@ main()
 		                                intent(camui::IntentKind::SetMode, 1), intent(camui::IntentKind::Shutter)},
 		                               vp, pic, &host);
 		CHECK(host.pro_open && host.grid && !host.depth_guide && host.mode == camui::Mode::Video);
-		CHECK(c.card_action);
+		CHECK(c.card_action && c.shutter);
 		CHECK(c.log.size() == 6);
+	}
+	std::printf("capture: shutter, pause, review; no mode switch while recording\n");
+	{
+		HostUiState h;
+		h.mode = camui::Mode::Video;
+		h.rec = camui::RecState::Recording;
+		HostCommands c = apply_intents({intent(camui::IntentKind::SetMode, 0), intent(camui::IntentKind::PauseResume),
+		                                intent(camui::IntentKind::OpenReview), intent(camui::IntentKind::Shutter),
+		                                intent(camui::IntentKind::PhotoWhileRecording)},
+		                               vp, pic, &h);
+		CHECK(h.mode == camui::Mode::Video);
+		CHECK(c.pause_resume && c.open_review && c.shutter);
+		h.rec = camui::RecState::Idle;
+		c = apply_intents({intent(camui::IntentKind::SetMode, 0)}, vp, pic, &h);
+		CHECK(h.mode == camui::Mode::Photo && !c.shutter);
 	}
 	std::printf("focus mode, manual distance (phases), exposure, a tap focuses too\n");
 	{

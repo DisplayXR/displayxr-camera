@@ -30,8 +30,11 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.camera_action = in.camera_action;
 	s.camera_action_hidden = in.camera_action_hidden;
 	s.mode = host.mode;
-	s.rec = camui::RecState::Idle;
-	s.thumbnail_available = false; // no capture yet (stage 3)
+	s.rec = host.rec;
+	s.rec_elapsed_s = host.rec_elapsed_s;
+	s.clip_target_s = host.rec == camui::RecState::Idle ? 0.0 : host.clip_target_s;
+	s.thumbnail_available = host.thumbnail;
+	s.thumbnail_aspect = host.thumbnail_aspect > 0 ? host.thumbnail_aspect : 1.0f;
 
 	// Reticle: canvas -> the UI's picture rect; hidden when it falls outside.
 	if (in.reticle.visible && pic.w > 0 && pic.h > 0) {

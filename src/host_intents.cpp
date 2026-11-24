@@ -85,7 +85,25 @@ apply_intents(const std::vector<camui::Intent> &intents,
 			break;
 		case camui::IntentKind::SetKeepOriginals:
 			host->keep_originals = it.value > 0.5f;
-			c.log.push_back("ui: keep originals (capture is the next stage)");
+			c.log.push_back(host->keep_originals ? "ui: keep originals on (not written yet: the raw pair is a later stage)"
+			                                     : "ui: keep originals off");
+			break;
+		case camui::IntentKind::Shutter:
+			c.shutter = true;
+			c.log.push_back(host->mode == camui::Mode::Video
+			                    ? (host->rec == camui::RecState::Idle ? "ui: shutter: start recording" : "ui: shutter: stop recording")
+			                    : "ui: shutter: take a still");
+			break;
+		case camui::IntentKind::PauseResume:
+			c.pause_resume = true;
+			c.log.push_back("ui: recording pause / resume");
+			break;
+		case camui::IntentKind::PhotoWhileRecording:
+			c.log.push_back("ui: photo while recording: not in this version");
+			break;
+		case camui::IntentKind::OpenReview:
+			c.open_review = true;
+			c.log.push_back("ui: thumbnail: review (the Review screen is the next stage)");
 			break;
 		case camui::IntentKind::SetDepthPlaneMode: {
 			const bool hold = (int)it.value == (int)camui::DepthPlaneMode::Hold;
@@ -131,12 +149,15 @@ apply_intents(const std::vector<camui::Intent> &intents,
 			}
 			break;
 		case camui::IntentKind::SetMode:
+			if (host->rec != camui::RecState::Idle) {
+				c.log.push_back("ui: mode switch ignored while recording");
+				break;
+			}
 			host->mode = it.value > 0.5f ? camui::Mode::Video : camui::Mode::Photo;
-			c.log.push_back(host->mode == camui::Mode::Video ? "ui: mode video (capture is the next stage)"
-			                                                 : "ui: mode photo (capture is the next stage)");
+			c.log.push_back(host->mode == camui::Mode::Video ? "ui: mode video" : "ui: mode photo");
 			break;
 		default:
-			std::snprintf(b, sizeof(b), "ui: intent %d (value %.3f, phase %d): capture is the next stage",
+			std::snprintf(b, sizeof(b), "ui: intent %d (value %.3f, phase %d): not handled on this screen",
 			              (int)it.kind, it.value, (int)it.phase);
 			c.log.push_back(b);
 			break;
