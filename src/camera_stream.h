@@ -64,6 +64,8 @@ struct CpuStereoFrame
 	bool rectified = true; //!< what the runtime says this frame is
 	uint32_t calib_generation = 0;
 	uint64_t stream_generation = 0; //!< the stream it came from (CameraStats::stream_generation)
+	StreamIdentity id;              //!< generation + facing + orientation of that stream
+	RectifiedCalibration calib;     //!< that stream's rectified calibration (rectified frames)
 	StereoTimestamps time;
 	CaptureResult result;   //!< spec v8; empty on v7
 	//! RAW frames: the rectification the app applies to exactly these pixels

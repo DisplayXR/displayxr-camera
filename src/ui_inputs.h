@@ -128,6 +128,11 @@ struct UiSources
 	ViewParams view;           //!< the frame's view parameters (reticle mapping)
 	uint32_t reticle_serial = 0;
 	UiFocus focus;
+	//! The stream whose picture is on screen this frame (invalid = none): the
+	//! chips name it, so they change at the same frame as the picture. Without
+	//! a picture they name the camera the user asked for.
+	StreamIdentity shown;
+	uint32_t shown_w = 0, shown_h = 0;
 };
 
 UiInputs

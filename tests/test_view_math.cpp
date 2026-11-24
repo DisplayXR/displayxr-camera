@@ -241,6 +241,32 @@ main()
 		CHECK_NEAR(v, 0.5);
 	}
 
+	std::printf("a frame's view comes from ITS stream (flip): facing, mirror, turn, size\n");
+	{
+		// Portrait-natural tablet held landscape (ROTATION_90): the rear pair
+		// reports 90, the front pair 270.
+		StreamIdentity rear{true, 7, Facing::Rear, 90};
+		StreamIdentity front{true, 8, Facing::Front, 270};
+		ViewParams a = view_for_stream(rear, 1920, 1440, 1, true, 1.6f, 0.03f);
+		CHECK(!a.mirror && a.rotation_cw == 0 && a.eye_w == 1920 && a.eye_h == 1440);
+		CHECK_NEAR(a.convergence, 0.03);
+		ViewParams b = view_for_stream(front, 1280, 720, 1, true, 1.6f, 0.0f);
+		CHECK(b.mirror && b.rotation_cw == 0 && b.eye_w == 1280 && b.eye_h == 720);
+		// Held the other way up: both turn by half, each by its own rule.
+		CHECK(view_for_stream(rear, 1920, 1440, 3, true, 1.6f, 0).rotation_cw == 180);
+		CHECK(view_for_stream(front, 1280, 720, 3, true, 1.6f, 0).rotation_cw == 180);
+		// The bug this replaces: an old REAR frame drawn with the FRONT camera's
+		// geometry is mirrored, and at 4:3 vs 16:9 cropped differently.
+		ViewParams wrong = a;
+		wrong.mirror = true;
+		const ViewMapping good_m = compute_view_mapping(a), bad_m = compute_view_mapping(wrong);
+		CHECK(good_m.eye[0].source_half == 0 && bad_m.eye[0].source_half == 1);
+		ViewParams wrong_size = a;
+		wrong_size.eye_w = 1280;
+		wrong_size.eye_h = 720;
+		CHECK(std::fabs(compute_view_mapping(wrong_size).visible_u - good_m.visible_u) > 0.05);
+	}
+
 	std::printf(g_fail ? "FAILED (%d)\n" : "OK\n", g_fail);
 	return g_fail ? 1 : 0;
 }

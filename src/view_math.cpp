@@ -152,6 +152,25 @@ upright_left_to_canvas(const ViewParams &p, float u, float v, float *cx, float *
 	*cy = 0.5f + (v - 0.5f) / m.visible_v;
 }
 
+ViewParams
+view_for_stream(const StreamIdentity &id,
+                uint32_t eye_w,
+                uint32_t eye_h,
+                uint32_t display_rotation,
+                bool natural_portrait,
+                float canvas_aspect,
+                float convergence)
+{
+	ViewParams p;
+	p.eye_w = eye_w;
+	p.eye_h = eye_h;
+	p.rotation_cw = upright_rotation(id.orientation_deg, display_rotation, id.facing, natural_portrait);
+	p.canvas_aspect = canvas_aspect;
+	p.mirror = id.facing == Facing::Front;
+	p.convergence = convergence;
+	return p;
+}
+
 bool
 sample_source(const EyeSampling &e, float x, float y, float *s, float *t)
 {

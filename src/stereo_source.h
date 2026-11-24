@@ -70,6 +70,9 @@ struct RectifiedStereoPair
 	RectifiedCalibration calib;
 	StereoTimestamps time;
 	RectifyUniforms rect = {}; //!< Nv12Raw: the map from rectified pixels to the raw ones
+	//! The stream these pixels came from. The preview takes facing, turn,
+	//! size and convergence from HERE, never from the camera's current state.
+	StreamIdentity id;
 };
 
 //! Luma of both eyes of one pair, kept alive by @ref keepalive.

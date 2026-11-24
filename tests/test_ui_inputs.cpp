@@ -155,5 +155,27 @@ main()
 		s.focus.mode = FocusMode::Linked;
 		CHECK(!build_ui_inputs(s).plane_clamped);
 	}
+	std::printf("chips name the camera whose picture is on screen\n");
+	{
+		UiSources s = base();
+		s.camera.facing = Facing::Front; // the user flipped; the rear picture is still shown
+		s.camera.stream_generation = 4;
+		s.camera.mode.w = 1280;
+		s.camera.mode.h = 720;
+		s.shown = StreamIdentity{true, 3, Facing::Rear, 90};
+		s.shown_w = 1920;
+		s.shown_h = 1440;
+		UiInputs u = build_ui_inputs(s);
+		CHECK(u.camera_name == "Rear camera");
+		CHECK(u.capture_text == "1920 \xC3\x97 1440 per eye");
+		s.shown = StreamIdentity(); // no picture (switching): the camera asked for
+		u = build_ui_inputs(s);
+		CHECK(u.camera_name == "Front camera");
+		CHECK(u.capture_text == "1280 \xC3\x97 720 per eye");
+		s.shown = StreamIdentity{true, 4, Facing::Front, 270}; // the new picture: same stream as the stats
+		s.shown_w = 1280;
+		u = build_ui_inputs(s);
+		CHECK(u.camera_name == "Front camera");
+	}
 	return CHECK_DONE();
 }

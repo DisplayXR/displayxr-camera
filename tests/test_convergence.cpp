@@ -309,6 +309,29 @@ main()
 		CHECK(!c.manual());
 	}
 
+	std::printf("per stream: a new stream's frames get no convergence until the rule measured THEM\n");
+	{
+		grids(y, false, gl, gr);
+		Convergence c;
+		c.set_comfort(1.0f, 1.0f, false);
+		c.reset(5);
+		run(c, gl, gr, 4);
+		float v = 0;
+		CHECK(c.value_for_stream(5, 2000000000000ull, &v));
+		CHECK_NEAR(v, d, 0.006);
+		// The camera switched: frames of stream 6 arrive before the worker resets.
+		CHECK(!c.value_for_stream(6, 2000000000000ull, &v)); // no slide from stream 5's value
+		c.reset(6);
+		CHECK(!c.value_for_stream(6, 2000000000000ull, &v)); // reset, nothing measured yet
+		const auto y2 = make_pair(30);
+		std::vector<float> gl2, gr2;
+		grids(y2, false, gl2, gr2);
+		run(c, gl2, gr2, 1);
+		CHECK(c.value_for_stream(6, 2000000000000ull, &v));
+		CHECK_NEAR(v, 30.0 / kEyeW, 0.006); // the first measurement of the new stream, snapped
+		CHECK(!c.value_for_stream(5, 2000000000000ull, &v));
+	}
+
 	std::printf("unit mapping round-trips\n");
 	CHECK_NEAR(unit_to_conv(conv_to_unit(0.123f)), 0.123, 1e-6);
 
