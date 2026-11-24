@@ -812,8 +812,34 @@ static void test_camera_card_overrides()
 	EXPECT(i.empty());
 }
 
+// An UNCALIBRATED focus: no distance in the header, the slider's ends read
+// Near / Far, the slider still works.
+static void test_focus_relative()
+{
+	State s = scene("Pro");
+	Driver a(s);
+	bool cm = false, inf = false;
+	for (auto &t : a.ui.layout_texts()) {
+		cm = cm || t.text == "11 cm";
+		inf = inf || t.text == "\xE2\x88\x9E";
+	}
+	EXPECT(cm && inf);
+	s.pro.focus_relative = true;
+	Driver b(s);
+	bool nearl = false, farl = false, dist = false;
+	for (auto &t : b.ui.layout_texts()) {
+		nearl = nearl || t.text == "Near";
+		farl = farl || t.text == "Far";
+		dist = dist || t.text == "1.4 m" || t.text == "11 cm";
+	}
+	EXPECT(nearl && farl && !dist);
+	Rect sl;
+	EXPECT(b.ui.control_rect(kCtlFocusSlider, &sl));
+}
+
 int main()
 {
+	test_focus_relative();
 	test_layout_matches_mockups();
 	test_density_scales();
 	test_targets_grid();

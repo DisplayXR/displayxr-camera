@@ -91,6 +91,7 @@ const char *kFocus = "FOCUS", *kDepthPlane = "DEPTH PLANE", *kExposure = "EXPOSU
 const char *kLinked = "Linked", *kLock = "Lock", *kManual = "Manual";
 const char *kFollow = "Follow subject", *kHold = "Hold", *kAuto = "Auto", *kHeld = "Held";
 const char *kMinFocus = "11 cm", *kInf = "\xE2\x88\x9E";
+const char *kRelNear = "Near", *kRelFar = "Far";
 const char *kCapLinked = "Focus follows the depth plane";
 const char *kCapLock = "Focus held";
 const char *kCapManual = "Depth plane follows the focus";
@@ -1325,7 +1326,8 @@ float Ui::Impl::pro_content(Painter &p, const State &st, float x, float y0, floa
 	if (st.can_focus) {
 		TextStyle v = ts::section_value;
 		v.color = tok::accent;
-		slider_header(p, x, y, w, str::kFocus, format_distance(st.pro.focus_m), ts::section, v);
+		slider_header(p, x, y, w, str::kFocus, st.pro.focus_relative ? std::string() : format_distance(st.pro.focus_m),
+		              ts::section, v);
 		y += hdr + 10;
 		const char *labels[3] = {str::kLinked, str::kLock, str::kManual};
 		int ids[3] = {kCtlFocusLinked, kCtlFocusLock, kCtlFocusManual};
@@ -1336,13 +1338,15 @@ float Ui::Impl::pro_content(Painter &p, const State &st, float x, float y0, floa
 		const char *cap = st.pro.focus_mode == FocusMode::Linked ? str::kCapLinked
 		                  : st.pro.focus_mode == FocusMode::Lock ? str::kCapLock
 		                                                         : str::kCapManual;
-		float w0 = text.measure(str::kMinFocus, ts::caption), w2 = text.measure(str::kInf, ts::caption);
+		const char *lo = st.pro.focus_relative ? str::kRelNear : str::kMinFocus;
+		const char *hi = st.pro.focus_relative ? str::kRelFar : str::kInf;
+		float w0 = text.measure(lo, ts::caption), w2 = text.measure(hi, ts::caption);
 		std::string c = fit(cap, ts::caption, w - w0 - w2 - 16);
 		float w1 = text.measure(c, ts::caption);
 		float gap = (w - w0 - w1 - w2) * 0.5f;
-		p.text(x, y, str::kMinFocus, ts::caption);
+		p.text(x, y, lo, ts::caption);
 		p.text(x + w0 + gap, y, c, ts::caption);
-		p.text(x + w - w2, y, str::kInf, ts::caption);
+		p.text(x + w - w2, y, hi, ts::caption);
 		y += lh(11) + 22;
 	}
 	{
