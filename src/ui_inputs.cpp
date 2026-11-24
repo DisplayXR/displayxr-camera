@@ -49,10 +49,14 @@ build_ui_inputs(const UiSources &s)
 	UiInputs u;
 	const CameraStats &cs = s.camera;
 	const ConvStatus &cv = s.conv;
-	u.camera_name = cs.facing == Facing::Front ? "Front camera" : "Rear camera";
-	// The size the stream runs at (its mode, spec v8), else the camera's own.
-	const uint32_t sw = cs.mode.w > 0 ? cs.mode.w : cs.camera.eye_w;
-	const uint32_t sh = cs.mode.w > 0 ? cs.mode.h : cs.camera.eye_h;
+	const Facing named = s.shown.valid ? s.shown.facing : cs.facing;
+	u.camera_name = named == Facing::Front ? "Front camera" : "Rear camera";
+	// The size the stream runs at (its mode, spec v8), else the camera's own;
+	// while the picture on screen is from ANOTHER stream than the camera's
+	// state describes (a switch in progress), that picture's size.
+	const bool other = s.shown.valid && s.shown_w > 0 && s.shown.generation != cs.stream_generation;
+	const uint32_t sw = other ? s.shown_w : (cs.mode.w > 0 ? cs.mode.w : cs.camera.eye_w);
+	const uint32_t sh = other ? s.shown_h : (cs.mode.w > 0 ? cs.mode.h : cs.camera.eye_h);
 	if (sw > 0) {
 		char b[64];
 		std::snprintf(b, sizeof(b), "%u \xC3\x97 %u per eye", sw, sh);

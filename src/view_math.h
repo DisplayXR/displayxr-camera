@@ -37,6 +37,18 @@ enum class Facing : uint32_t
 	Front = 1, //!< user-facing (selfie)
 };
 
+//! Which stream a frame belongs to, and the facts about that stream the
+//! preview needs to draw it (they differ between cameras: a flip changes all of
+//! them). Travels WITH the pixels, so a displayed frame never mixes one
+//! camera's pixels with another camera's geometry.
+struct StreamIdentity
+{
+	bool valid = false;
+	uint64_t generation = 0;    //!< CameraStats::stream_generation of the stream that delivered it
+	Facing facing = Facing::Rear;
+	int32_t orientation_deg = -1; //!< XrStereoCameraOrientationDXR of that camera, -1 = unknown
+};
+
 //! Clockwise turn (0/90/180/270) that makes the source frame upright on the
 //! screen as the device is held now.
 //! @param frame_orientation_deg XrStereoCameraOrientationDXR (Camera2
@@ -91,6 +103,21 @@ canvas_to_upright_left(const ViewParams &p, float cx, float cy, float *u, float 
 //! eye (content UV) shows on the canvas (0..1, may fall outside when cropped).
 void
 upright_left_to_canvas(const ViewParams &p, float u, float v, float *cx, float *cy);
+
+/*!
+ * The view parameters for a frame that shows pixels of stream @p id, sized
+ * @p eye_w x @p eye_h: the turn and the selfie mirror come from that stream,
+ * never from the camera the user asked for meanwhile (a flip). @p convergence
+ * must belong to the same stream (Convergence::value_for_stream).
+ */
+ViewParams
+view_for_stream(const StreamIdentity &id,
+                uint32_t eye_w,
+                uint32_t eye_h,
+                uint32_t display_rotation,
+                bool natural_portrait,
+                float canvas_aspect,
+                float convergence);
 
 //! Sample a mapping at tile UV (x, y): the source-frame UV (s, t) of the WHOLE
 //! side-by-side frame, or false when the point is outside the picture.

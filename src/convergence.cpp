@@ -173,9 +173,10 @@ Convergence::Convergence()
 }
 
 void
-Convergence::reset()
+Convergence::reset(uint64_t stream_generation)
 {
 	std::lock_guard<std::mutex> lk(mutex_);
+	stream_gen_ = stream_generation;
 	u_lift_autoconv_filter_reset(&filter_);
 	have_tmpl_ = false;
 	tap_pending_ = false;
@@ -451,6 +452,18 @@ Convergence::probe(const float *left, const float *right, uint64_t now_ns)
 		u_lift_autoconv_filter_measure(&filter_, &fparams_, &le, now_ns);
 	}
 	st_.cuts = filter_.cuts;
+}
+
+bool
+Convergence::value_for_stream(uint64_t stream_generation, uint64_t now_ns, float *c)
+{
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		if (stream_generation != stream_gen_) {
+			return false;
+		}
+	}
+	return value(now_ns, c);
 }
 
 bool

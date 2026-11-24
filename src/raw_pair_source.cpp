@@ -576,6 +576,7 @@ RawPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 		pair_.calib.baseline_mm = (float)rect.baseline_mm;
 		pair_.calib.generation = rect.generation;
 		pair_.time = f->time;
+		pair_.id = f->id;
 		for (uint32_t e = 0; e < 2; e++) {
 			pair_.eye[e].plane0 = y_.view; // the RAW pair; the preview rectifies as it samples
 			pair_.eye[e].plane1 = uv_.view;

@@ -71,12 +71,12 @@ Nv12PairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair 
 		vk_record_upload(cmd, st.buffer, f->uv_offset, f->uv_pitch / 2, &uv_);
 		uploaded_index_ = f->time.frame_index;
 
-		const CameraStats cs = camera_->stats();
 		pair_.kind = PixelKind::Nv12;
 		pair_.eye_w = w / 2;
 		pair_.eye_h = h;
-		pair_.calib = cs.calib;
+		pair_.calib = f->calib; // this frame's stream, not the camera's current one
 		pair_.calib.generation = f->calib_generation;
+		pair_.id = f->id;
 		pair_.time = f->time;
 		for (uint32_t e = 0; e < 2; e++) {
 			pair_.eye[e].plane0 = y_.view;

@@ -656,7 +656,7 @@ struct Run
 				// The first frame of a new stream (another camera, a reopen): the
 				// rule starts over on THIS camera's pictures, never the last one's.
 				gen = l.stream_generation;
-				g_conv.reset();
+				g_conv.reset(gen);
 				last_index = 0;
 			}
 			const uint32_t rot = g_upright_rot.load();
@@ -1164,6 +1164,57 @@ struct Run
 		}
 	}
 
+	// Around a camera switch: one line per frame while the frame shown and the
+	// camera's state disagree (bounded), saying what is drawn and what the old
+	// frame loop (geometry from the camera's state) would have drawn instead.
+	uint64_t trace_gen = 0;
+	uint32_t trace_lines = 0;
+	uint32_t trace_new_frames = 0;
+	void
+	trace_flip(const RectifiedStereoPair &pair, const CameraStats &cs, bool conv_valid, float conv)
+	{
+		if (pair.id.generation != trace_gen) {
+			trace_gen = pair.id.generation;
+			trace_lines = 0;
+			trace_new_frames = 0;
+		}
+		// The first frames of a stream: which convergence they get, and what the
+		// old loop (the rule's value whatever stream it measured) would have used.
+		if (trace_new_frames < 12) {
+			trace_new_frames++;
+			float old_c = 0.0f;
+			const bool old_cv = g_conv.value((uint64_t)mono_ns(), &old_c);
+			// One WARN as a stream's first frame shows, INFO after (CLAUDE.md: no per-frame WARN).
+			__android_log_print(
+			    trace_new_frames == 1 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, "displayxr_camera",
+			    "flip trace: stream %llu (%s, %ux%u per eye, orientation %d) frame %llu: convergence %s %.4f | the "
+			     "old loop would apply %.4f",
+			     (unsigned long long)pair.id.generation, pair.id.facing == Facing::Front ? "front" : "rear",
+			     pair.eye_w, pair.eye_h, (int)pair.id.orientation_deg, (unsigned long long)pair.time.frame_index,
+			     conv_valid ? "measured" : "none yet", conv_valid ? conv : 0.0f, old_cv ? old_c : 0.0f);
+		}
+		const bool disagree = cs.facing != pair.id.facing || cs.stream_generation != pair.id.generation ||
+		                      cs.camera.orientation_deg != pair.id.orientation_deg;
+		if (!disagree || trace_lines >= 12) {
+			return;
+		}
+		trace_lines++;
+		float old_c = 0.0f;
+		const bool old_cv = g_conv.value((uint64_t)mono_ns(), &old_c);
+		const uint32_t rot = upright_rotation(pair.id.orientation_deg, (uint32_t)g_rotation.load(), pair.id.facing,
+		                                      g_natural_portrait.load());
+		const uint32_t old_rot = upright_rotation(cs.camera.orientation_deg, (uint32_t)g_rotation.load(), cs.facing,
+		                                          g_natural_portrait.load());
+		__android_log_print(trace_lines == 1 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, "displayxr_camera",
+		     "flip trace: frame %llu of stream %llu (%s): drawn mirror %d turn %u conv %.4f | camera now wants %s "
+		     "(stream %llu): the old loop would draw mirror %d turn %u conv %.4f",
+		     (unsigned long long)pair.time.frame_index, (unsigned long long)pair.id.generation,
+		     pair.id.facing == Facing::Front ? "front" : "rear", (int)(pair.id.facing == Facing::Front), rot,
+		     conv_valid ? conv : 0.0f, cs.facing == Facing::Front ? "front" : "rear",
+		     (unsigned long long)cs.stream_generation, (int)(cs.facing == Facing::Front), old_rot,
+		     old_cv ? old_c : 0.0f);
+	}
+
 	void
 	render_frame()
 	{
@@ -1264,16 +1315,30 @@ struct Run
 					prof_fence += tb1 - tb0;
 					prof_prepare += mono_ns() - tb1;
 				}
-				vp.eye_w = have_pair ? pair.eye_w : (cs.mode.w ? cs.mode.w : cs.camera.eye_w);
-				vp.eye_h = have_pair ? pair.eye_h : (cs.mode.w ? cs.mode.h : cs.camera.eye_h);
-				vp.rotation_cw = upright_rotation(cs.camera.orientation_deg, (uint32_t)g_rotation.load(), facing,
-				                                  g_natural_portrait.load());
-				vp.canvas_aspect = (wr.w > 0 && wr.h > 0) ? (float)wr.w / (float)wr.h
-				                                          : (small ? (float)big / (float)small : 16.0f / 10.0f);
-				vp.mirror = facing == Facing::Front;
+				const float canvas_aspect = (wr.w > 0 && wr.h > 0) ? (float)wr.w / (float)wr.h
+				                                                   : (small ? (float)big / (float)small : 16.0f / 10.0f);
 				float c = 0.0f;
-				const bool cv = g_conv.value((uint64_t)mono_ns(), &c);
-				vp.convergence = cv ? c : 0.0f;
+				bool cv = false;
+				if (have_pair && pair.id.valid) {
+					// Everything about the picture from the stream that delivered it
+					// (a flip changes facing, turn, size, calibration and the
+					// convergence's stream; the camera's stats already describe the
+					// next camera while the old one's frames are still shown).
+					cv = g_conv.value_for_stream(pair.id.generation, (uint64_t)mono_ns(), &c);
+					vp = view_for_stream(pair.id, pair.eye_w, pair.eye_h, (uint32_t)g_rotation.load(),
+					                     g_natural_portrait.load(), canvas_aspect, cv ? c : 0.0f);
+					trace_flip(pair, cs, cv, c);
+				} else {
+					// No picture this frame (switching cameras, paused): the view
+					// only places the UI; the camera the user asked for.
+					vp.eye_w = cs.mode.w ? cs.mode.w : cs.camera.eye_w;
+					vp.eye_h = cs.mode.w ? cs.mode.h : cs.camera.eye_h;
+					vp.rotation_cw = upright_rotation(cs.camera.orientation_deg, (uint32_t)g_rotation.load(), facing,
+					                                  g_natural_portrait.load());
+					vp.canvas_aspect = canvas_aspect;
+					vp.mirror = facing == Facing::Front;
+					vp.convergence = 0.0f;
+				}
 				g_applied_conv = vp.convergence;
 				g_conv_valid = cv;
 				g_upright_rot = vp.rotation_cw;
@@ -1302,6 +1367,12 @@ struct Run
 					src.view = vp;
 					src.reticle_serial = g_reticle_serial.load();
 					src.focus = ui_focus(cs);
+					if (have_pair && pair.id.valid) {
+						// The chips name the camera whose picture is on screen.
+						src.shown = pair.id;
+						src.shown_w = pair.eye_w;
+						src.shown_h = pair.eye_h;
+					}
 					UiInputs ui = build_ui_inputs(src);
 					run_ui(ui, tl, wr);
 					std::lock_guard<std::mutex> lk(g_ui_mutex);

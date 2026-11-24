@@ -152,8 +152,18 @@ public:
 	status() const;
 
 	//! Restart (a new camera, a new stream): the next measurement snaps.
+	//! @p stream_generation = the stream the following probes measure.
 	void
-	reset();
+	reset(uint64_t stream_generation = 0);
+
+	/*!
+	 * value(), but only for a frame of @p stream_generation: false (apply no
+	 * shift) while the rule still belongs to another stream, i.e. between a
+	 * new stream's first frame and the worker's reset + first measurement on
+	 * it. A new camera's picture never gets the old camera's convergence.
+	 */
+	bool
+	value_for_stream(uint64_t stream_generation, uint64_t now_ns, float *c);
 
 private:
 	bool
@@ -171,6 +181,7 @@ private:
 	float tmpl_[16 * 6];
 	bool have_tmpl_ = false;
 	uint32_t tap_misses_ = 0;
+	uint64_t stream_gen_ = 0; //!< the stream the rule is measuring (reset())
 	bool force_cut_ = false; //!< a tap / double tap: the next measurement is a confirmed cut
 	bool held_ = false;      //!< depth plane Hold
 	bool held_have_ = false;

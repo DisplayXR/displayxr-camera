@@ -1471,6 +1471,13 @@ CameraStream::run()
 			const bool first = !ctl_.streaming();
 			ctl_.on_first_frame();
 			f.stream_generation = ctl_.stream_generation();
+			// Stamp the frame with the stream that delivered it (stats_ may already
+			// describe the camera the user asked for next).
+			f.id.valid = true;
+			f.id.generation = f.stream_generation;
+			f.id.facing = ctl_.streaming_facing();
+			f.id.orientation_deg = stats_.camera.orientation_deg;
+			f.calib = stats_.calib;
 			if (first) {
 				stats_.first_frame_ms = (float)((tnow - start_ns_) / 1e6);
 				LOGW("camera: first frame %.0f ms after the start: %ux%u pitch %u/%u output=%s exposure-time=%d "
