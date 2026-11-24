@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Camera viewfinder</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<style>
+body{margin:0}
+button{font-family:inherit;cursor:pointer}
+</style>
+</helmet>
+<div style="position: relative; width: 1280px; height: 800px; overflow: hidden; background: #000; color: #fff; font-family: Inter, system-ui, sans-serif; font-feature-settings: 'tnum'">
+<svg aria-hidden="true" viewBox="0 0 1280 800" preserveAspectRatio="xMidYMid slice" style="position: absolute; inset: 0; width: 100%; height: 100%">
+<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1d2b4a"/><stop offset=".55" stop-color="#6a6f93"/><stop offset=".8" stop-color="#e2a37a"/><stop offset="1" stop-color="#f3c88f"/></linearGradient></defs>
+<rect width="1280" height="800" fill="url(#sky)"/>
+<circle cx="860" cy="470" r="46" fill="#ffe2b0"/>
+<path d="M0 470 L140 380 L260 440 L400 330 L560 450 L700 390 L860 460 L1010 370 L1160 440 L1280 400 V580 H0Z" fill="#4b4f72"/>
+<path d="M0 520 C200 470 380 500 560 490 S980 520 1280 480 V600 H0Z" fill="#33395a"/>
+<rect y="560" width="1280" height="130" fill="#7f7a94"/>
+<rect x="790" y="572" width="140" height="6" rx="3" fill="#f3c88f" opacity=".75"/>
+<rect x="820" y="590" width="80" height="5" rx="2.5" fill="#f3c88f" opacity=".5"/>
+<rect x="842" y="606" width="36" height="4" rx="2" fill="#f3c88f" opacity=".35"/>
+<path d="M0 665 C260 625 520 655 760 645 S1100 675 1280 645 V800 H0Z" fill="#1c2233"/>
+<circle cx="470" cy="400" r="112" fill="#18202c"/><circle cx="388" cy="452" r="72" fill="#18202c"/><circle cx="552" cy="442" r="80" fill="#18202c"/><circle cx="470" cy="322" r="72" fill="#18202c"/>
+<path d="M458 700 C464 610 456 550 470 480 C482 550 478 610 488 700Z" fill="#11151f"/>
+<ellipse cx="700" cy="700" rx="70" ry="22" fill="#141925"/><ellipse cx="250" cy="720" rx="90" ry="26" fill="#141925"/>
+</svg>
+
+<div style="position: absolute; left: 28px; top: 24px; display: flex; gap: 8px; align-items: center">
+<span style="background: #fff; color: #0b0c0f; font-size: 12px; font-weight: 700; letter-spacing: .04em; padding: 5px 9px; border-radius: 6px">3D</span>
+<span style="background: rgba(10,11,14,.62); font-size: 12px; font-weight: 500; padding: 5px 10px; border-radius: 6px">Rear camera</span>
+<span style="background: rgba(10,11,14,.62); font-size: 12px; font-weight: 500; padding: 5px 10px; border-radius: 6px">4096 × 3072 per eye</span>
+</div>
+
+<div style="position: absolute; left: 28px; top: 190px; display: flex; gap: 10px; align-items: stretch; height: 420px">
+<div style="position: relative; width: 6px; border-radius: 3px; background: rgba(10,11,14,.62)">
+<div style="position: absolute; left: -3px; right: -3px; top: 90px; height: 250px; border: 1.5px solid rgba(255,255,255,.75); border-radius: 6px; box-sizing: border-box"></div>
+<div style="position: absolute; left: 0; right: 0; top: 130px; height: 170px; border-radius: 3px; background: #fff"></div>
+<div style="position: absolute; left: -7px; width: 20px; top: 232px; height: 3px; border-radius: 2px; background: {{accent}}"></div>
+</div>
+<div style="position: relative; width: 70px; font-size: 11px; font-weight: 600; letter-spacing: .06em; text-shadow: 0 1px 3px rgba(0,0,0,.8)">
+<span style="position: absolute; top: 0">FAR</span>
+<span style="position: absolute; top: 226px; color: {{accent}}">SCREEN</span>
+<span style="position: absolute; bottom: 0">NEAR</span>
+</div>
+</div>
+
+<div style="position: absolute; left: 400px; top: 320px; width: 140px; height: 140px">
+<div style="position: absolute; left: 0; top: 0; width: 26px; height: 26px; border-left: 2.5px solid {{accent}}; border-top: 2.5px solid {{accent}}; border-radius: 6px 0 0 0"></div>
+<div style="position: absolute; right: 0; top: 0; width: 26px; height: 26px; border-right: 2.5px solid {{accent}}; border-top: 2.5px solid {{accent}}; border-radius: 0 6px 0 0"></div>
+<div style="position: absolute; left: 0; bottom: 0; width: 26px; height: 26px; border-left: 2.5px solid {{accent}}; border-bottom: 2.5px solid {{accent}}; border-radius: 0 0 0 6px"></div>
+<div style="position: absolute; right: 0; bottom: 0; width: 26px; height: 26px; border-right: 2.5px solid {{accent}}; border-bottom: 2.5px solid {{accent}}; border-radius: 0 0 6px 0"></div>
+<div style="position: absolute; left: 50%; top: 152px; transform: translateX(-50%); white-space: nowrap; background: rgba(10,11,14,.72); color: {{accent}}; font-size: 12px; font-weight: 600; padding: 4px 9px; border-radius: 6px">1.4 m · focus and depth</div>
+</div>
+
+<div style="position: absolute; left: 50%; bottom: 26px; transform: translateX(-66px) translateX(-50%); background: rgba(10,11,14,.62); font-size: 13px; font-weight: 500; padding: 8px 14px; border-radius: 999px; white-space: nowrap">Tap to set focus and depth · double-tap for auto</div>
+
+<div style="position: absolute; right: 0; top: 0; bottom: 0; width: 132px; background: rgba(10,11,14,.72); display: flex; flex-direction: column; align-items: center; justify-content: space-between; padding: 24px 0; box-sizing: border-box">
+<button aria-label="Pro controls" style="width: 48px; height: 48px; border-radius: 24px; border: 0; background: rgba(255,255,255,.12); color: #fff; display: flex; align-items: center; justify-content: center">
+<svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>
+</button>
+<div style="display: flex; flex-direction: column; align-items: center; gap: 22px">
+<div style="display: flex; flex-direction: column; gap: 4px; background: rgba(255,255,255,.1); border-radius: 14px; padding: 4px">
+<button style="border: 0; border-radius: 10px; background: #fff; color: #0b0c0f; font-size: 12px; font-weight: 700; letter-spacing: .06em; padding: 11px 14px; min-height: 44px">PHOTO</button>
+<button style="border: 0; border-radius: 10px; background: transparent; color: #fff; font-size: 12px; font-weight: 600; letter-spacing: .06em; padding: 11px 14px; min-height: 44px">VIDEO</button>
+</div>
+<button aria-label="Take photo" style="width: 84px; height: 84px; border-radius: 42px; border: 4px solid #fff; background: transparent; padding: 5px; box-sizing: border-box"><span style="display: block; width: 100%; height: 100%; border-radius: 50%; background: #fff"></span></button>
+<button aria-label="Switch to front camera" style="width: 48px; height: 48px; border-radius: 24px; border: 0; background: rgba(255,255,255,.12); color: #fff; display: flex; align-items: center; justify-content: center">
+<svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 0 1-14 5.3M4 12a8 8 0 0 1 14-5.3"/><path d="M18 3v4h-4M6 21v-4h4"/></svg>
+</button>
+</div>
+<button aria-label="Review last capture" style="width: 60px; height: 60px; border-radius: 14px; border: 2px solid #fff; padding: 0; overflow: hidden; background: #33395a">
+<svg aria-hidden="true" viewBox="0 0 60 60" width="60" height="60"><rect width="60" height="60" fill="#6a6f93"/><rect y="34" width="60" height="26" fill="#1c2233"/><circle cx="40" cy="26" r="7" fill="#ffe2b0"/><circle cx="20" cy="30" r="12" fill="#18202c"/></svg>
+</button>
+</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"accent":{"editor":"color","default":"#F5C542","options":["#F5C542","#7FE0C3","#FFFFFF"]},"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+renderVals() {
+return { accent: this.props.accent ?? '#F5C542' };
+}
+}
+</script>
+</body>
+</html>
