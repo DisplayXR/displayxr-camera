@@ -182,6 +182,8 @@ bool calibration_to_json(const Calibration& c, std::string& out, std::string* er
 		v.set("K", k);
 		v.set("R_left", arr(r.rLeft));
 		v.set("R_right", arr(r.rRight));
+		if (r.verticalOffset) v.set("vertical_offset", num(*r.verticalOffset));
+		if (r.verticalSlope) v.set("vertical_slope", num(*r.verticalSlope));
 		root.set("rectified", v);
 	}
 	if (!c.source.empty()) root.set("source", json::Value::string(c.source));
@@ -218,6 +220,8 @@ bool calibration_from_json(const std::string& text, Calibration& out) {
 		}
 		getArr(*r, "R_left", rect.rLeft);
 		getArr(*r, "R_right", rect.rRight);
+		if (const json::Value* vo = r->get("vertical_offset"); vo && vo->isNumber()) rect.verticalOffset = vo->num;
+		if (const json::Value* vs = r->get("vertical_slope"); vs && vs->isNumber()) rect.verticalSlope = vs->num;
 		out.rectified = rect;
 	}
 	getStr(root, "source", out.source);
@@ -326,6 +330,9 @@ bool xmp_serialize(const StereoMeta& m, std::string& p, std::string* error) {
 	a.i64("CaptureTimeLeftNs", m.captureTimeLeftNs);
 	a.i64("CaptureTimeRightNs", m.captureTimeRightNs);
 	a.str("CalibrationSource", m.calibrationSource);
+	a.str("CameraName", m.cameraName);
+	a.str("PixelSource", m.pixelSource);
+	a.boolean("SourceLossy", m.sourceLossy);
 	if (m.calibration) {
 		std::string j;
 		if (!calibration_to_json(*m.calibration, j, error)) return false;
@@ -486,7 +493,12 @@ void setField(StereoMeta& m, const std::string& k, const std::string& v) {
 	else if (k == "CaptureTimeLeftNs") L(m.captureTimeLeftNs);
 	else if (k == "CaptureTimeRightNs") L(m.captureTimeRightNs);
 	else if (k == "CalibrationSource") m.calibrationSource = v;
-	else if (k == "Calibration") {
+	else if (k == "CameraName") m.cameraName = v;
+	else if (k == "PixelSource") m.pixelSource = v;
+	else if (k == "SourceLossy") {
+		if (ieq(v, "true")) m.sourceLossy = true;
+		else if (ieq(v, "false")) m.sourceLossy = false;
+	} else if (k == "Calibration") {
 		m.calibrationJson = v;
 		Calibration c;
 		if (calibration_from_json(v, c)) m.calibration = c;
