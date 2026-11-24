@@ -42,18 +42,22 @@ std::array<uint8_t, kFrameSampleSize> encode_frame_meta(const FrameMeta& m) {
 	std::array<uint8_t, kFrameSampleSize> o{};
 	o[0] = 1;
 	o[1] = (uint8_t)m.convergenceSource;
-	uint16_t flags = m.flags;
-	if (m.convergenceValid) flags |= 1u;
-	if (m.focusValid) flags |= 2u;
-	if (m.sceneCut) flags |= 4u;
+	uint16_t flags = 0;
+	if (m.convergenceValid) flags |= kFlagConvergenceValid;
+	if (m.focusValid) flags |= kFlagFocusValid;
+	if (m.sceneCut) flags |= kFlagSceneCut;
+	if (m.disparityRangeValid) flags |= kFlagDisparityRangeValid;
+	if (m.exposureValid) flags |= kFlagExposureValid;
+	if (m.convergenceDistanceValid) flags |= kFlagConvergenceDistanceValid;
 	le16(&o[2], flags);
-	lef(&o[4], m.convergence);
-	lef(&o[8], m.convergenceDistanceMm);
-	lef(&o[12], m.disparityNear);
-	lef(&o[16], m.disparityFar);
-	lef(&o[20], m.focusDistanceMm);
-	lef(&o[24], m.exposureMs);
-	le16(&o[28], m.iso);
+	// A field whose bit is clear is written 0 (FORMAT.md 3.3).
+	lef(&o[4], m.convergenceValid ? m.convergence : 0.f);
+	lef(&o[8], m.convergenceDistanceValid ? m.convergenceDistanceMm : 0.f);
+	lef(&o[12], m.disparityRangeValid ? m.disparityNear : 0.f);
+	lef(&o[16], m.disparityRangeValid ? m.disparityFar : 0.f);
+	lef(&o[20], m.focusValid ? m.focusDistanceMm : 0.f);
+	lef(&o[24], m.exposureValid ? m.exposureMs : 0.f);
+	le16(&o[28], m.exposureValid ? m.iso : 0);
 	le16(&o[30], (uint16_t)m.rightMinusLeftUs);
 	return o;
 }
@@ -64,16 +68,24 @@ bool decode_frame_meta(const uint8_t* p, size_t n, FrameMeta& m) {
 	m.version = p[0];
 	m.convergenceSource = (ConvergenceSource)p[1];
 	m.flags = rd16(p + 2);
-	m.convergenceValid = (m.flags & 1u) != 0;
-	m.focusValid = (m.flags & 2u) != 0;
-	m.sceneCut = (m.flags & 4u) != 0;
-	m.convergence = rdf(p + 4);
-	m.convergenceDistanceMm = rdf(p + 8);
-	m.disparityNear = rdf(p + 12);
-	m.disparityFar = rdf(p + 16);
-	m.focusDistanceMm = rdf(p + 20);
-	m.exposureMs = rdf(p + 24);
-	m.iso = rd16(p + 28);
+	m.convergenceValid = (m.flags & kFlagConvergenceValid) != 0;
+	m.focusValid = (m.flags & kFlagFocusValid) != 0;
+	m.sceneCut = (m.flags & kFlagSceneCut) != 0;
+	m.disparityRangeValid = (m.flags & kFlagDisparityRangeValid) != 0;
+	m.exposureValid = (m.flags & kFlagExposureValid) != 0;
+	m.convergenceDistanceValid = (m.flags & kFlagConvergenceDistanceValid) != 0;
+	// A reader ignores a field whose bit is clear (FORMAT.md 3.3): zero it.
+	if (m.convergenceValid) m.convergence = rdf(p + 4);
+	if (m.convergenceDistanceValid) m.convergenceDistanceMm = rdf(p + 8);
+	if (m.disparityRangeValid) {
+		m.disparityNear = rdf(p + 12);
+		m.disparityFar = rdf(p + 16);
+	}
+	if (m.focusValid) m.focusDistanceMm = rdf(p + 20);
+	if (m.exposureValid) {
+		m.exposureMs = rdf(p + 24);
+		m.iso = rd16(p + 28);
+	}
 	m.rightMinusLeftUs = (int16_t)rd16(p + 30);
 	return true;
 }

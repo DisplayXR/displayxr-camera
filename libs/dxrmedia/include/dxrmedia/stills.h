@@ -46,8 +46,9 @@ bool write_still(const StillInputs& in, const StillMeta& meta, std::vector<uint8
                  std::string* error = nullptr);
 
 // FORMAT.md 2: the side-by-side export. `sbs` is one JPEG (left | right); EXIF and
-// XMP (dxr:Layout="sbs-lr") are injected; no MPF. meta.exif.pixelX/YDimension and
-// meta.stereo.eyeWidth/Height stay ONE eye's size as given by the caller.
+// XMP (dxr:Layout="sbs-lr") are injected; no MPF. EXIF PixelX/YDimension become the
+// stored (full side-by-side) size; meta.stereo.eyeWidth/Height are one eye (filled
+// with half the width when not given).
 bool write_sbs_still(Bytes sbs, const StillMeta& meta, std::vector<uint8_t>& out,
                      std::string* error = nullptr);
 

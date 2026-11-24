@@ -45,8 +45,9 @@ f.left(), f.right(), f.disparityMap(), f.rawLeft(), f.rawRight();  // nullptr if
 ```
 
 The writer sets `dxr:Version`, `dxr:Layout`, `dxr:DisparityMapIndex`,
-`dxr:RawIndex` and EXIF `Orientation` itself, fills `EyeWidth`/`EyeHeight` and
-the EXIF pixel dimensions from the JPEG frame header when not given, and strips
+`dxr:RawIndex` and EXIF `Orientation` itself, always sets the EXIF pixel
+dimensions to the stored image size (both eyes for the SBS export), fills
+`EyeWidth`/`EyeHeight` (one eye) from the JPEG frame header when not given, and strips
 the encoder's own JFIF/EXIF/XMP/MPF segments. Entropy-coded data is copied
 untouched, so each view decodes bit-identically to its input. The reader never
 reads out of bounds: truncated files and damaged MPF indexes come back
@@ -63,7 +64,10 @@ decimals.
 ### Video — `dxrmedia/video.h`
 
 - `encode_frame_meta(FrameMeta)` -> 32 bytes; `decode_frame_meta(p, n, out)`
-  (accepts longer, later-version samples); `saturate_delta_us(ns)`.
+  (accepts longer, later-version samples); `saturate_delta_us(ns)`. The six
+  flag bits are named (`kFlag*` and the `*Valid` / `sceneCut` bools): set a
+  `*Valid` only when the value is real. The encoder writes 0 in a field whose
+  bit is clear and the decoder zeroes it.
 - `mp4_write_xmp(path, StereoMeta)` — appends (or replaces) the top-level XMP
   `uuid` box on a finished MP4, in place; never moves media data.
 - `mp4_add_st3d(path, &err, &added)` — adds `st3d` (left-right) to each video

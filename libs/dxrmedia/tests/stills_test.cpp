@@ -229,6 +229,13 @@ void minimal_pair() {
 	// Eye size filled from the JPEG frame header when not given.
 	CHECK(r.meta.stereo.eyeWidth == W && r.meta.stereo.eyeHeight == H);
 	CHECK(r.meta.exif.pixelXDimension == (uint32_t)W && r.meta.exif.pixelYDimension == (uint32_t)H);
+	{
+		StillMeta wrong;
+		wrong.exif.pixelXDimension = 9999;  // overridden by the stored size
+		std::vector<uint8_t> g;
+		CHECK(write_still(in, wrong, g));
+		CHECK(read_still(Bytes(g)).meta.exif.pixelXDimension == (uint32_t)W);
+	}
 	CHECK(r.meta.exif.userComment.empty());
 	CHECK(!r.meta.stereo.disparityMapEye.size());
 
@@ -274,12 +281,16 @@ void sbs() {
 	CHECK(!r.meta.stereo.disparityMapIndex && r.meta.stereo.disparityMapEye.empty());
 	CHECK(r.meta.stereo.eyeWidth == W);
 	CHECK(r.right() == nullptr);
+	// EXIF = stored size (both eyes), even though the caller passed one eye.
+	CHECK(r.meta.exif.pixelXDimension == (uint32_t)(2 * W) && r.meta.exif.pixelYDimension == (uint32_t)H);
 	{
 		std::vector<uint8_t> g;
 		CHECK(write_sbs_still(Bytes(S), StillMeta(), g));
 		const StillFile q = read_still(Bytes(g));
-		CHECK(q.meta.stereo.eyeWidth == W && q.meta.exif.pixelXDimension == (uint32_t)W);
+		CHECK(q.meta.stereo.eyeWidth == W && q.meta.stereo.eyeHeight == H);
+		CHECK(q.meta.exif.pixelXDimension == (uint32_t)(2 * W));
 	}
+	m.exif.pixelXDimension = 2 * W;
 	check_exif_equal(m.exif, r.meta.exif);
 	// Truncated SBS.
 	CHECK(read_still(Bytes(f.data(), f.size() - 1)).status == ReadStatus::Invalid);

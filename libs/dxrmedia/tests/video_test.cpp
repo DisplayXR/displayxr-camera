@@ -21,6 +21,9 @@ void sample_codec() {
 	m.convergenceValid = true;
 	m.focusValid = true;
 	m.sceneCut = false;
+	m.disparityRangeValid = true;
+	m.exposureValid = true;
+	m.convergenceDistanceValid = true;
 	m.convergence = 0.0125f;
 	m.convergenceDistanceMm = 1500.5f;
 	m.disparityNear = 0.031f;
@@ -33,7 +36,9 @@ void sample_codec() {
 	CHECK(b.size() == 32);
 	// Byte-level layout, little-endian (FORMAT.md 3.3).
 	CHECK(b[0] == 1 && b[1] == 1);
-	CHECK(b[2] == 0x03 && b[3] == 0x00);
+	CHECK(b[2] == 0x3B && b[3] == 0x00);  // bits 0,1,3,4,5
+	CHECK(kFlagConvergenceValid == 1 && kFlagFocusValid == 2 && kFlagSceneCut == 4 &&
+	      kFlagDisparityRangeValid == 8 && kFlagExposureValid == 16 && kFlagConvergenceDistanceValid == 32);
 	float f;
 	std::memcpy(&f, &b[4], 4);  // host is little-endian on every target we build for
 	CHECK(f == 0.0125f);
@@ -43,7 +48,8 @@ void sample_codec() {
 	FrameMeta d;
 	CHECK(decode_frame_meta(b.data(), b.size(), d));
 	CHECK(d.version == 1 && d.convergenceSource == ConvergenceSource::Tap);
-	CHECK(d.convergenceValid && d.focusValid && !d.sceneCut && d.flags == 3);
+	CHECK(d.convergenceValid && d.focusValid && !d.sceneCut && d.flags == 0x3B);
+	CHECK(d.disparityRangeValid && d.exposureValid && d.convergenceDistanceValid);
 	CHECK(d.convergence == m.convergence && d.convergenceDistanceMm == m.convergenceDistanceMm);
 	CHECK(d.disparityNear == m.disparityNear && d.disparityFar == m.disparityFar);
 	CHECK(d.focusDistanceMm == m.focusDistanceMm && d.exposureMs == m.exposureMs);
@@ -55,6 +61,34 @@ void sample_codec() {
 	const auto c = encode_frame_meta(cut);
 	CHECK(decode_frame_meta(c.data(), c.size(), d) && d.sceneCut && !d.convergenceValid && d.flags == 4);
 	CHECK(d.convergenceSource == ConvergenceSource::Manual);
+
+	// Writer: a field whose bit is clear goes out as 0, whatever the struct holds;
+	// unknown flag bits are never emitted.
+	FrameMeta partial = m;
+	partial.disparityRangeValid = false;
+	partial.exposureValid = false;
+	partial.convergenceDistanceValid = false;
+	partial.flags = 0xFFC0;
+	const auto pb = encode_frame_meta(partial);
+	CHECK(pb[2] == 0x03 && pb[3] == 0x00);
+	bool zero = true;
+	for (int i : {8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 24, 25, 26, 27, 28, 29}) zero &= pb[i] == 0;
+	CHECK(zero);
+	// Reader: a field whose bit is clear is ignored (zeroed) even if bytes are there;
+	// unknown bits are reported in the raw word.
+	std::vector<uint8_t> raw(b.begin(), b.end());
+	raw[2] = 0x01;  // only convergence valid
+	raw[3] = 0x80;  // a future bit 15
+	CHECK(decode_frame_meta(raw.data(), raw.size(), d));
+	CHECK(d.convergenceValid && d.convergence == m.convergence && d.flags == 0x8001);
+	CHECK(!d.focusValid && d.focusDistanceMm == 0);
+	CHECK(!d.disparityRangeValid && d.disparityNear == 0 && d.disparityFar == 0);
+	CHECK(!d.exposureValid && d.exposureMs == 0 && d.iso == 0);
+	CHECK(!d.convergenceDistanceValid && d.convergenceDistanceMm == 0);
+	CHECK(d.rightMinusLeftUs == -42);  // no validity bit
+	raw[2] = 0x00;
+	raw[3] = 0x00;
+	CHECK(decode_frame_meta(raw.data(), raw.size(), d) && !d.convergenceValid && d.convergence == 0);
 
 	// Longer, later-version samples are accepted; short or version 0 are not.
 	std::vector<uint8_t> longer(b.begin(), b.end());
@@ -167,6 +201,7 @@ void metadata_track() {
 	for (int i = 0; i < 5; ++i) {
 		FrameMeta m;
 		m.convergenceValid = true;
+		m.exposureValid = true;
 		m.convergence = 0.01f * (float)i;
 		m.iso = (uint16_t)(100 + i);
 		const auto e = encode_frame_meta(m);

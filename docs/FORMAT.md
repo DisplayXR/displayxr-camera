@@ -73,7 +73,9 @@ File name: `DXR_YYYYMMDD_HHMMSS.jpg` (videos: `.mp4`), saved under
 ("DisplayXR Camera <version>"), `DateTimeOriginal` + `OffsetTimeOriginal`,
 `Orientation` = 1, `ExposureTime`, `ISOSpeedRatings`, `FocalLength`,
 `FNumber`, `SubjectDistance` (m, when the lens reports focus), `PixelXDimension`
-/ `PixelYDimension` (one eye). `UserComment` = `DisplayXR stereo v1; <facing>`
+/ `PixelYDimension` (the stored image: one eye for this still, both eyes for the
+side-by-side export of section 2; one eye's size is only in `dxr:EyeWidth` /
+`dxr:EyeHeight`). `UserComment` = `DisplayXR stereo v1; <facing>`
 (EXIF character code `ASCII`). `DateTimeOriginal` is the EXIF form
 `YYYY:MM:DD HH:MM:SS`, `OffsetTimeOriginal` `+HH:MM`; `ExifVersion` is `0232`
 (the version that defines `OffsetTime*`). The writer also emits the tags EXIF
@@ -81,11 +83,6 @@ requires of a JPEG (`XResolution`/`YResolution` 72, `ResolutionUnit`,
 `YCbCrPositioning`, `ComponentsConfiguration`, `FlashpixVersion`, `ColorSpace`
 sRGB), so `exiftool -validate` reports OK.
 
-> **Open question (dxrmedia PR):** for the side-by-side export (section 2) EXIF
-> defines `PixelXDimension` as the width of the stored image, i.e. both eyes.
-> The reference writer follows this text (one eye) in both layouts. Proposal:
-> one eye lives in `dxr:EyeWidth`/`EyeHeight` only, and the EXIF dimensions are
-> those of the stored JPEG (2 x eye width for `sbs-lr`).
 
 ### 1.3 XMP (image 0)
 
@@ -126,8 +123,8 @@ case-insensitively.
 | `dxr:RawIndex` | int | MPF index of the raw left image (raw right = +1), when present |
 
 `dxr:EyeWidth`/`dxr:EyeHeight` are mandatory; the reference writer fills them
-(and the EXIF pixel dimensions) from the JPEG frame header when the caller does
-not. The `DisparityMap*` and `RawIndex` attributes exist only with
+from the JPEG frame header when the caller does not, and always sets the EXIF
+pixel dimensions from it. The `DisparityMap*` and `RawIndex` attributes exist only with
 `Layout="mpf-pair"`; an `sbs-lr` file (still or video) never carries them.
 
 The gallery columns map directly: `baseline_mm`, `focal_frac`,
@@ -216,7 +213,7 @@ past `moov` is rewritten.
 |---|---|---|
 | 0 | u8 | version = 1 |
 | 1 | u8 | convergence source: 0 auto, 1 tap, 2 manual |
-| 2 | u16 | flags: bit 0 = convergence valid, bit 1 = focus valid, bit 2 = scene cut at this frame |
+| 2 | u16 | flags: bit 0 = convergence valid, bit 1 = focus valid, bit 2 = scene cut at this frame, bit 3 = disparity range valid, bit 4 = exposure and ISO valid, bit 5 = convergence distance valid; bits 6-15 = 0 |
 | 4 | f32 | Convergence (section 0) |
 | 8 | f32 | ConvergenceDistanceMm |
 | 12 | f32 | DisparityNear |
@@ -229,14 +226,11 @@ past `moov` is rewritten.
 Rounding of offset 30: to the nearest microsecond, halves away from zero, then
 clamped to [-32768, 32767].
 
-> **Open question (dxrmedia PR):** section 0 says unknown = absent, never 0 or
-> NaN, but only Convergence and FocusDistanceMm have a valid bit; a frame with
-> no disparity range or no exposure reading has no way to say so. Proposal
-> (backward compatible: v1 readers test bits 0-2 only): flags bit 3 = disparity
-> range (offsets 12, 16) valid, bit 4 = exposure + ISO (offsets 24, 28) valid,
-> bit 5 = convergence distance (offset 8) valid; an invalid field is written 0.
-> `libs/dxrmedia` exposes the raw flags word so the app can set them once
-> agreed; it does not name them yet.
+Validity bits are the binary form of section 0's "unknown = absent": a writer
+sets a bit only when its value is real and writes 0 in a field whose bit is
+clear; a reader ignores a field whose bit is clear. Bit 0 covers offset 4, bit 1
+offset 20, bit 3 offsets 12 and 16, bit 4 offsets 24 and 28, bit 5 offset 8.
+Offset 1 is meaningful only with bit 0; offset 30 has no validity bit.
 
 A reader accepts samples longer than 32 bytes (later versions append). The
 values are the FILTERED convergence the preview showed, so playback is as

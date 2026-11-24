@@ -22,7 +22,9 @@ constexpr int kFormatVersion = 1;
 constexpr const char* kDxrNamespace = "http://ns.displayxr.org/stereo/1.0/";
 constexpr const char* kDxrPrefix = "dxr";
 
-// FORMAT.md 1.2. Pixel dimensions are ONE eye.
+// FORMAT.md 1.2. Pixel dimensions are the STORED image (one eye for the MPF still,
+// both eyes for the SBS export); the writer always sets them from the JPEG frame
+// header. One eye's size is StereoMeta::eyeWidth/eyeHeight.
 struct ExifMeta {
 	std::string make;                       // Build.MANUFACTURER
 	std::string model;                      // Build.MODEL

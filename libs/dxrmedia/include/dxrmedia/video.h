@@ -21,15 +21,32 @@ constexpr size_t kFrameSampleSize = 32;
 
 enum class ConvergenceSource : uint8_t { Auto = 0, Tap = 1, Manual = 2 };
 
-// FORMAT.md 3.3.
+// FORMAT.md 3.3 flags word.
+enum FrameFlags : uint16_t {
+	kFlagConvergenceValid = 1u << 0,          // convergence (offset 4)
+	kFlagFocusValid = 1u << 1,                // focusDistanceMm (offset 20)
+	kFlagSceneCut = 1u << 2,                  // a scene cut at this frame
+	kFlagDisparityRangeValid = 1u << 3,       // disparityNear + disparityFar (12, 16)
+	kFlagExposureValid = 1u << 4,             // exposureMs + iso (24, 28)
+	kFlagConvergenceDistanceValid = 1u << 5,  // convergenceDistanceMm (8)
+	kFlagsKnown = 0x3F,
+};
+
+// FORMAT.md 3.3. Set a *Valid bool only when the value is real: the encoder writes 0
+// in every field whose bit is clear, and the decoder zeroes such fields so a reader
+// cannot use them by accident.
 struct FrameMeta {
 	uint8_t version = 1;
 	ConvergenceSource convergenceSource = ConvergenceSource::Auto;
-	bool convergenceValid = false;      // flags bit 0
-	bool focusValid = false;            // flags bit 1
-	bool sceneCut = false;              // flags bit 2
-	uint16_t flags = 0;                 // on decode: the raw flags word (incl. unknown bits);
-	                                    // on encode: OR-ed with the three bools above
+	bool convergenceValid = false;          // bit 0
+	bool focusValid = false;                // bit 1
+	bool sceneCut = false;                  // bit 2
+	bool disparityRangeValid = false;       // bit 3
+	bool exposureValid = false;             // bit 4 (exposure and ISO)
+	bool convergenceDistanceValid = false;  // bit 5
+	// Decode: the raw flags word, including bits this version does not know.
+	// Encode: ignored; the word is built from the bools above (unknown bits are 0).
+	uint16_t flags = 0;
 	float convergence = 0;
 	float convergenceDistanceMm = 0;
 	float disparityNear = 0;
@@ -37,12 +54,13 @@ struct FrameMeta {
 	float focusDistanceMm = 0;
 	float exposureMs = 0;
 	uint16_t iso = 0;
-	int16_t rightMinusLeftUs = 0;
+	int16_t rightMinusLeftUs = 0;           // no validity bit
 };
 
 // Exactly 32 bytes, little-endian, version field forced to 1.
 std::array<uint8_t, kFrameSampleSize> encode_frame_meta(const FrameMeta& m);
-// Accepts samples of >= 32 bytes with version >= 1 (later versions append).
+// Accepts samples of >= 32 bytes with version >= 1 (later versions append). Fields
+// whose validity bit is clear come back 0.
 bool decode_frame_meta(const uint8_t* data, size_t size, FrameMeta& out);
 // Saturating conversion for the i16 field: (right - left) ns -> us.
 int16_t saturate_delta_us(int64_t rightMinusLeftNs);

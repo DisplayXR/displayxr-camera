@@ -201,13 +201,14 @@ bool sofSize(Bytes in, int& w, int& h) {
 	return false;
 }
 
-// One eye's size fills EyeWidth/EyeHeight and PixelX/YDimension when the caller left
-// them out (FORMAT.md 1.2, 1.3: both are one eye).
-void fillEyeSize(int w, int h, ExifMeta& exif, StereoMeta& stereo) {
-	if (!exif.pixelXDimension) exif.pixelXDimension = (uint32_t)w;
-	if (!exif.pixelYDimension) exif.pixelYDimension = (uint32_t)h;
-	if (!stereo.eyeWidth) stereo.eyeWidth = w;
-	if (!stereo.eyeHeight) stereo.eyeHeight = h;
+// FORMAT.md 1.2: EXIF PixelX/YDimension = the STORED image (always set from its frame
+// header, overriding the caller). FORMAT.md 1.3: dxr:EyeWidth/EyeHeight = one eye
+// (filled only when the caller left them out).
+void fillSizes(int storedW, int storedH, int eyeW, int eyeH, ExifMeta& exif, StereoMeta& stereo) {
+	exif.pixelXDimension = (uint32_t)storedW;
+	exif.pixelYDimension = (uint32_t)storedH;
+	if (!stereo.eyeWidth) stereo.eyeWidth = eyeW;
+	if (!stereo.eyeHeight) stereo.eyeHeight = eyeH;
 }
 
 bool buildHeaderSegments(const ExifMeta& exifMeta, const StereoMeta& stereo, std::vector<uint8_t>& o,
@@ -267,7 +268,7 @@ bool write_still(const StillInputs& in, const StillMeta& meta, std::vector<uint8
 			                " vs " + std::to_string(rw) + "x" + std::to_string(rh) + ")");
 			return false;
 		}
-		fillEyeSize(lw, lh, exifMeta, stereo);
+		fillSizes(lw, lh, lw, lh, exifMeta, stereo);
 	}
 
 	std::vector<std::vector<uint8_t>> rest(inputs.size());
@@ -327,7 +328,7 @@ bool write_sbs_still(Bytes sbs, const StillMeta& meta, std::vector<uint8_t>& out
 	stereo.disparityMapFar.reset();
 	ExifMeta exifMeta = meta.exif;
 	int w = 0, h = 0;
-	if (sofSize(sbs, w, h)) fillEyeSize(w / 2, h, exifMeta, stereo);
+	if (sofSize(sbs, w, h)) fillSizes(w, h, w / 2, h, exifMeta, stereo);
 	out = {0xFF, 0xD8};
 	if (!buildHeaderSegments(exifMeta, stereo, out, error)) { out.clear(); return false; }
 	out.insert(out.end(), rest.begin(), rest.end());
