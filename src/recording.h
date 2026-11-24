@@ -1,0 +1,131 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  The timing of a recording, without Android: which captured frames
+ *         and audio go into the file and at what media time (pauses cut out),
+ *         the timer the UI shows, and the per-frame metadata samples matched
+ *         to the encoder's output (FORMAT.md §3.3: one sample per video frame,
+ *         same timestamps). Pure; host-tested.
+ *
+ * Clocks. Every input time is CLOCK_MONOTONIC ns (camera capture times, the
+ * audio's input timestamps, the UI's clock). Media time is the same clock
+ * minus the paused time before the sample, so a clip never shows its pauses;
+ * the muxer turns the first sample's time into 0.
+ */
+
+#pragma once
+
+#include "dxrmedia/video.h"
+
+#include <cstdint>
+#include <deque>
+#include <vector>
+
+namespace dxrcam {
+
+class RecordingTimeline
+{
+public:
+	void
+	start(int64_t now_ns);
+	//! Pause / resume at the user's tap (no-ops in the wrong state).
+	void
+	pause(int64_t now_ns);
+	void
+	resume(int64_t now_ns);
+	bool
+	started() const
+	{
+		return started_;
+	}
+	bool
+	paused() const
+	{
+		return paused_;
+	}
+	//! What the UI timer shows: recorded time, pauses excluded.
+	double
+	elapsed_s(int64_t now_ns) const;
+	/*!
+	 * Media time of something captured at @p capture_ns, or false when it is
+	 * not recorded: captured before the start, or during a pause.
+	 */
+	bool
+	media_ns(int64_t capture_ns, int64_t *media) const;
+	//! Total paused time so far (closed pauses).
+	int64_t
+	paused_total_ns() const;
+
+private:
+	struct Pause
+	{
+		int64_t from, to; //!< to = INT64_MAX while open
+	};
+	bool started_ = false, paused_ = false;
+	int64_t start_ns_ = 0;
+	std::vector<Pause> pauses_;
+};
+
+/*!
+ * The video frames handed to the encoder, waiting for its output. The encoder
+ * may drop an input frame (rate control, a stall); its output timestamps are
+ * the input ones, so each output frame finds its metadata by time:
+ *  - entries older than the output by more than @p tolerance_us were dropped
+ *    by the encoder and are discarded;
+ *  - the oldest entry within the tolerance is the frame's metadata;
+ *  - none: a sample with no validity bit set (still one sample per frame).
+ */
+class FrameMetaQueue
+{
+public:
+	explicit FrameMetaQueue(int64_t tolerance_us = 12000) : tol_(tolerance_us) {}
+
+	//! A frame went to the encoder with media time @p pts_us. False (and nothing
+	//! queued) when it is not after the previous one: the caller skips that frame.
+	bool
+	push(int64_t pts_us, const dxrmedia::FrameMeta &m);
+
+	//! The encoder produced the frame at @p pts_us.
+	dxrmedia::FrameMeta
+	take(int64_t pts_us, bool *matched);
+
+	size_t
+	size() const
+	{
+		return q_.size();
+	}
+	uint64_t
+	unmatched() const
+	{
+		return unmatched_;
+	}
+	uint64_t
+	dropped() const
+	{
+		return dropped_;
+	}
+
+private:
+	struct Entry
+	{
+		int64_t pts_us;
+		dxrmedia::FrameMeta m;
+	};
+	int64_t tol_;
+	std::deque<Entry> q_;
+	bool have_last_ = false;
+	int64_t last_pts_ = 0;
+	uint64_t unmatched_ = 0, dropped_ = 0;
+};
+
+//! Interleaved 16-bit PCM: mono -> stereo by duplication (FORMAT.md §3.1).
+void
+mono_to_stereo(const int16_t *in, size_t frames, int16_t *out);
+
+//! The capture time of frame @p frame_index of an input stream, given one
+//! (frame position, time) pair the stream reported, at @p rate Hz.
+int64_t
+audio_frame_time_ns(int64_t ref_frame, int64_t ref_time_ns, int64_t frame_index, int32_t rate);
+
+} // namespace dxrcam
