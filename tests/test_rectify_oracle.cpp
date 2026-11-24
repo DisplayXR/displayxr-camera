@@ -180,6 +180,46 @@ main()
 		acceptance("vertical pair", synth::make_rig(LensModel::Radtan5, 1.0, nullptr, vert), false);
 	}
 
+	std::printf("vertical refinement: the app's corrected map vs the runtime's (v_offset / v_slope):\n");
+	{
+		for (LensModel m : {LensModel::Radtan5, LensModel::Radtan8, LensModel::Kb4}) {
+			const RawCalibration base = synth::make_rig(m);
+			const double A = 0.0021, B = -0.0035; // ~3 px, a row slope
+			struct u_stereo_rectify_input in = oracle_input(base, 1920, 1440);
+			in.v_offset = A;
+			in.v_slope = B;
+			struct u_stereo_rectify_result o;
+			CHECK(u_stereo_rectify_compute(&in, &o));
+			RawCalibration c = base;
+			c.vc.valid = true;
+			c.vc.A = A;
+			c.vc.B = B;
+			for (int e = 0; e < 2; e++) {
+				for (int i = 0; i < 9; i++) {
+					c.vc.rot[e][i] = o.rot[e][i / 3][i % 3]; // the service's R1 / R2
+				}
+			}
+			Rectification r;
+			std::string why;
+			CHECK(compute_rectification(c, 1920, 1440, RectifyOptions(), &r, &why));
+			// The same normalised (corrected) position through both maps lands on
+			// the same raw pixel: the two pinholes differ, the geometry must not.
+			double worst = 0;
+			for (double y = -0.3; y <= 0.3; y += 0.05) {
+				for (double x = -0.4; x <= 0.4; x += 0.05) {
+					for (uint32_t e = 0; e < 2; e++) {
+						double xa, ya, xb, yb;
+						const bool a = rect_to_raw(r, e, r.f * x + r.cx, r.f * y + r.cy, &xa, &ya);
+						const bool b = u_stereo_rectify_map_point(&o, e, o.f * x + o.cx, o.f * y + o.cy, &xb, &yb);
+						CHECK(a && b);
+						worst = std::max(worst, std::max(std::fabs(xa - xb), std::fabs(ya - yb)));
+					}
+				}
+			}
+			std::printf("  model %u: max raw-pixel difference %.2e px\n", (unsigned)m, worst);
+			CHECK(worst < 1e-6);
+		}
+	}
 	std::printf("app rectification vs the runtime's u_stereo_rectify:\n");
 	for (LensModel m : {LensModel::None, LensModel::Radtan5, LensModel::Radtan8, LensModel::Kb4}) {
 		const char *n = m == LensModel::None ? "synth none"

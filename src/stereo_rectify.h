@@ -59,6 +59,49 @@ struct Lens
 };
 
 //! The RAW calibration of a pair, as the runtime reported it for one mode.
+/*!
+ * The service's online vertical refinement (XR_DXR_stereo_camera §5.9), the
+ * part the app applies. The correction lives in the service's rectified frame
+ * (ray_rect = rot[e] * ray_raw, OpenCV R1 / R2 of the RAW calibration): there
+ * the uncorrected right rows sit at y_L + D(y), D(y) = A + B y in normalised
+ * coordinates (+y down); it is split symmetrically, the corrected output row
+ * y of eye e sampling the uncorrected row y (1 + s_e B / 2) + s_e A / 2,
+ * s_left = -1, s_right = +1, x unchanged.
+ *
+ * HOW THE APP APPLIES IT EXACTLY. Its own rectified frame differs from the
+ * service's only by the pinhole that maps normalised coordinates to pixels
+ * (f, cx, cy: a different field / principal point choice) IF it uses the same
+ * rotations. So, when a correction is applied, the app takes the service's
+ * rotations as its own (they equal its Bouguet ones to ~1e-10 rad, but the
+ * correction is defined against THEM: §5.9 "uses these rotations instead of
+ * its own") and applies the per-eye vertical affine in normalised coordinates,
+ * before its own pinhole:
+ *   output pixel (u, v) -> (x, y) = ((u - cx) / f, (v - cy) / f)
+ *   -> y_src = y g_e + h_e,  g_e = 1 + s_e B / 2,  h_e = s_e A / 2
+ *   -> raw ray = rot[e]^T (x, y_src, 1) -> lens model -> raw pixel.
+ * In the app's pixels the corrected rows then agree: for a point at y_L in the
+ * left eye the right eye's uncorrected y_R = y_L + A + B y_L, and the outputs
+ * are y_out = (y_src - h_e) / g_e, which agree to second order in A, B. No
+ * f / cx / cy rescaling is involved (normalised units are size-free; the
+ * measured size / f are informational). Keeping its own rotations and
+ * re-expressing D instead would need the homography rot_svc rot_app^T, which
+ * is the identity here: same result, more arithmetic.
+ */
+struct VerticalCorrection
+{
+	bool valid = false;  //!< apply it (accepted by the caller's confidence rule)
+	double A = 0, B = 0; //!< D(y) = A + B y, right minus left, normalised
+	double rot[2][9] = {{1, 0, 0, 0, 1, 0, 0, 0, 1}, {1, 0, 0, 0, 1, 0, 0, 0, 1}}; //!< the service's R1, R2
+};
+
+//! The angle between two rotations (row-major), radians.
+double
+rotation_angle_between(const double a[9], const double b[9]);
+
+//! A unit quaternion (x y z w) -> row-major rotation matrix.
+void
+rotation_from_quat(const float q_xyzw[4], double R[9]);
+
 struct RawCalibration
 {
 	bool valid = false;
@@ -67,6 +110,7 @@ struct RawCalibration
 	double R[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1}; //!< row-major, x_right = R x_left + T
 	double T_mm[3] = {0, 0, 0};
 	uint32_t generation = 0; //!< the frames' calibrationGeneration it came with
+	VerticalCorrection vc;   //!< the service's refinement to apply (spec §5.9), if any
 };
 
 //! The rectification the GPU pass applies (and the capture stage writes out).
@@ -85,6 +129,12 @@ struct Rectification
 	double raw_hfov_deg = 0;  //!< left raw lens, full width, for the log
 	double rect_hfov_deg = 0; //!< the output's horizontal field
 	uint32_t generation = 0;  //!< RawCalibration::generation it was built from
+	//! The vertical refinement applied (VerticalCorrection): the rotations are
+	//! then the service's, and output row y of eye e samples y * vgain + vshift.
+	bool corrected = false;
+	double v_offset = 0, v_slope = 0; //!< A, B as applied (part of "the rectification applied")
+	double vgain[2] = {1, 1}, vshift[2] = {0, 0};
+	double rot_deviation_rad = 0;     //!< the service's rotations vs the app's own Bouguet ones
 };
 
 struct RectifyOptions
@@ -158,6 +208,21 @@ rect_to_raw(const Rectification &r, uint32_t eye, double u, double v, double *x,
 //! Raw pixel of eye @p eye -> rectified output pixel. False when behind.
 bool
 raw_to_rect(const Rectification &r, uint32_t eye, double x, double y, double *u, double *v);
+
+/*!
+ * @p base with the vertical correction (A, B) instead of its own, keeping its
+ * pinhole (f, cx, cy: the picture does not zoom when an estimate arrives),
+ * when that still leaves no black border. @p base must already use the
+ * service's rotations (compute_rectification with a valid correction).
+ * @return false when the border check fails: rebuild with compute_rectification.
+ */
+bool
+rectification_with_correction(const Rectification &base, double A, double B, Rectification *out, bool check = true);
+
+//! How far apart two rectifications send the same output pixel (raw px, max
+//! over a 5 x 5 grid of both eyes): "the same map" for a cached LUT.
+double
+max_map_difference_px(const Rectification &a, const Rectification &b);
 
 //! True when every border pixel of both eyes' output samples inside its raw
 //! image ([0, W-1] x [0, H-1]): the "no black border" invariant.

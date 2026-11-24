@@ -9,6 +9,7 @@
 #pragma once
 
 #include "camera_modes.h"
+#include "refinement.h"
 #include "stereo_rectify.h"
 #include "view_math.h"
 
@@ -148,7 +149,9 @@ struct CameraStats
 	ModeDesc mode;               //!< the stream's mode (the default on v7)
 	bool mode_chained = false;   //!< asked for explicitly
 	RawCalibration raw_calib;    //!< RAW path: the runtime's RAW calibration of the stream's mode
-	Rectification rect;          //!< RAW path: the rectification the GPU pass applies
+	Rectification rect;          //!< RAW path: the rectification applied (incl. the vertical refinement: rect.v_offset / v_slope)
+	RefinementReport refinement; //!< RAW path: the service's latest vertical refinement, as reported
+	bool refinement_applied = false; //!< ... and whether the app applies it (refinement.h policy)
 	ControlCaps caps;
 	ControlState controls = ControlState::None;
 	CaptureResult result;        //!< the newest frame's

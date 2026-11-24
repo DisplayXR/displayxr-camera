@@ -636,8 +636,9 @@ RawPairSource::latest_luma()
 		}
 	}
 	const int64_t t0 = now_ns();
-	if (remap_rect_ != f->rect) {
-		// A new rectification (stream, mode or calibration): its LUT, once.
+	if (!remap_rect_ || (remap_rect_ != f->rect && max_map_difference_px(*remap_rect_, *f->rect) > 0.25)) {
+		// A new rectification (stream, mode, calibration, or a vertical
+		// correction that moved by more than a quarter pixel): its LUT, once.
 		if (!build_luma_remap(*f->rect, kLumaEyeW, &remap_)) {
 			return l;
 		}

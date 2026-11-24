@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 
 namespace dxrcam {
@@ -406,6 +407,13 @@ CameraStream::query_raw_calibration(uint64_t camera_id, const ModeDesc *mode, Ra
 		mi.eyeExtent = {(int32_t)mode->w, (int32_t)mode->h};
 		cal.next = &mi;
 	}
+	// The service's online vertical refinement (spec §5.9), read with it. A
+	// runtime before it leaves the struct untouched: flags 0 = none.
+	XrStereoCameraVerticalRefinementDXR ref = {XR_TYPE_STEREO_CAMERA_VERTICAL_REFINEMENT_DXR};
+	if (refinement_chain_ok_) {
+		ref.next = const_cast<void *>(cal.next);
+		cal.next = &ref;
+	}
 	bool consent_known;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
@@ -413,6 +421,14 @@ CameraStream::query_raw_calibration(uint64_t camera_id, const ModeDesc *mode, Ra
 	}
 	blocking_call_begin(!consent_known); // a consent point (§7.1): the dialog may come here
 	last_calib_result_ = calib_(instance_, camera_id, &cal);
+	if (last_calib_result_ == XR_ERROR_VALIDATION_FAILURE && refinement_chain_ok_) {
+		// A runtime that refuses the unknown chained struct: ask without it.
+		LOGW("camera: the runtime refused the chained vertical refinement: reading the calibration without it");
+		refinement_chain_ok_ = false;
+		cal.next = ref.next;
+		ref.flags = 0;
+		last_calib_result_ = calib_(instance_, camera_id, &cal);
+	}
 	blocking_call_end();
 	if (XR_FAILED(last_calib_result_)) {
 		LOGW("camera: RAW calibration -> %s (%d)", result_name(last_calib_result_), (int)last_calib_result_);
@@ -443,6 +459,52 @@ CameraStream::query_raw_calibration(uint64_t camera_id, const ModeDesc *mode, Ra
 	                    cal.rightFromLeft.orientation.z, cal.rightFromLeft.orientation.w};
 	const float p[3] = {cal.rightFromLeft.position.x, cal.rightFromLeft.position.y, cal.rightFromLeft.position.z};
 	extrinsics_from_right_pose(q, p, c.R, c.T_mm);
+	// The refinement, and whether to apply it (refinement.h).
+	RefinementReport &rr = refinement_;
+	rr = RefinementReport();
+	rr.present = refinement_chain_ok_ && (ref.flags != 0 || ref.windowCount != 0 || ref.matchCount != 0 ||
+	                                      ref.rectifyingRotation[0].w != 0.0f);
+	rr.valid = (ref.flags & XR_STEREO_CAMERA_VERTICAL_REFINEMENT_VALID_BIT_DXR) != 0;
+	rr.A = ref.verticalOffset;
+	rr.B = ref.verticalSlope;
+	for (int e = 0; e < 2; e++) {
+		rr.rot[e][0] = ref.rectifyingRotation[e].x;
+		rr.rot[e][1] = ref.rectifyingRotation[e].y;
+		rr.rot[e][2] = ref.rectifyingRotation[e].z;
+		rr.rot[e][3] = ref.rectifyingRotation[e].w;
+	}
+	rr.measured_w = (uint32_t)ref.measuredEyeExtent.width;
+	rr.measured_h = (uint32_t)ref.measuredEyeExtent.height;
+	rr.measured_f = ref.measuredFocalLength;
+	rr.residual_px = ref.residualPx;
+	rr.matches = ref.matchCount;
+	rr.windows = ref.windowCount;
+	rr.updates = ref.updateCount;
+	std::string rwhy;
+	RefinementPolicy policy;
+#ifdef __ANDROID__
+	{
+		// Debug: `setprop debug.dxrcam.refine_min_matches N` (device checks in a dark room).
+		char v[PROP_VALUE_MAX] = {0};
+		__system_property_get("debug.dxrcam.refine_min_matches", v);
+		if (v[0] != 0) {
+			policy.min_matches = (uint32_t)std::atoi(v);
+		}
+	}
+#endif
+	if (refinement_accepted(rr, policy, &rwhy)) {
+		c.vc.valid = true;
+		c.vc.A = rr.A;
+		c.vc.B = rr.B;
+		for (int e = 0; e < 2; e++) {
+			rotation_from_quat(rr.rot[e], c.vc.rot[e]);
+		}
+	}
+	const std::string rl = describe(rr) + " -> " + rwhy;
+	if (rl != last_refinement_log_) { // once per change
+		last_refinement_log_ = rl;
+		LOGW("camera: vertical refinement: %s", rl.c_str());
+	}
 	LOGW("camera: RAW calibration %ux%u model %d/%d; L f=%.2f/%.2f c=%.2f/%.2f k=[%.5f %.5f %.5f %.5f %.5f %.5f %.5f "
 	     "%.5f]; R f=%.2f/%.2f c=%.2f/%.2f k=[%.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f]; right camera in the left frame "
 	     "q=(%.6f %.6f %.6f %.6f) p=(%.3f %.3f %.3f) mm; baseline %.3f mm",
@@ -472,6 +534,97 @@ rectified_from(const Rectification &r)
 }
 
 } // namespace
+
+namespace {
+
+bool
+same_raw_geometry(const RawCalibration &a, const RawCalibration &b)
+{
+	if (a.width != b.width || a.height != b.height) {
+		return false;
+	}
+	for (int e = 0; e < 2; e++) {
+		const Lens &x = a.eye[e], &y = b.eye[e];
+		if (x.fx != y.fx || x.fy != y.fy || x.cx != y.cx || x.cy != y.cy || x.model != y.model) {
+			return false;
+		}
+		for (int i = 0; i < 8; i++) {
+			if (x.k[i] != y.k[i]) {
+				return false;
+			}
+		}
+	}
+	for (int i = 0; i < 9; i++) {
+		if (a.R[i] != b.R[i]) {
+			return false;
+		}
+	}
+	return a.T_mm[0] == b.T_mm[0] && a.T_mm[1] == b.T_mm[1] && a.T_mm[2] == b.T_mm[2];
+}
+
+} // namespace
+
+void
+CameraStream::apply_new_calibration(const RawCalibration &rcal, uint32_t generation)
+{
+	// Only the vertical correction moved: keep the pinhole (no zoom) and ease
+	// the rows from where they are to the new estimate. Anything else (new
+	// intrinsics or extrinsics, or a border the kept pinhole would break):
+	// rebuild the rectification and switch at once.
+	if (rect_ && rect_->valid && same_raw_geometry(rcal, raw_cal_) && !rcal.vc.valid && !rect_->corrected) {
+		// Nothing the app applies changed (e.g. an estimate it does not trust yet).
+		raw_cal_ = rcal;
+		std::lock_guard<std::mutex> lk(mutex_);
+		stats_.refinement = refinement_;
+		stats_.refinement_applied = false;
+		return;
+	}
+	if (rect_ && rect_->valid && same_raw_geometry(rcal, raw_cal_)) {
+		Rectification base = *rect_;
+		if (rcal.vc.valid) {
+			if (!rect_->corrected) {
+				base.rot_deviation_rad = std::max(rotation_angle_between(rcal.vc.rot[0], base.rot[0]),
+				                                  rotation_angle_between(rcal.vc.rot[1], base.rot[1]));
+			}
+			std::memcpy(base.rot, rcal.vc.rot, sizeof(base.rot)); // the correction's own frame
+		}
+		const float ta = rcal.vc.valid ? (float)rcal.vc.A : 0.0f, tb = rcal.vc.valid ? (float)rcal.vc.B : 0.0f;
+		const float fa = (float)rect_->v_offset, fb = (float)rect_->v_slope;
+		Rectification end, mid;
+		if (rectification_with_correction(base, ta, tb, &end) &&
+		    rectification_with_correction(base, 0.5f * (fa + ta), 0.5f * (fb + tb), &mid)) {
+			base.generation = generation;
+			ramp_base_ = base;
+			ramp_.start(fa, fb, ta, tb);
+			raw_cal_ = rcal;
+			LOGW("camera: calibration generation %u: vertical refinement %+.2f px -> %+.2f px (eased in)", generation,
+			     fa * base.f, ta * base.f);
+			std::lock_guard<std::mutex> lk(mutex_);
+			stats_.raw_calib = rcal;
+			stats_.refinement = refinement_;
+			stats_.refinement_applied = rcal.vc.valid;
+			return;
+		}
+	}
+	Rectification rect;
+	std::string why;
+	if (!compute_rectification(rcal, mode_.w, mode_.h, RectifyOptions(), &rect, &why)) {
+		LOGW("camera: calibration generation %u: cannot rebuild the rectification (%s); keeping the previous one",
+		     generation, why.c_str());
+		return;
+	}
+	rect.generation = generation;
+	ramp_ = CorrectionRamp();
+	rect_ = std::make_shared<const Rectification>(rect);
+	raw_cal_ = rcal;
+	LOGW("camera: calibration generation %u: %s", generation, describe(rect).c_str());
+	std::lock_guard<std::mutex> lk(mutex_);
+	stats_.raw_calib = rcal;
+	stats_.rect = rect;
+	stats_.calib = rectified_from(rect);
+	stats_.refinement = refinement_;
+	stats_.refinement_applied = rcal.vc.valid;
+}
 
 OpenResult
 CameraStream::open_stream(Facing want, double now)
@@ -830,6 +983,8 @@ CameraStream::open_stream(Facing want, double now)
 		mode_ = mode;
 		mode_chained_ = chain;
 		rect_ = raw ? std::make_shared<const Rectification>(rect) : nullptr;
+		raw_cal_ = rcal;
+		ramp_ = CorrectionRamp();
 		cam_state_ = (int32_t)cam.state;
 		sent_ = ControlWish();
 		sent_any_ = false;
@@ -853,6 +1008,8 @@ CameraStream::open_stream(Facing want, double now)
 		stats_.mode_chained = chain;
 		stats_.raw_calib = raw ? rcal : RawCalibration();
 		stats_.rect = raw ? rect : Rectification();
+		stats_.refinement = raw ? refinement_ : RefinementReport();
+		stats_.refinement_applied = raw && rcal.vc.valid;
 		stats_.caps = cc;
 		stats_.controls = ControlState::None;
 		stats_.result = CaptureResult();
@@ -1179,25 +1336,16 @@ CameraStream::run()
 				calib_generation_ = fr.calibrationGeneration;
 			} else if (fr.calibrationGeneration != calib_generation_) {
 				if (raw_) {
-					// The RAW numbers changed (a mode switch, a new calibration):
-					// re-read them for this mode and rebuild the rectification.
+					// The RAW numbers or the service's vertical refinement changed:
+					// re-read them for this mode (§5.9: a new correction moves the
+					// generation for RAW streams too).
 					RawCalibration rcal;
-					Rectification rect;
-					std::string why;
-					if (query_raw_calibration(camera_id_, &mode_, &rcal) &&
-					    compute_rectification(rcal, mode_.w, mode_.h, RectifyOptions(), &rect, &why)) {
-						rcal.generation = rect.generation = fr.calibrationGeneration;
-						rect_ = std::make_shared<const Rectification>(rect);
-						LOGW("camera: calibration generation %u: %s", fr.calibrationGeneration,
-						     describe(rect).c_str());
-						std::lock_guard<std::mutex> lk(mutex_);
-						stats_.raw_calib = rcal;
-						stats_.rect = rect;
-						stats_.calib = rectified_from(rect);
+					if (query_raw_calibration(camera_id_, &mode_, &rcal)) {
+						rcal.generation = fr.calibrationGeneration;
+						apply_new_calibration(rcal, fr.calibrationGeneration);
 					} else {
-						LOGW("camera: calibration generation %u: cannot rebuild the rectification (%s); keeping "
-						     "the previous one",
-						     fr.calibrationGeneration, why.c_str());
+						LOGW("camera: calibration generation %u: cannot re-read it; keeping the previous one",
+						     fr.calibrationGeneration);
 					}
 				} else {
 					// The runtime's rectification changed: re-read its numbers.
@@ -1243,6 +1391,21 @@ CameraStream::run()
 			// RAW frames carry the rectification of exactly these pixels. A RAW
 			// frame without one (a RECTIFIED stream the runtime could not rectify
 			// delivers RAW, flagged, spec §5.1) is NEVER shown or measured.
+			if (raw_ && ramp_.active()) {
+				// A new vertical correction, eased in over a few frames (the pinhole
+				// is kept: the picture does not zoom, the rows slide into place).
+				float ra = 0, rb = 0;
+				const bool more = ramp_.step(&ra, &rb);
+				Rectification r;
+				rectification_with_correction(ramp_base_, ra, rb, &r, false); // endpoints were checked
+				r.generation = ramp_base_.generation;
+				rect_ = std::make_shared<const Rectification>(r);
+				if (!more) {
+					LOGW("camera: vertical refinement eased in: %s", describe(r).c_str());
+					std::lock_guard<std::mutex> lk(mutex_);
+					stats_.rect = r;
+				}
+			}
 			f.rect = (!f.rectified && raw_) ? rect_ : nullptr;
 			if (!frame_displayable(!f.rectified, f.rect != nullptr)) {
 				if (raw_drops_++ == 0) {
