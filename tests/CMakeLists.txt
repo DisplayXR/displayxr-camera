@@ -36,8 +36,10 @@ add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/capture_geometry.cpp
     ${REPO_ROOT}/src/capture_meta.cpp
     ${REPO_ROOT}/src/recording.cpp
-    ${REPO_ROOT}/src/thumbnail.cpp)
+    ${REPO_ROOT}/src/thumbnail.cpp
+    ${REPO_ROOT}/src/jpeg_encode.cpp)
 target_include_directories(dxrcam_core PUBLIC ${REPO_ROOT}/src ${REPO_ROOT}/shaders)
+target_include_directories(dxrcam_core PRIVATE ${REPO_ROOT}/third_party/stb)
 # The format library (docs/FORMAT.md): the capture metadata is written with it.
 add_subdirectory(${REPO_ROOT}/libs/dxrmedia ${CMAKE_BINARY_DIR}/dxrmedia)
 # camui's core (no graphics API) for the UiInputs -> camui::State mapping.
@@ -57,7 +59,7 @@ foreach(t test_convergence test_view_math test_ui_inputs test_camui_state test_c
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
-target_include_directories(test_capture_meta PRIVATE ${REPO_ROOT}/third_party/stb)
+
 
 # Cross-check against the runtime's own CPU rectifier (HOST TEST ONLY; the app
 # never links runtime code, CLAUDE.md rule 1). Off unless a runtime checkout is

@@ -7,6 +7,7 @@
 
 #include "jpeg_encode.h"
 
+#define STB_IMAGE_WRITE_STATIC // another file of the app has its own copy (the debug dumps)
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STBIW_ASSERT(x) ((void)0)
 #include "stb_image_write.h"

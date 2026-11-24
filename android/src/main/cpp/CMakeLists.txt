@@ -20,7 +20,7 @@ if(NOT GLSLANG)
     message(FATAL_ERROR "glslangValidator is required (the Vulkan SDK or `brew install glslang`)")
 endif()
 set(SHADER_HEADERS "")
-foreach(S fullscreen.vert preview.frag rectify.frag hud.vert hud.frag)
+foreach(S fullscreen.vert preview.frag rectify.frag capture.frag hud.vert hud.frag)
     string(REPLACE "." "_" VN "${S}")
     set(HDR "${CMAKE_CURRENT_BINARY_DIR}/${S}.h")
     add_custom_command(
@@ -45,6 +45,9 @@ target_link_libraries(dxr_autoconv PUBLIC m)
 # ── The camera UI module (src/ui, its README is the integration contract) ──
 add_subdirectory(${REPO_ROOT}/src/ui ${CMAKE_CURRENT_BINARY_DIR}/camui)
 
+# ── The file format (docs/FORMAT.md): every capture is written with it ──
+add_subdirectory(${REPO_ROOT}/libs/dxrmedia ${CMAKE_CURRENT_BINARY_DIR}/dxrmedia)
+
 find_package(OpenXR REQUIRED CONFIG)
 
 add_library(displayxr_camera SHARED
@@ -52,6 +55,9 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/camera_controller.cpp
     ${REPO_ROOT}/src/camera_modes.cpp
     ${REPO_ROOT}/src/camera_stream.cpp
+    ${REPO_ROOT}/src/capture_geometry.cpp
+    ${REPO_ROOT}/src/capture_meta.cpp
+    ${REPO_ROOT}/src/capture_pass.cpp
     ${REPO_ROOT}/src/camui_overlay.cpp
     ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/convergence.cpp
@@ -60,12 +66,17 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/focus_controller.cpp
     ${REPO_ROOT}/src/frame_layout.cpp
     ${REPO_ROOT}/src/host_intents.cpp
+    ${REPO_ROOT}/src/jpeg_encode.cpp
     ${REPO_ROOT}/src/nv12_pair_source.cpp
     ${REPO_ROOT}/src/preview_renderer.cpp
     ${REPO_ROOT}/src/raw_pair_source.cpp
+    ${REPO_ROOT}/src/recording.cpp
     ${REPO_ROOT}/src/refinement.cpp
     ${REPO_ROOT}/src/stereo_rectify.cpp
+    ${REPO_ROOT}/src/still_capture.cpp
+    ${REPO_ROOT}/src/thumbnail.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp
+    ${REPO_ROOT}/src/video_recorder.cpp
     ${REPO_ROOT}/src/view_math.cpp
     ${REPO_ROOT}/src/vk_util.cpp
     ${SHADER_HEADERS})
@@ -91,6 +102,8 @@ set_source_files_properties(
     ${REPO_ROOT}/src/stereo_rectify.cpp
     ${REPO_ROOT}/src/convergence.cpp
     ${REPO_ROOT}/src/depth_math.cpp
+    ${REPO_ROOT}/src/thumbnail.cpp
+    ${REPO_ROOT}/src/jpeg_encode.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
 target_compile_options(dxr_autoconv PRIVATE -O2)
 
@@ -103,9 +116,12 @@ endif()
 target_link_libraries(displayxr_camera
     camui_vk
     camui
+    dxrmedia
     native_app_glue
     dxr_autoconv
     OpenXR::openxr_loader
     vulkan
+    mediandk
+    aaudio
     android
     log)

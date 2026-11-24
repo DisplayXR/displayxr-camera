@@ -12,6 +12,9 @@
 //   4. In a debug build (-PdxrcamDebugHud=1) the readout's text is laid out here
 //      and handed to native as an RGBA bitmap. The UI itself is camui, drawn natively.
 //   5. Full screen, screen kept on.
+//   6. Capture (stage 3): publishing finished files from app-private storage to
+//      MediaStore (DCIM/DisplayXR) on a worker thread, the shutter's sound and
+//      tap, and RECORD_AUDIO (asked on the first video start).
 // The DisplayXR client library (androidx.startup) wakes the runtime; nothing
 // to call from here.
 
@@ -20,6 +23,7 @@ package com.displayxr.camera
 import android.Manifest
 import android.app.AlertDialog
 import android.app.NativeActivity
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -31,22 +35,31 @@ import android.graphics.Point
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.hardware.display.DisplayManager
+import android.media.MediaActionSound
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.util.Log
 import android.view.Choreographer
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
+import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : NativeActivity() {
 
     companion object {
         private const val TAG = "displayxr_camera"
         private const val REQUEST_CAMERA = 7
+        private const val REQUEST_AUDIO = 8
+        private const val PREFS = "capture"
+        private const val PREF_AUDIO_ASKED = "audio_asked"
 
         init {
             System.loadLibrary("displayxr_camera")
@@ -66,6 +79,12 @@ class MainActivity : NativeActivity() {
     private external fun nativeResetInput()
     private external fun nativeTakePermissionRequest(): Boolean
     private external fun nativeTakeSettingsRequest(): Boolean
+    private external fun nativeSetDeviceInfo(make: String, model: String, version: String)
+    private external fun nativeTakePublishRequest(): String?
+    private external fun nativeOnPublished(name: String, uri: String, ok: Boolean)
+    private external fun nativeTakeFeedback(): Int
+    private external fun nativeTakeAudioPermissionRequest(): Boolean
+    private external fun nativeSetAudioPermission(granted: Boolean, decided: Boolean)
 
     private val locationOnScreen = IntArray(2)
     private var lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
@@ -80,6 +99,10 @@ class MainActivity : NativeActivity() {
             try {
                 if (nativeTakePermissionRequest()) requestCameraPermission()
                 if (nativeTakeSettingsRequest()) openAppSettings()
+                if (nativeTakeAudioPermissionRequest()) requestAudioPermission()
+                while (true) publish(nativeTakePublishRequest() ?: break)
+                val fb = nativeTakeFeedback()
+                if (fb != 0) shutterFeedback(fb)
             } catch (_: Throwable) {
             }
             val now = frameTimeNanos / 1_000_000
@@ -240,6 +263,12 @@ class MainActivity : NativeActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_AUDIO) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_AUDIO_ASKED, true).apply()
+            Log.w(TAG, "RECORD_AUDIO ${if (hasAudio()) "granted" else "refused: clips are recorded without sound"}")
+            pushAudioPermission()
+            return
+        }
         if (requestCode == REQUEST_CAMERA) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             // Refused, and Android will not show the rationale again: denied for good.
@@ -247,6 +276,83 @@ class MainActivity : NativeActivity() {
             Log.w(TAG, "CAMERA permission ${if (granted) "granted" else if (permanentlyDenied) "denied for good" else "refused"}")
             pushPermission()
         }
+    }
+
+    // ---- capture: publish, feedback, microphone ----
+    // One thread: files are published in the order they were finished.
+    private val publisher = Executors.newSingleThreadExecutor()
+    private val sound = MediaActionSound()
+
+    // "path\nname\nmime\nvideo\ndate_ms" from native. The file is complete and
+    // finalised in app-private storage; it reaches the gallery only whole
+    // (IS_PENDING until the copy is done), then the private copy goes.
+    private fun publish(req: String) {
+        val p = req.split('\n')
+        if (p.size < 5) return
+        val path = p[0]
+        val name = p[1]
+        val mime = p[2]
+        val video = p[3] == "1"
+        val date = p[4].toLongOrNull() ?: System.currentTimeMillis()
+        publisher.execute {
+            var uri: android.net.Uri? = null
+            var ok = false
+            try {
+                val collection = if (video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/DisplayXR")
+                    put(MediaStore.MediaColumns.DATE_TAKEN, date)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                uri = contentResolver.insert(collection, values) ?: throw java.io.IOException("MediaStore insert refused")
+                contentResolver.openOutputStream(uri)!!.use { out ->
+                    File(path).inputStream().use { it.copyTo(out, 1 shl 20) }
+                }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+                ok = true
+                File(path).delete()
+            } catch (t: Throwable) {
+                Log.w(TAG, "publish $name failed; it stays in app storage", t)
+                try { uri?.let { contentResolver.delete(it, null, null) } } catch (_: Throwable) {}
+                uri = null
+            }
+            try { nativeOnPublished(name, uri?.toString() ?: "", ok) } catch (_: Throwable) {}
+        }
+    }
+
+    // 1 still taken, 2 recording started, 3 recording stopped, 4 nothing saved.
+    private fun shutterFeedback(kind: Int) {
+        val view = window?.decorView ?: return
+        when (kind) {
+            1 -> sound.play(MediaActionSound.SHUTTER_CLICK)
+            2 -> sound.play(MediaActionSound.START_VIDEO_RECORDING)
+            3 -> sound.play(MediaActionSound.STOP_VIDEO_RECORDING)
+        }
+        view.performHapticFeedback(
+            if (kind == 4) HapticFeedbackConstants.LONG_PRESS else HapticFeedbackConstants.VIRTUAL_KEY,
+        )
+    }
+
+    private fun hasAudio() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    private fun pushAudioPermission() {
+        val granted = hasAudio()
+        val asked = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_AUDIO_ASKED, false)
+        try { nativeSetAudioPermission(granted, granted || asked) } catch (_: Throwable) {}
+    }
+
+    // Asked once, on the first video start; a refusal records silent clips.
+    private fun requestAudioPermission() {
+        if (hasAudio()) {
+            pushAudioPermission()
+            return
+        }
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO)
     }
 
     // ---- runtime missing ----
@@ -283,6 +389,14 @@ class MainActivity : NativeActivity() {
         intent?.getStringExtra("facing")?.let { f ->
             try { nativeSetFacing(f == "front") } catch (_: Throwable) {}
         }
+        try {
+            val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+            nativeSetDeviceInfo(Build.MANUFACTURER ?: "", Build.MODEL ?: "", version)
+        } catch (_: Throwable) {}
+        sound.load(MediaActionSound.SHUTTER_CLICK)
+        sound.load(MediaActionSound.START_VIDEO_RECORDING)
+        sound.load(MediaActionSound.STOP_VIDEO_RECORDING)
+        pushAudioPermission()
         pushRotation()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, null)
         checkCameraPermission()
@@ -319,6 +433,7 @@ class MainActivity : NativeActivity() {
         super.onResume()
         pushRotation()
         pushPermission() // it may have changed in the settings while we were away
+        pushAudioPermission()
         if (!pollRunning) {
             lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
             lastHud = null
@@ -335,6 +450,9 @@ class MainActivity : NativeActivity() {
     }
 
     override fun onDestroy() {
+        // Queued publishes still finish (the executor's thread outlives the
+        // activity in this process); nothing new is accepted.
+        publisher.shutdown()
         try {
             (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         } catch (_: Throwable) {

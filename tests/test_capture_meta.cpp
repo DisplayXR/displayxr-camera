@@ -10,26 +10,28 @@
 #include "dxrmedia/stills.h"
 #include "dxrmedia/xmp.h"
 
-#define STB_IMAGE_WRITE_IMPLEMENTATION
-#include "stb_image_write.h"
+#include "jpeg_encode.h"
 
 #include <cmath>
 #include <vector>
 
 using namespace dxrcam;
 
-static void
-to_vec(void *ctx, void *data, int size)
-{
-	auto *v = static_cast<std::vector<uint8_t> *>(ctx);
-	v->insert(v->end(), (uint8_t *)data, (uint8_t *)data + size);
-}
-
+// Through the app's own encoder (stb on the host): a side-by-side RGBA buffer,
+// one eye per call, the way still_capture.cpp hands its read-back over.
 static std::vector<uint8_t>
 jpeg(int w, int h, uint8_t shade)
 {
-	std::vector<uint8_t> px((size_t)w * h * 3, shade), out;
-	stbi_write_jpg_to_func(to_vec, &out, w, h, 3, px.data(), 90);
+	std::vector<uint8_t> sbs((size_t)2 * w * h * 4, 255), out;
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			uint8_t *p = &sbs[((size_t)y * 2 * w + x) * 4];
+			p[0] = p[1] = p[2] = shade;
+		}
+	}
+	bool platform = true;
+	CHECK(encode_jpeg(sbs.data(), (uint32_t)w, (uint32_t)h, (uint32_t)(2 * w * 4), 90, &out, &platform));
+	CHECK(!platform);
 	return out;
 }
 

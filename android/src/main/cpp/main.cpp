@@ -26,6 +26,7 @@
 #include <android/log.h>
 #include <android_native_app_glue.h>
 #include <jni.h>
+#include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <time.h>
 #include <unistd.h>
@@ -42,6 +43,8 @@
 #include <openxr/XR_DXR_stereo_comfort.h>
 
 #include "camera_stream.h"
+#include "capture_host.h"
+#include "capture_meta.h"
 #include "convergence.h"
 #include "camui_overlay.h"
 #include "camui_state.h"
@@ -53,6 +56,9 @@
 #include "nv12_pair_source.h"
 #include "preview_renderer.h"
 #include "rate_limit.h"
+#include "recording.h"
+#include "still_capture.h"
+#include "video_recorder.h"
 #include "raw_pair_source.h"
 #include "ui_inputs.h"
 #include "view_math.h"
@@ -110,6 +116,16 @@ std::atomic<bool> g_permission{false};
 std::atomic<bool> g_permission_denied{false}; //!< "don't ask again": only the settings page can grant it
 std::atomic<bool> g_settings_request{false};  //!< the camera card asks the activity to open the app's settings
 std::atomic<int> g_want_front{-1}; // -1 = not set by an intent
+// Capture (stage 3): what the activity does for the capture stage, polled from
+// its frame callback (the publish copy runs on its own thread there).
+std::mutex g_publish_mutex;
+std::deque<PublishRequest> g_publish_queue;
+std::atomic<int> g_feedback{0};                 //!< CaptureFeedback, latest wins
+std::atomic<bool> g_audio_request{false};      //!< native asks the activity for RECORD_AUDIO
+std::atomic<bool> g_audio_granted{false};
+std::atomic<bool> g_audio_decided{false};      //!< asked once (this install), answered
+std::mutex g_device_mutex;
+std::string g_make, g_model, g_app_version;
 struct WinRect
 {
 	int32_t x = 0, y = 0, w = 0, h = 0, pw = 0, ph = 0, id = 0;
@@ -206,6 +222,21 @@ struct Run
 	DebugHud g_hud; //!< debug readout over the UI (build with -PdxrcamDebugHud=1)
 	#endif
 	ConnectionGate g_gate; //!< camera calls that may block vs the frame loop (camera_stream.h)
+	// Capture (src/still_capture.h, src/video_recorder.h).
+	CaptureHost g_capture_host;
+	StillCapture g_still;
+	VideoRecorder g_video;
+	VideoVulkanCaps g_video_caps;
+	bool g_capture_ready = false;
+	bool g_record_after_audio_answer = false; //!< the first video start waits for the RECORD_AUDIO answer
+	ConvergenceSnapshot g_frame_conv;          //!< this frame's convergence, of the shown stream
+	uint32_t g_last_cuts = 0;
+	uint64_t g_frame_conv_gen = 0;             //!< the stream g_frame_conv belongs to
+	float idle_fps = 0, rec_fps_sum = 0;       //!< viewfinder rate before / while recording
+	uint32_t rec_fps_n = 0;
+	float rec_fps_before = 0;
+	int64_t rec_cost_t0 = 0, rec_cost_ns = 0;
+	uint32_t rec_cost_n = 0;
 	std::atomic<bool> g_pipeline_ready{false};
 
 	// ---- threads ----
@@ -404,6 +435,25 @@ struct Run
 		app.apiVersion = VK_MAKE_VERSION(XR_VERSION_MAJOR(g_vk_version), XR_VERSION_MINOR(g_vk_version), 0);
 		VkInstanceCreateInfo vci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 		vci.pApplicationInfo = &app;
+		// The video encoder's input Surface is drawn with a Vulkan swapchain.
+		std::vector<const char *> iexts;
+		{
+			uint32_t n = 0;
+			vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+			std::vector<VkExtensionProperties> ip(n);
+			vkEnumerateInstanceExtensionProperties(nullptr, &n, ip.data());
+			bool surf = false, asurf = false;
+			for (const auto &e : ip) {
+				surf = surf || std::strcmp(e.extensionName, VK_KHR_SURFACE_EXTENSION_NAME) == 0;
+				asurf = asurf || std::strcmp(e.extensionName, "VK_KHR_android_surface") == 0;
+			}
+			if (surf && asurf) {
+				iexts = {VK_KHR_SURFACE_EXTENSION_NAME, "VK_KHR_android_surface"};
+				g_video_caps.surface = true;
+			}
+		}
+		vci.enabledExtensionCount = (uint32_t)iexts.size();
+		vci.ppEnabledExtensionNames = iexts.data();
 		XrVulkanInstanceCreateInfoKHR xci = {XR_TYPE_VULKAN_INSTANCE_CREATE_INFO_KHR};
 		xci.systemId = g_system;
 		xci.pfnGetInstanceProcAddr = &vkGetInstanceProcAddr;
@@ -443,6 +493,30 @@ struct Run
 		dci.queueCreateInfoCount = 1;
 		dci.pQueueCreateInfos = &qci;
 		dci.pEnabledFeatures = &feats;
+		std::vector<const char *> dexts;
+		{
+			uint32_t n = 0;
+			vkEnumerateDeviceExtensionProperties(g_vk.phys, nullptr, &n, nullptr);
+			std::vector<VkExtensionProperties> dp(n);
+			vkEnumerateDeviceExtensionProperties(g_vk.phys, nullptr, &n, dp.data());
+			for (const auto &e : dp) {
+				if (std::strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME) == 0) {
+					g_video_caps.swapchain = true;
+				} else if (std::strcmp(e.extensionName, VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME) == 0) {
+					g_video_caps.display_timing = true;
+				}
+			}
+			if (g_video_caps.surface && g_video_caps.swapchain) {
+				dexts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+				if (g_video_caps.display_timing) {
+					dexts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+				}
+			} else {
+				g_video_caps.display_timing = false;
+			}
+		}
+		dci.enabledExtensionCount = (uint32_t)dexts.size();
+		dci.ppEnabledExtensionNames = dexts.data();
 		XrVulkanDeviceCreateInfoKHR xdi = {XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
 		xdi.systemId = g_system;
 		xdi.pfnGetInstanceProcAddr = &vkGetInstanceProcAddr;
@@ -453,6 +527,7 @@ struct Run
 			return false;
 		}
 		vkGetDeviceQueue(g_vk.device, g_vk.queue_family, 0, &g_vk.queue);
+		g_video_caps.instance = g_vk_instance;
 		return true;
 	}
 
@@ -1099,6 +1174,15 @@ struct Run
 			g_reticle_serial++;
 		}
 		apply_focus_commands(c);
+		if (c.shutter) {
+			on_shutter();
+		}
+		if (c.pause_resume) {
+			g_video.pause_resume(mono_ns());
+		}
+		if (c.open_review) {
+			LOGW("capture: the Review screen is the next stage");
+		}
 		if (c.automatic) {
 			g_conv.automatic();
 		}
@@ -1215,6 +1299,119 @@ struct Run
 		     old_cv ? old_c : 0.0f);
 	}
 
+	// ============================================================================
+	// Capture (stage 3): stills and video, src/still_capture.* src/video_recorder.*
+	// ============================================================================
+
+	//! The moment of the shutter, from the frame on screen's OWN stream.
+	bool
+	make_shot(ShotContext *ctx)
+	{
+		ctx->frame = g_camera->latest();
+		if (!ctx->frame || !ctx->frame->id.valid) {
+			return false;
+		}
+		ctx->cs = g_camera->stats();
+		ctx->cs_matches = ctx->cs.stream_generation == ctx->frame->id.generation;
+		if (g_frame_conv_gen == ctx->frame->id.generation) {
+			ctx->conv = g_frame_conv;
+		}
+		ctx->rotation_cw = upright_rotation(ctx->frame->id.orientation_deg, (uint32_t)g_rotation.load(),
+		                                    ctx->frame->id.facing, g_natural_portrait.load());
+		ctx->time = wall_time_now();
+		ctx->t_ns = mono_ns();
+		return true;
+	}
+
+	void
+	start_recording()
+	{
+		ShotContext ctx;
+		std::string why;
+		if (!make_shot(&ctx)) {
+			why = "no camera picture yet";
+		} else {
+			rec_fps_before = idle_fps;
+			rec_fps_sum = 0;
+			rec_fps_n = 0;
+			if (g_video.start(ctx, ctx.frame->width / 2, ctx.frame->height, g_audio_granted.load(), &why)) {
+				return;
+			}
+		}
+		LOGW("video: NOT started: %s", why.c_str());
+		g_feedback = (int)CaptureFeedback::Failed;
+	}
+
+	void
+	stop_recording(const char *why)
+	{
+		const VideoRecorder::State st = g_video.state();
+		if (st != VideoRecorder::State::Recording && st != VideoRecorder::State::Paused) {
+			return;
+		}
+		LOGW("video: stop (%s); viewfinder %.1f fps before recording, %.1f fps while recording (mean of %u windows)",
+		     why, rec_fps_before, rec_fps_n ? rec_fps_sum / rec_fps_n : 0.0f, rec_fps_n);
+		g_video.stop();
+	}
+
+	void
+	on_shutter()
+	{
+		if (!g_capture_ready) {
+			LOGW("capture: not available (no storage directory or no GPU pass)");
+			return;
+		}
+		if (g_host_ui.mode == camui::Mode::Photo) {
+			if (g_still.busy()) {
+				LOGW("still: still being taken: shutter ignored");
+				return;
+			}
+			ShotContext ctx;
+			if (!make_shot(&ctx)) {
+				LOGW("still: NOT taken: no camera picture yet");
+				g_feedback = (int)CaptureFeedback::Failed;
+				return;
+			}
+			g_still.shoot(ctx);
+			return;
+		}
+		switch (g_video.state()) {
+		case VideoRecorder::State::Recording:
+		case VideoRecorder::State::Paused: stop_recording("the shutter"); break;
+		case VideoRecorder::State::Finishing: LOGW("video: the previous clip is still being saved"); break;
+		case VideoRecorder::State::Idle:
+			if (!g_audio_decided.load() && !g_audio_granted.load()) {
+				// First video start: ask for the microphone; record once answered
+				// (with sound if granted, silent if refused).
+				g_audio_request = true;
+				g_record_after_audio_answer = true;
+				LOGW("video: asking for RECORD_AUDIO first");
+			} else {
+				start_recording();
+			}
+			break;
+		}
+	}
+
+	//! The capture stage's state as the UI shows it (render thread, every frame).
+	void
+	update_capture_ui()
+	{
+		if (g_record_after_audio_answer && g_audio_decided.load()) {
+			g_record_after_audio_answer = false;
+			start_recording();
+		}
+		const VideoRecorder::State st = g_video.state();
+		g_host_ui.rec = st == VideoRecorder::State::Recording ? camui::RecState::Recording
+		                : st == VideoRecorder::State::Paused  ? camui::RecState::Paused
+		                                                      : camui::RecState::Idle;
+		g_host_ui.rec_elapsed_s = g_host_ui.rec != camui::RecState::Idle ? g_video.elapsed_s(mono_ns()) : 0.0;
+		g_host_ui.clip_target_s = kGalleryClipSeconds;
+		float aspect = 1.0f;
+		g_host_ui.thumbnail = g_cam_ui.thumbnail(&aspect);
+		g_host_ui.thumbnail_aspect = aspect;
+	}
+
 	void
 	render_frame()
 	{
@@ -1310,6 +1507,12 @@ struct Run
 				if (XR_SUCCEEDED(r)) {
 					const int64_t tb0 = mono_ns();
 					slot = g_renderer.begin_frame(&cmd);
+					if (g_capture_ready) {
+						// This slot's previous work finished: a still's read-back, the
+						// encoder's semaphores.
+						g_still.slot_done(slot);
+						g_video.slot_done(slot);
+					}
 					const int64_t tb1 = mono_ns();
 					have_pair = g_pairs.prepare(cmd, slot, &pair);
 					prof_fence += tb1 - tb0;
@@ -1342,6 +1545,21 @@ struct Run
 				g_applied_conv = vp.convergence;
 				g_conv_valid = cv;
 				g_upright_rot = vp.rotation_cw;
+				{
+					// The convergence of the SHOWN stream, as the capture stage records it.
+					const ConvStatus st = g_conv.status();
+					ConvergenceSnapshot cs_now;
+					cs_now.valid = cv;
+					cs_now.c = cv ? c : 0.0f;
+					cs_now.source = (g_conv.held() || g_conv.manual()) ? 2 : (st.mode != ConvMode::Auto ? 1 : 0);
+					cs_now.range_valid = cv && st.measured;
+					cs_now.near_d = st.near_d;
+					cs_now.far_d = st.far_d;
+					cs_now.scene_cut = cv && st.cuts != g_last_cuts;
+					g_last_cuts = st.cuts;
+					g_frame_conv = cs_now;
+					g_frame_conv_gen = have_pair && pair.id.valid ? pair.id.generation : 0;
+				}
 				const ViewMapping mapping = compute_view_mapping(vp);
 				{
 					std::lock_guard<std::mutex> lk(g_view_mutex);
@@ -1374,6 +1592,7 @@ struct Run
 						src.shown_h = pair.eye_h;
 					}
 					UiInputs ui = build_ui_inputs(src);
+					update_capture_ui();
 					run_ui(ui, tl, wr);
 					std::lock_guard<std::mutex> lk(g_ui_mutex);
 					g_ui_inputs = std::move(ui);
@@ -1390,9 +1609,33 @@ struct Run
 				maybe_dump(&dump, &dump_path);
 
 				if (XR_SUCCEEDED(r)) {
+					if (g_capture_ready) {
+						// The capture stage's GPU work goes into this frame's own command
+						// buffer (the queue is the runtime's too: only this thread submits).
+						const int64_t tc0 = mono_ns();
+						g_still.record(cmd, slot);
+						CaptureResult res;
+						if (have_pair) {
+							auto lf = g_camera->latest();
+							if (lf && lf->time.frame_index == pair.time.frame_index) {
+								res = lf->result;
+							}
+						}
+						VkSemaphore w = VK_NULL_HANDLE, sig = VK_NULL_HANDLE;
+						g_video.frame(cmd, slot, have_pair ? &pair : nullptr, g_frame_conv, res, &w, &sig);
+						if (w != VK_NULL_HANDLE) {
+							g_renderer.add_submit_sync(w, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, sig);
+							rec_cost_ns += mono_ns() - tc0;
+							rec_cost_n++;
+						}
+					}
 					const int64_t ts0 = mono_ns();
-					g_renderer.render_and_submit(cmd, slot, g_atlas.images[idx].image, g_atlas.w, g_atlas.h, tl,
-					                             have_pair ? &pair : nullptr, mapping, dump ? dump_path.c_str() : nullptr);
+					const bool submitted = g_renderer.render_and_submit(
+					    cmd, slot, g_atlas.images[idx].image, g_atlas.w, g_atlas.h, tl, have_pair ? &pair : nullptr,
+					    mapping, dump ? dump_path.c_str() : nullptr);
+					if (g_capture_ready) {
+						g_video.present(submitted);
+					}
 					prof_submit += mono_ns() - ts0;
 					XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 					r = xrReleaseSwapchainImage(g_atlas.sc, &ri);
@@ -1449,6 +1692,17 @@ struct Run
 			     g_render_fps.load(), cs.fps, cs.status.c_str(), g_applied_conv.load(), s.target, (unsigned)s.mode,
 			     s.near_d, s.far_d, g_upright_rot.load(), prof_wait / fn, prof_fence / fn, prof_prepare / fn,
 			     prof_submit / fn, prof_end / fn);
+			const VideoRecorder::State vst = g_video.state();
+			if (vst == VideoRecorder::State::Recording || vst == VideoRecorder::State::Paused) {
+				LOGI("recording: viewfinder %.1f fps while recording; encoder frame CPU cost %.2f ms (%u frames in 2 s)",
+				     g_render_fps.load(), rec_cost_n ? rec_cost_ns / 1e6 / rec_cost_n : 0.0, rec_cost_n);
+				rec_fps_sum += g_render_fps.load();
+				rec_fps_n++;
+			} else {
+				idle_fps = g_render_fps.load();
+			}
+			rec_cost_ns = 0;
+			rec_cost_n = 0;
 			prof_wait = prof_fence = prof_prepare = prof_submit = prof_end = 0;
 			t0 = now;
 			frames = 0;
@@ -1489,6 +1743,37 @@ struct Run
 				}
 			}
 		}
+	}
+
+	void
+	init_capture()
+	{
+		g_capture_ready = false;
+		if (g_files_dir.empty()) {
+			LOGW("capture: no app storage directory: capture is off");
+			return;
+		}
+		g_capture_host.dir = g_files_dir + "/captures";
+		mkdir(g_capture_host.dir.c_str(), 0755);
+		{
+			std::lock_guard<std::mutex> lk(g_device_mutex);
+			g_capture_host.make = g_make;
+			g_capture_host.model = g_model;
+			g_capture_host.software = "DisplayXR Camera " + g_app_version;
+		}
+		g_capture_host.publish = [](const PublishRequest &r) {
+			std::lock_guard<std::mutex> lk(g_publish_mutex);
+			g_publish_queue.push_back(r);
+		};
+		g_capture_host.thumbnail = [this](std::vector<uint8_t> px, uint32_t w, uint32_t h) {
+			g_cam_ui.set_thumbnail(std::move(px), w, h);
+		};
+		g_capture_host.feedback = [](CaptureFeedback f) { g_feedback = (int)f; };
+		const bool still_ok = g_still.init(g_vk, g_camera, &g_capture_host, kFramesInFlight);
+		const bool video_ok = g_video.init(g_vk, g_video_caps, &g_capture_host, kFramesInFlight);
+		g_capture_ready = true;
+		LOGW("capture: ready (stills %s, video %s) into %s", still_ok ? "on" : "OFF", video_ok ? "on" : "OFF",
+		     g_capture_host.dir.c_str());
 	}
 
 	bool
@@ -1540,6 +1825,7 @@ struct Run
 		const int wf = g_want_front.exchange(-1); // the launch intent asks once
 		const Facing facing = wf == 1 ? Facing::Front : (wf == 0 ? Facing::Rear : g_camera->stats().facing);
 		g_camera->start(facing);
+		init_capture();
 		if (!g_has_comfort) {
 			LOGW("XR_DXR_stereo_comfort not offered: fixed comfort bounds (front %.3f, behind %.3f eye widths)",
 			     g_conv.status().comfort_front, g_conv.status().comfort_behind);
@@ -1565,6 +1851,13 @@ struct Run
 			camera_detached = true; // its object is leaked; see CameraStream::stop
 		}
 		g_renderer.wait_idle();
+		if (g_capture_ready) {
+			stop_recording("tear-down");
+			g_capture_ready = false;
+			g_video.destroy(); // waits (bounded) for the clip to be completed
+			g_still.destroy();
+		}
+		g_record_after_audio_answer = false;
 		g_renderer.set_overlays({});
 		g_cam_ui.destroy();
 	#ifdef DXRCAM_DEBUG_HUD
@@ -1722,6 +2015,9 @@ struct Run
 				continue;
 			}
 			const bool have_window = g_window.load() != nullptr;
+			if (g_capture_ready && !(have_window && g_running && session_visible())) {
+				stop_recording("the app is no longer visible"); // never a clip the user cannot see being made
+			}
 			if (have_window && g_running) {
 				render_frame();
 				g_gate.leave_frame();
@@ -1980,6 +2276,84 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_com_displayxr_camera_MainActivity_nativeTakeSettingsRequest(JNIEnv *, jobject)
 {
 	return g_settings_request.exchange(false) ? JNI_TRUE : JNI_FALSE;
+}
+
+// ---- capture (stage 3) ----
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_displayxr_camera_MainActivity_nativeSetDeviceInfo(JNIEnv *env, jobject, jstring make, jstring model,
+                                                           jstring version)
+{
+	auto str = [env](jstring s) {
+		if (s == nullptr) {
+			return std::string();
+		}
+		const char *c = env->GetStringUTFChars(s, nullptr);
+		std::string r = c != nullptr ? c : "";
+		env->ReleaseStringUTFChars(s, c);
+		return r;
+	};
+	std::lock_guard<std::mutex> lk(g_device_mutex);
+	g_make = str(make);
+	g_model = str(model);
+	g_app_version = str(version);
+}
+
+//! Polled: the next finished file to publish, as "path\nname\nmime\nvideo(0|1)\ndate_ms", or null.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_displayxr_camera_MainActivity_nativeTakePublishRequest(JNIEnv *env, jobject)
+{
+	PublishRequest r;
+	{
+		std::lock_guard<std::mutex> lk(g_publish_mutex);
+		if (g_publish_queue.empty()) {
+			return nullptr;
+		}
+		r = g_publish_queue.front();
+		g_publish_queue.pop_front();
+	}
+	const std::string s = r.path + "\n" + r.display_name + "\n" + r.mime + "\n" + (r.video ? "1" : "0") + "\n" +
+	                      std::to_string(r.date_taken_ms);
+	return env->NewStringUTF(s.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_displayxr_camera_MainActivity_nativeOnPublished(JNIEnv *env, jobject, jstring name, jstring uri, jboolean ok)
+{
+	const char *n = name != nullptr ? env->GetStringUTFChars(name, nullptr) : nullptr;
+	const char *u = uri != nullptr ? env->GetStringUTFChars(uri, nullptr) : nullptr;
+	if (ok == JNI_TRUE) {
+		LOGW("capture: %s published to the gallery: %s", n ? n : "?", u ? u : "?");
+	} else {
+		LOGW("capture: %s NOT published (kept in app storage): %s", n ? n : "?", u ? u : "?");
+	}
+	if (n != nullptr) {
+		env->ReleaseStringUTFChars(name, n);
+	}
+	if (u != nullptr) {
+		env->ReleaseStringUTFChars(uri, u);
+	}
+}
+
+//! Polled: 0 = nothing, else a CaptureFeedback (sound + haptic in the activity).
+extern "C" JNIEXPORT jint JNICALL
+Java_com_displayxr_camera_MainActivity_nativeTakeFeedback(JNIEnv *, jobject)
+{
+	return g_feedback.exchange(0);
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_displayxr_camera_MainActivity_nativeTakeAudioPermissionRequest(JNIEnv *, jobject)
+{
+	return g_audio_request.exchange(false) ? JNI_TRUE : JNI_FALSE;
+}
+
+//! @p decided: the user answered (now or on an earlier run): no need to ask on a video start.
+extern "C" JNIEXPORT void JNICALL
+Java_com_displayxr_camera_MainActivity_nativeSetAudioPermission(JNIEnv *, jobject, jboolean granted, jboolean decided)
+{
+	g_audio_granted = granted == JNI_TRUE;
+	g_audio_decided = decided == JNI_TRUE || granted == JNI_TRUE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL

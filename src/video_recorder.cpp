@@ -471,7 +471,6 @@ void
 VideoRecorder::frame(VkCommandBuffer cmd,
                      uint32_t slot,
                      const RectifiedStereoPair *pair,
-                     const Rectification *rect,
                      const ConvergenceSnapshot &conv,
                      const CaptureResult &result,
                      VkSemaphore *wait,
@@ -519,10 +518,13 @@ VideoRecorder::frame(VkCommandBuffer cmd,
 	CapturePass::Draw d;
 	d.y = pair->eye[0].plane0;
 	d.uv = pair->eye[0].plane1;
-	if (pair->kind == PixelKind::Nv12Raw && rect != nullptr) {
-		rectify_uniforms(*rect, &d.rect);
+	// The pair's own map (RAW: the rectification of exactly these pixels, as the
+	// preview samples them); a rectified pair maps onto itself.
+	const Rectification ident = identity_rectification(pair->calib, pair->eye_w, pair->eye_h);
+	if (pair->kind == PixelKind::Nv12Raw) {
+		d.rect = pair->rect;
 	} else {
-		rectify_uniforms(identity_rectification(pair->calib, pair->eye_w, pair->eye_h), &d.rect);
+		rectify_uniforms(ident, &d.rect);
 	}
 	d.target_image = images_[idx];
 	d.target = views_[idx];
@@ -538,9 +540,8 @@ VideoRecorder::frame(VkCommandBuffer cmd,
 		LOGW("video: capture pass not recorded");
 	}
 	last_frame_index_ = pair->time.frame_index;
-	const Pinhole stored = rect != nullptr ? stored_pinhole(*rect, layout_.eye_w, layout_.eye_h, turn180_)
-	                                       : stored_pinhole(identity_rectification(pair->calib, pair->eye_w, pair->eye_h),
-	                                                        layout_.eye_w, layout_.eye_h, turn180_);
+	// pair->calib is the pinhole of the rectified pair (the app's on the RAW path).
+	const Pinhole stored = stored_pinhole(ident, layout_.eye_w, layout_.eye_h, turn180_);
 	const CaptureResult res = turn180_ ? result_turned_180(result) : result;
 	const dxrmedia::FrameMeta fm =
 	    frame_meta_of(conv, res, ctx0_.cs_matches ? ctx0_.cs.caps.focus_calibration : 0, stored, pair->calib.baseline_mm);

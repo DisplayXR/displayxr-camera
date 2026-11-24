@@ -118,7 +118,6 @@ public:
 	frame(VkCommandBuffer cmd,
 	      uint32_t slot,
 	      const RectifiedStereoPair *pair,
-	      const Rectification *rect,
 	      const ConvergenceSnapshot &conv,
 	      const CaptureResult &result,
 	      VkSemaphore *wait,
