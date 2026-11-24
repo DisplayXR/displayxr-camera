@@ -1,0 +1,50 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  camui's intents -> what the viewfinder does. Pure: it updates the
+ *         host's UI choices and returns the commands for the camera and the
+ *         convergence, which the render thread carries out. Host-tested.
+ */
+
+#pragma once
+
+#include "camui_state.h"
+#include "view_math.h"
+
+#include "camui/camui.h"
+
+#include <string>
+#include <vector>
+
+namespace dxrcam {
+
+struct HostCommands
+{
+	bool converge_on_tap = false; //!< converge on (tap_u, tap_v) of the upright left eye and track it
+	float tap_u = 0, tap_v = 0;
+	bool automatic = false;      //!< back to automatic convergence
+	bool flip = false;           //!< toggle the wanted camera
+	bool want_front = false;     //!< "Use front camera" (the warning card)
+	bool card_action = false;    //!< the camera card's button (CameraStream::card_action decides what)
+	int hold = -1;               //!< 1 = hold the depth plane, 0 = follow, -1 = unchanged
+	bool clear_hold = false;     //!< the camera changes: a held plane is in the other camera's units
+	std::vector<std::string> log; //!< one line per intent (WARN: user actions are rare)
+};
+
+/*!
+ * @param view    the frame's view parameters (tap aiming)
+ * @param picture the UI's picture rect as canvas fractions (camui normalises
+ *                picture taps to it)
+ */
+HostCommands
+apply_intents(const std::vector<camui::Intent> &intents,
+              const ViewParams &view,
+              const PictureRect &picture,
+              HostUiState *host);
+
+//! A picture tap (normalised to the picture rect) -> the canvas (0..1).
+void
+picture_to_canvas(const PictureRect &picture, float nx, float ny, float *cx, float *cy);
+
+} // namespace dxrcam

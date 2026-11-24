@@ -35,15 +35,18 @@ struct StereoTimestamps
 	bool exposure_time = false;
 };
 
-//! Where the camera is, for the UI (ui_inputs.h maps it onto the UI's status).
+//! Where the camera is (camera_controller.h decides; ui_inputs.h maps it onto the UI).
 enum class CameraPhase : uint32_t
 {
-	Starting,             //!< not asked yet (no session on screen yet)
-	WaitingForPermission, //!< the app does not hold CAMERA yet
+	Starting,             //!< nothing asked yet, or opening
+	WaitingForPermission, //!< the app does not hold CAMERA
 	WaitingForRuntime,    //!< xrStartStereoCameraStreamDXR in flight: the runtime's consent dialog
-	Streaming,
-	Suspended,   //!< started, no frames (the runtime said SUSPENDED / WAITING)
-	Unavailable, //!< no camera, refused, or an error (status says which; retried)
+	Streaming,            //!< frames arrive
+	Suspended,            //!< open, no frames (not yet, or the runtime said SUSPENDED / WAITING)
+	Unavailable,          //!< the camera does not open now (retried with back-off)
+	Stopped,              //!< the user stopped camera sharing: waits for "Start camera"
+	Refused,              //!< consent refused / permission off / sharing disabled: waits for the user
+	NoSource,             //!< the runtime offers no 3D camera at all
 };
 
 struct CameraInfo
@@ -67,8 +70,14 @@ struct CameraStats
 	bool streaming = false;
 	CameraPhase phase = CameraPhase::Starting;
 	std::string status = "starting"; //!< one line for the HUD
-	CameraInfo camera;
-	Facing facing = Facing::Rear;
+	CameraInfo camera;          //!< the open (or last opened) camera
+	Facing facing = Facing::Rear;        //!< the camera the user wants
+	Facing streaming_facing = Facing::Rear; //!< the camera actually open (valid while open)
+	bool open = false;
+	std::string card_message;   //!< the camera card (camera_controller.h); empty when streaming
+	std::string card_action;    //!< its button label; empty = no button
+	uint32_t card_on_action = 0; //!< CardAction
+	uint64_t stream_generation = 0; //!< bumps on the first frame of every new stream
 	float fps = 0;             //!< acquired by this app, last second
 	float source_fps = 0;      //!< the service's stats
 	float service_delivered_fps = 0;

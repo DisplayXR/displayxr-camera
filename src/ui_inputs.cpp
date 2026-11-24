@@ -57,12 +57,18 @@ build_ui_inputs(const UiSources &s)
 	u.can_focus = false;
 	switch (cs.phase) {
 	case CameraPhase::Streaming: u.camera_status = UiCameraStatus::Live; break;
-	case CameraPhase::Suspended: u.camera_status = UiCameraStatus::Paused; break;
+	case CameraPhase::Starting:
+	case CameraPhase::Suspended:
+	case CameraPhase::Stopped: u.camera_status = UiCameraStatus::Paused; break;
 	case CameraPhase::WaitingForPermission:
 	case CameraPhase::WaitingForRuntime: u.camera_status = UiCameraStatus::WaitingForPermission; break;
-	case CameraPhase::Starting: u.camera_status = UiCameraStatus::Paused; break;
-	default: u.camera_status = UiCameraStatus::Unavailable; break;
+	case CameraPhase::Unavailable:
+	case CameraPhase::Refused:
+	case CameraPhase::NoSource: u.camera_status = UiCameraStatus::Unavailable; break;
 	}
+	u.camera_message = cs.card_message;
+	u.camera_action = cs.card_action;
+	u.camera_action_hidden = cs.card_action.empty();
 	u.status_detail = cs.status;
 	u.convergence = s.applied_convergence;
 	u.convergence_valid = s.convergence_valid;

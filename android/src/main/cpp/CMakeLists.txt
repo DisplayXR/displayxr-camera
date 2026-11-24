@@ -49,11 +49,14 @@ find_package(OpenXR REQUIRED CONFIG)
 
 add_library(displayxr_camera SHARED
     main.cpp
+    ${REPO_ROOT}/src/camera_controller.cpp
     ${REPO_ROOT}/src/camera_stream.cpp
     ${REPO_ROOT}/src/camui_overlay.cpp
     ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/convergence.cpp
     ${REPO_ROOT}/src/debug_hud.cpp
+    ${REPO_ROOT}/src/frame_layout.cpp
+    ${REPO_ROOT}/src/host_intents.cpp
     ${REPO_ROOT}/src/nv12_pair_source.cpp
     ${REPO_ROOT}/src/preview_renderer.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp

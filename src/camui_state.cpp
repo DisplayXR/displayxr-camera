@@ -24,6 +24,9 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	case UiCameraStatus::Unavailable: s.camera_status = camui::CameraStatus::Unavailable; break;
 	case UiCameraStatus::WaitingForPermission: s.camera_status = camui::CameraStatus::WaitingForPermission; break;
 	}
+	s.camera_message = in.camera_message;
+	s.camera_action = in.camera_action;
+	s.camera_action_hidden = in.camera_action_hidden;
 	s.mode = host.mode;
 	s.rec = camui::RecState::Idle;
 	s.thumbnail_available = false; // no capture yet (stage 3)

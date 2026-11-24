@@ -79,7 +79,9 @@ compute_view_mapping(const ViewParams &p)
 		// 1. Tile -> displayed content (fill + crop), then the convergence shift:
 		//    the displayed LEFT view moves by -c/2, i.e. it shows content from
 		//    u + c/2; the right view the opposite.
-		const float shift = (e == 0 ? 0.5f : -0.5f) * p.convergence;
+		// Both eyes show one lens after a quarter turn: no stereo, no shift.
+		const float conv = m.stereo ? p.convergence : 0.0f;
+		const float shift = (e == 0 ? 0.5f : -0.5f) * conv;
 		Lin u = lin(m.visible_u, 0.0f, 0.5f - 0.5f * m.visible_u + shift);
 		const Lin v = lin(0.0f, m.visible_v, 0.5f - 0.5f * m.visible_v);
 
@@ -131,23 +133,22 @@ void
 canvas_to_upright_left(const ViewParams &p, float cx, float cy, float *u, float *v)
 {
 	const ViewMapping m = compute_view_mapping(p);
-	float cu = 0.5f + (cx - 0.5f) * m.visible_u + 0.5f * p.convergence;
-	const float cv = 0.5f + (cy - 0.5f) * m.visible_v;
-	if (p.mirror) {
-		// The displayed left eye is the mirrored right lens; the scene point is
-		// at about the same place in the left lens (off by its own disparity).
-		cu = 1.0f - cu;
-	}
-	*u = cu;
-	*v = cv;
+	const float c = m.stereo ? p.convergence : 0.0f;
+	const float cu = 0.5f + (cx - 0.5f) * m.visible_u; // displayed content position
+	// The upright LEFT eye U0 as it is shown at this canvas point. Unmirrored it
+	// is the displayed left eye, which shows content from cu + c/2. Mirrored,
+	// U0 is the displayed RIGHT eye (flipped), which shows U0 at 1 - (cu - c/2).
+	*u = p.mirror ? 1.0f - cu + 0.5f * c : cu + 0.5f * c;
+	*v = 0.5f + (cy - 0.5f) * m.visible_v;
 }
 
 void
 upright_left_to_canvas(const ViewParams &p, float u, float v, float *cx, float *cy)
 {
 	const ViewMapping m = compute_view_mapping(p);
-	const float cu = p.mirror ? 1.0f - u : u;
-	*cx = 0.5f + (cu - 0.5f * p.convergence - 0.5f) / m.visible_u;
+	const float c = m.stereo ? p.convergence : 0.0f;
+	const float cu = p.mirror ? 1.0f - u + 0.5f * c : u - 0.5f * c;
+	*cx = 0.5f + (cu - 0.5f) / m.visible_u;
 	*cy = 0.5f + (v - 0.5f) / m.visible_v;
 }
 

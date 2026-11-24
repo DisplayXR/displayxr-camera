@@ -283,6 +283,18 @@ PreviewRenderer::destroy()
 		vkDestroyFence(d, fences_[i], nullptr);
 	}
 	vkDestroyCommandPool(d, pool_, nullptr);
+	// Back to the constructed state: a rebuilt session calls init() again.
+	pool_ = VK_NULL_HANDLE;
+	render_pass_ = overlay_pass_ = VK_NULL_HANDLE;
+	eye_pipe_ = VK_NULL_HANDLE;
+	eye_pl_ = VK_NULL_HANDLE;
+	eye_layout_ = VK_NULL_HANDLE;
+	desc_pool_ = VK_NULL_HANDLE;
+	sampler_ = VK_NULL_HANDLE;
+	overlays_.clear();
+	overlay_target_ = OverlayTarget();
+	dump_slot_ = -1;
+	next_ = 0;
 	ctx_ = VkCtx();
 }
 

@@ -12,7 +12,8 @@
  *   capture_text                 capture_text
  *   viewer_tracked               viewer_tracked
  *   can_focus                    can_focus
- *   camera_status                camera_status   (WaitingForPermission -> Paused)
+ *   camera_status                camera_status
+ *   camera_message/_action/_action_hidden   camera_message / camera_action / camera_action_hidden
  *   reticle.{visible,x,y,distance_m,locked,serial}   reticle.*  (x, y: canvas; see below)
  *   meter.{visible,comfort_far,comfort_near,scene_far,scene_near,screen}  meter.*
  *   warning.{kind,suggest_m,offer_front_camera}       warning.*
@@ -84,6 +85,9 @@ struct UiInputs
 	bool viewer_tracked = false;
 	bool can_focus = false; //!< no focus control in XR_DXR_stereo_camera v7
 	UiCameraStatus camera_status = UiCameraStatus::Unavailable;
+	std::string camera_message; //!< the camera card's sentence (camera_controller.h)
+	std::string camera_action;  //!< its button label
+	bool camera_action_hidden = true;
 	UiReticle reticle;
 	UiMeter meter;
 	UiWarningState warning;

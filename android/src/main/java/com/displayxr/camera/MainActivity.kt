@@ -21,6 +21,7 @@ import android.Manifest
 import android.app.AlertDialog
 import android.app.NativeActivity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -56,7 +57,7 @@ class MainActivity : NativeActivity() {
     private external fun nativeSetRotation(rotation: Int, naturalPortrait: Boolean)
     private external fun nativeSetWindowRect(x: Int, y: Int, w: Int, h: Int, panelW: Int, panelH: Int, displayId: Int)
     private external fun nativeTouch(action: Int, pointerId: Int, x: Float, y: Float, timeNs: Long)
-    private external fun nativeSetCameraPermission(granted: Boolean)
+    private external fun nativeSetCameraPermission(granted: Boolean, permanentlyDenied: Boolean)
     private external fun nativeSetFacing(front: Boolean)
     private external fun nativeHudText(): String?
     private external fun nativeSetHudBitmap(rgba: ByteArray, w: Int, h: Int)
@@ -64,6 +65,7 @@ class MainActivity : NativeActivity() {
     private external fun nativeXrReady(): Boolean
     private external fun nativeResetInput()
     private external fun nativeTakePermissionRequest(): Boolean
+    private external fun nativeTakeSettingsRequest(): Boolean
 
     private val locationOnScreen = IntArray(2)
     private var lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
@@ -76,9 +78,8 @@ class MainActivity : NativeActivity() {
             if (!pollRunning) return
             sampleWindowRect()
             try {
-                if (nativeTakePermissionRequest()) {
-                    requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA)
-                }
+                if (nativeTakePermissionRequest()) requestCameraPermission()
+                if (nativeTakeSettingsRequest()) openAppSettings()
             } catch (_: Throwable) {
             }
             val now = frameTimeNanos / 1_000_000
@@ -177,9 +178,13 @@ class MainActivity : NativeActivity() {
         override fun onDisplayRemoved(displayId: Int) {}
     }
 
+    // The display this activity is on (not the default display: freeform / external).
+    private fun activityDisplay(): android.view.Display? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display
+        else @Suppress("DEPRECATION") windowManager.defaultDisplay
+
     private fun pushRotation() {
-        @Suppress("DEPRECATION")
-        val display = windowManager.defaultDisplay
+        val display = activityDisplay() ?: return
         val rotation = display.rotation
         val real = Point()
         @Suppress("DEPRECATION")
@@ -194,24 +199,53 @@ class MainActivity : NativeActivity() {
     }
 
     // ---- permission ----
-    private fun checkCameraPermission() {
-        val granted = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+    // "Don't ask again": Android then refuses without asking; only the app's
+    // settings page can grant it, which is what the camera card offers.
+    private var permanentlyDenied = false
+
+    private fun hasCamera() = checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    private fun pushPermission() {
+        val granted = hasCamera()
+        if (granted) permanentlyDenied = false
         try {
-            nativeSetCameraPermission(granted)
+            nativeSetCameraPermission(granted, permanentlyDenied)
         } catch (_: Throwable) {
         }
-        if (!granted) requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA)
+    }
+
+    private fun requestCameraPermission() {
+        if (hasCamera()) {
+            pushPermission()
+            return
+        }
+        if (permanentlyDenied) openAppSettings() else requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA)
+    }
+
+    private fun openAppSettings() {
+        try {
+            startActivity(
+                Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                    .setData(android.net.Uri.fromParts("package", packageName, null)),
+            )
+        } catch (t: Throwable) {
+            Log.w(TAG, "cannot open the app's settings page", t)
+        }
+    }
+
+    private fun checkCameraPermission() {
+        pushPermission()
+        if (!hasCamera()) requestCameraPermission()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_CAMERA) {
             val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            Log.w(TAG, "CAMERA permission ${if (granted) "granted" else "refused"}")
-            try {
-                nativeSetCameraPermission(granted)
-            } catch (_: Throwable) {
-            }
+            // Refused, and Android will not show the rationale again: denied for good.
+            permanentlyDenied = !granted && !shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)
+            Log.w(TAG, "CAMERA permission ${if (granted) "granted" else if (permanentlyDenied) "denied for good" else "refused"}")
+            pushPermission()
         }
     }
 
@@ -274,6 +308,7 @@ class MainActivity : NativeActivity() {
     override fun onResume() {
         super.onResume()
         pushRotation()
+        pushPermission() // it may have changed in the settings while we were away
         if (!pollRunning) {
             lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
             lastHud = null

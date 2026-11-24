@@ -69,6 +69,7 @@ struct LumaPair
 	uint32_t pitch = 0;             //!< bytes between rows (both eyes)
 	uint32_t eye_w = 0, eye_h = 0;
 	uint64_t frame_index = 0;
+	uint64_t stream_generation = 0; //!< changes with every new stream (another camera, a reopen)
 };
 
 class StereoPairSource

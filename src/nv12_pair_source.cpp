@@ -37,7 +37,14 @@ bool
 Nv12PairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *out)
 {
 	auto f = camera_->latest();
-	if (f && f->time.frame_index != uploaded_index_ && f->width >= 2 && f->height >= 2 && slot < slots_) {
+	if (!f) {
+		// Not streaming (closed, reopening, paused): no picture rather than a
+		// frozen one; the UI shows the camera card.
+		have_ = false;
+		uploaded_index_ = 0;
+		return false;
+	}
+	if (f->time.frame_index != uploaded_index_ && f->width >= 2 && f->height >= 2 && slot < slots_) {
 		const uint32_t w = f->width, h = f->height;
 		if (y_.w != w || y_.h != h) {
 			// A new stream size: the GPU must be done with the old images.
@@ -102,6 +109,7 @@ Nv12PairSource::latest_luma()
 	l.eye_w = f->width / 2;
 	l.eye_h = f->height;
 	l.frame_index = f->time.frame_index;
+	l.stream_generation = f->stream_generation;
 	return l;
 }
 

@@ -22,7 +22,10 @@ endif()
 
 add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/convergence.cpp
+    ${REPO_ROOT}/src/camera_controller.cpp
     ${REPO_ROOT}/src/camui_state.cpp
+    ${REPO_ROOT}/src/frame_layout.cpp
+    ${REPO_ROOT}/src/host_intents.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/view_math.cpp)
 target_include_directories(dxrcam_core PUBLIC ${REPO_ROOT}/src)
@@ -31,10 +34,12 @@ set(CAMUI_VULKAN OFF CACHE BOOL "" FORCE)
 set(CAMUI_PREVIEW OFF CACHE BOOL "" FORCE)
 set(CAMUI_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory(${REPO_ROOT}/src/ui ${CMAKE_BINARY_DIR}/camui)
-target_link_libraries(dxrcam_core PUBLIC dxr_autoconv camui)
+find_package(Threads REQUIRED)
+target_link_libraries(dxrcam_core PUBLIC dxr_autoconv camui Threads::Threads)
 
 enable_testing()
-foreach(t test_convergence test_view_math test_ui_inputs test_camui_state)
+foreach(t test_convergence test_view_math test_ui_inputs test_camui_state test_camera_controller
+         test_gate test_frame_layout test_host_intents)
     add_executable(${t} ${t}.cpp)
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})

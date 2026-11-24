@@ -1,0 +1,152 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+// The camera state machine: facing, refusals, the user's stop, back-off, cards.
+#include "camera_controller.h"
+#include "check.h"
+
+using namespace dxrcam;
+
+static CameraController
+ready()
+{
+	CameraController c;
+	c.set_extension_available(true);
+	c.set_gates(true, false, true);
+	return c;
+}
+
+int
+main()
+{
+	std::printf("gates: nothing opens without the permission or a visible session\n");
+	{
+		CameraController c;
+		c.set_extension_available(true);
+		CHECK(!c.should_open(0));
+		CHECK(c.phase() == CameraPhase::WaitingForPermission);
+		CHECK(c.card().action == "Allow camera" && c.card().on_action == CardAction::RequestPermission);
+		c.set_gates(false, true, true); // "don't ask again"
+		CHECK(c.card().on_action == CardAction::OpenSettings);
+		c.set_gates(true, false, false);
+		CHECK(!c.should_open(0));
+		c.set_gates(true, false, true);
+		CHECK(c.should_open(0));
+	}
+	std::printf("no extension: 'no 3D camera source', no button, never opens\n");
+	{
+		CameraController c = ready();
+		c.set_extension_available(false);
+		CHECK(!c.should_open(100));
+		CHECK(c.phase() == CameraPhase::NoSource);
+		CHECK(c.card().visible && c.card().action.empty());
+		CHECK(c.card().message.find("no 3D camera") != std::string::npos);
+	}
+	std::printf("flip toggles the WANTED camera; a front camera that fails offers going back\n");
+	{
+		CameraController c = ready();
+		c.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		c.on_first_frame();
+		CHECK(c.streaming() && c.phase() == CameraPhase::Streaming && !c.card().visible);
+		c.flip(1);
+		CHECK(c.wanted() == Facing::Front);
+		CHECK(c.should_close()); // the rear stream is not what the user wants now
+		c.on_closed(1);
+		CHECK(!c.should_open(1.2)); // never reopen sooner than 0.5 s after a close
+		CHECK(c.should_open(1.6));
+		c.on_open_result(OpenResult::Busy, Facing::Front, 1.6);
+		CHECK(c.wanted() == Facing::Front); // a failure never changes what the user asked for
+		CHECK(c.phase() == CameraPhase::Unavailable);
+		CHECK(c.card().on_action == CardAction::UseOtherCamera && c.card().action == "Use rear camera");
+		// Flip again toggles the wanted camera (not "front again"): the trap is gone.
+		c.flip(2);
+		CHECK(c.wanted() == Facing::Rear);
+		CHECK(c.should_open(2.2));
+		// The card's button does the same.
+		c.flip(3);
+		c.on_open_result(OpenResult::NoCameraOfFacing, Facing::Front, 3);
+		CHECK(c.card_action(3.1) == CardAction::UseOtherCamera);
+		CHECK(c.wanted() == Facing::Rear);
+	}
+	std::printf("back-off: 0.5, 1, 2, 4 s ... capped at 30 s; a delivered frame resets it\n");
+	{
+		CameraController c = ready();
+		double t = 0;
+		double expect[] = {0.5, 1, 2, 4, 8, 16, 30, 30};
+		for (double e : expect) {
+			c.on_open_result(OpenResult::Error, Facing::Rear, t);
+			CHECK_NEAR(c.retry_in(t), e, 1e-9);
+			CHECK(!c.should_open(t + e - 0.01));
+			CHECK(c.should_open(t + e));
+			t += e;
+		}
+		c.on_open_result(OpenResult::Ok, Facing::Rear, t);
+		c.on_first_frame();
+		c.on_stream_ended(EndReason::SourceLost, t + 1);
+		c.on_closed(t + 1);
+		CHECK_NEAR(c.retry_in(t + 1), 0.5, 1e-9);
+	}
+	std::printf("the user's 'Stop camera sharing' is final until 'Start camera'\n");
+	{
+		CameraController c = ready();
+		c.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		c.on_first_frame();
+		c.on_stream_ended(EndReason::UserStopped, 1);
+		CHECK(c.should_close());
+		c.on_closed(1);
+		for (double t = 1; t < 100; t += 7) {
+			CHECK(!c.should_open(t));
+		}
+		CHECK(c.phase() == CameraPhase::Stopped);
+		CHECK(c.card().action == "Start camera");
+		c.flip(101); // another camera does not override the stop either
+		CHECK(!c.should_open(110));
+		CHECK(c.card_action(111) == CardAction::Retry);
+		CHECK(c.should_open(111));
+	}
+	std::printf("refusals wait for the user's tap; no automatic retry\n");
+	{
+		for (OpenResult r : {OpenResult::ConsentRefused, OpenResult::Disabled}) {
+			CameraController c = ready();
+			c.on_open_result(r, Facing::Rear, 0);
+			CHECK(c.phase() == CameraPhase::Refused);
+			CHECK(!c.should_open(1000));
+			CHECK(c.card_action(1000) == CardAction::Retry);
+			CHECK(c.should_open(1000));
+		}
+		CameraController c = ready();
+		c.on_open_result(OpenResult::PermissionInsufficient, Facing::Rear, 0);
+		CHECK(!c.should_open(1000));
+		CHECK(c.card().on_action == CardAction::RequestPermission);
+		c.set_gates(false, false, true); // the app lost it
+		c.set_gates(true, false, true);  // ... and the user granted it again
+		CHECK(c.should_open(1000));
+	}
+	std::printf("stream generation bumps on the first frame of each new stream only\n");
+	{
+		CameraController c = ready();
+		CHECK(c.stream_generation() == 0);
+		c.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		CHECK(c.stream_generation() == 0); // not on request, not on open
+		c.on_first_frame();
+		c.on_first_frame();
+		CHECK(c.stream_generation() == 1);
+		c.on_closed(1);
+		c.on_open_result(OpenResult::Ok, Facing::Rear, 2);
+		c.on_first_frame();
+		CHECK(c.stream_generation() == 2);
+	}
+	std::printf("suspended / waiting: a card without a button, no frames shown\n");
+	{
+		CameraController c = ready();
+		c.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		CHECK(c.phase() == CameraPhase::Suspended && c.card().action.empty()); // starting
+		c.on_first_frame();
+		c.on_camera_state(3); // SUSPENDED
+		CHECK(c.phase() == CameraPhase::Suspended && c.card().visible && c.card().action.empty());
+		c.on_camera_state(1);
+		c.on_first_frame();
+		CHECK(c.phase() == CameraPhase::Streaming);
+		c.on_opening(5);
+	}
+	return CHECK_DONE();
+}

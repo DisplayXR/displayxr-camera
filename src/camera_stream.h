@@ -4,24 +4,26 @@
  * @file
  * @brief  The camera, through the runtime: XR_DXR_stereo_camera enumerate ->
  *         calibration -> RECTIFIED NV12 stream over the sealed shared-memory
- *         ring -> per-stream eventfd wake -> latest-wins acquire.
+ *         ring -> per-stream wake pipe -> latest-wins acquire.
  *
  * The app never opens a camera (CLAUDE.md rule 2). Everything here is the
  * extension's public API; frames arrive already rectified by the runtime, as a
  * side-by-side NV12 image (left lens left), BT.601 full range.
  *
- * Threading: one worker thread opens the stream (xrStartStereoCameraStreamDXR
- * may block for the runtime's consent dialog, up to 60 s), waits on the wake
- * eventfd and copies each new frame out of its pinned ring slot into a pooled
- * CPU buffer. latest() hands out the newest one (shared, immutable). Session
- * events reach it through on_event() from the thread that polls xrPollEvent.
+ * Threading: one worker thread owns the stream (every stream handle, the
+ * mapping, the wake pipe): it opens, acquires, and handles the stream's events.
+ * Other threads only post to it (gates, flip, card taps, events from
+ * xrPollEvent) and read snapshots (latest(), stats()). The decisions (when to
+ * open, close, retry; which card) are camera_controller.h's.
  *
- * POSIX transport only (Android, Linux): the ring is an fd to mmap, the wake an
- * eventfd.
+ * POSIX transport only (Android, Linux): the ring is an fd to mmap, the wake a
+ * non-blocking pipe.
  */
 
 #pragma once
 
+#include "camera_controller.h"
+#include "connection_gate.h"
 #include "stereo_source.h"
 #include "view_math.h"
 
@@ -31,6 +33,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -49,73 +52,8 @@ struct CpuStereoFrame
 	size_t uv_offset = 0;
 	bool rectified = true; //!< what the runtime says this frame is
 	uint32_t calib_generation = 0;
+	uint64_t stream_generation = 0; //!< the stream it came from (CameraStats::stream_generation)
 	StereoTimestamps time;
-};
-
-/*!
- * Who may use the instance's IPC connection right now.
- *
- * The session and the camera share ONE connection (the Khronos loader allows
- * one XrInstance per process; see camera_stream.cpp), and the runtime runs one
- * call at a time on it. xrStartStereoCameraStreamDXR and
- * xrGetStereoCameraCalibrationDXR can block for the runtime's consent dialog
- * (up to 60 s). So the camera worker takes the gate around those two calls,
- * and the render thread enters it per frame and, while a blocking call is in
- * flight or waiting, does not touch the connection at all (it shows its
- * waiting state instead). Writer-preferring: a pending blocking call keeps new
- * frames out, so it cannot be starved.
- */
-class ConnectionGate
-{
-public:
-	//! Render thread: true = go ahead (call leave_frame() after); false = do not touch the connection.
-	bool
-	try_enter_frame()
-	{
-		std::lock_guard<std::mutex> lk(m_);
-		if (blocking_ || waiting_ > 0) {
-			return false;
-		}
-		readers_++;
-		return true;
-	}
-	void
-	leave_frame()
-	{
-		std::lock_guard<std::mutex> lk(m_);
-		readers_--;
-		cv_.notify_all();
-	}
-	//! Camera worker, around a call that may block.
-	void
-	begin_blocking_call()
-	{
-		std::unique_lock<std::mutex> lk(m_);
-		waiting_++;
-		cv_.wait(lk, [this] { return readers_ == 0 && !blocking_; });
-		waiting_--;
-		blocking_ = true;
-	}
-	void
-	end_blocking_call()
-	{
-		std::lock_guard<std::mutex> lk(m_);
-		blocking_ = false;
-		cv_.notify_all();
-	}
-	bool
-	blocked() const
-	{
-		std::lock_guard<std::mutex> lk(m_);
-		return blocking_ || waiting_ > 0;
-	}
-
-private:
-	mutable std::mutex m_;
-	std::condition_variable cv_;
-	int readers_ = 0;
-	int waiting_ = 0;
-	bool blocking_ = false;
 };
 
 class CameraStream
@@ -125,22 +63,37 @@ public:
 
 	//! Resolve the entry points. @p spec_version = the extension version the
 	//! runtime advertised (v7 gives RECTIFIABLE and the frame orientation).
+	//! Without the extension, call it with instance XR_NULL_HANDLE: the
+	//! camera reports "no 3D camera source".
 	bool
 	init(XrInstance instance, XrSystemId system, uint32_t spec_version);
 
 	void
 	start(Facing facing);
 
-	void
-	stop();
+	/*!
+	 * Stop the worker, waiting at most @p max_wait_ms. A worker stuck in a call
+	 * the runtime blocks (the consent dialog) is detached instead: it makes no
+	 * further OpenXR call once that call returns, but it still uses this
+	 * object, so when this returns false the owner must NOT destroy it (the
+	 * app leaks the run's state in that one case; see main.cpp tear_down).
+	 */
+	bool
+	stop(int max_wait_ms);
 
-	//! Switch cameras (the stream is reopened).
+	//! Flip / choose the camera the user wants (camera_controller.h).
 	void
-	set_facing(Facing facing);
+	flip();
+	void
+	set_wanted(Facing facing);
+
+	//! The camera card's button was tapped: what the host must do now.
+	CardAction
+	card_action();
 
 	//! Frames are only asked for once the app holds CAMERA and its session is visible.
 	void
-	set_gate(bool permission_granted, bool session_visible);
+	set_gate(bool permission_granted, bool permission_permanently_denied, bool session_visible);
 
 	//! The gate the render thread uses (must outlive the stream).
 	void
@@ -149,10 +102,20 @@ public:
 		conn_gate_ = gate;
 	}
 
-	//! Feed every XrEventDataBuffer from xrPollEvent; camera events are taken here.
+	//! The render loop's presented-frame counter: before a call that may block,
+	//! the worker waits (briefly) for a frame showing the waiting card.
+	void
+	set_frame_counter(const std::atomic<uint64_t> *frames)
+	{
+		frame_counter_ = frames;
+	}
+
+	//! Feed every XrEventDataBuffer from xrPollEvent (any thread): camera events
+	//! are queued for the worker, which owns the stream handles.
 	void
 	on_event(const XrEventDataBuffer &ev);
 
+	//! The newest frame of the CURRENT stream; null while not streaming.
 	std::shared_ptr<const CpuStereoFrame>
 	latest() const;
 
@@ -160,16 +123,43 @@ public:
 	stats() const;
 
 private:
+	struct PendingEvent
+	{
+		enum Kind
+		{
+			Ended,
+			State
+		} kind;
+		XrStereoCameraStreamDXR stream;
+		uint64_t camera_id;
+		int32_t value; //!< end reason or state
+	};
+	struct PoolEntry
+	{
+		CpuStereoFrame frame;
+		std::atomic<bool> busy{false}; //!< published and still referenced
+	};
+
 	void
 	run();
-	bool
-	open_stream();
+	OpenResult
+	open_stream(Facing facing, double now);
 	void
-	close_stream();
+	close_stream(double now);
 	void
-	set_status(const std::string &s, bool warn, CameraPhase phase);
+	set_status(const std::string &s);
+	void
+	wait_ms(int ms);
+	void
+	handle_events(double now);
 	bool
-	sleep_for_ms(int ms);
+	blocking_call_begin();
+	void
+	blocking_call_end();
+	bool
+	query_calibration(uint64_t camera_id, RectifiedCalibration *out);
+	void
+	publish_card_locked();
 
 	XrInstance instance_ = XR_NULL_HANDLE;
 	XrSystemId system_ = XR_NULL_SYSTEM_ID;
@@ -187,28 +177,34 @@ private:
 
 	std::thread thread_;
 	std::atomic<bool> quit_{false};
+	std::atomic<bool> finished_{false};
 	std::mutex wake_mutex_;
 	std::condition_variable wake_cv_;
-	std::atomic<bool> permission_{false};
-	std::atomic<bool> visible_{false};
-	std::atomic<int> want_facing_{0};
-	std::atomic<bool> ended_{false};
 	ConnectionGate *conn_gate_ = nullptr;
+	const std::atomic<uint64_t> *frame_counter_ = nullptr;
 
-	// Stream state (worker thread only).
+	// Stream state: the worker thread only.
 	XrStereoCameraStreamDXR stream_ = XR_NULL_HANDLE;
+	uint64_t camera_id_ = 0;
 	void *map_ = nullptr;
 	uint64_t map_size_ = 0;
 	uint64_t slot_stride_ = 0;
+	uint32_t slot_count_ = 0;
 	int section_fd_ = -1;
 	int wake_fd_ = -1;
-	Facing open_facing_ = Facing::Rear;
-	std::vector<std::shared_ptr<CpuStereoFrame>> pool_;
+	uint32_t calib_generation_ = 0;
+	std::vector<std::unique_ptr<PoolEntry>> pool_;
+	std::string last_camera_list_;
+	std::string last_start_failure_;
+	std::string last_reject_;
 
+	// Shared (mutex_).
 	mutable std::mutex mutex_;
+	CameraController ctl_;
+	std::deque<PendingEvent> events_;
 	std::shared_ptr<const CpuStereoFrame> latest_;
 	CameraStats stats_;
-	std::string last_status_;
+	std::string last_logged_;
 };
 
 } // namespace dxrcam

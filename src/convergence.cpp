@@ -127,6 +127,29 @@ grid_from_y8(const uint8_t *y, uint32_t pitch, uint32_t eye_w, uint32_t eye_h, b
 	}
 }
 
+bool
+upright_grids(const uint8_t *left_half,
+              const uint8_t *right_half,
+              uint32_t pitch,
+              uint32_t eye_w,
+              uint32_t eye_h,
+              uint32_t rotation_cw,
+              float *left_grid,
+              float *right_grid)
+{
+	if (rotation_cw == 0) {
+		grid_from_y8(left_half, pitch, eye_w, eye_h, false, left_grid);
+		grid_from_y8(right_half, pitch, eye_w, eye_h, false, right_grid);
+		return true;
+	}
+	if (rotation_cw == 180) {
+		grid_from_y8(right_half, pitch, eye_w, eye_h, true, left_grid);
+		grid_from_y8(left_half, pitch, eye_w, eye_h, true, right_grid);
+		return true;
+	}
+	return false;
+}
+
 Convergence::Convergence()
 {
 	reset();
@@ -157,6 +180,10 @@ Convergence::reset()
 	have_tmpl_ = false;
 	tap_pending_ = false;
 	tap_misses_ = 0;
+	force_cut_ = false;
+	held_ = false; // a held plane belongs to the camera it was held on
+	held_have_ = false;
+	last_have_ = false;
 	const ConvStatus keep = st_;
 	st_ = ConvStatus();
 	st_.comfort_front = keep.comfort_front;

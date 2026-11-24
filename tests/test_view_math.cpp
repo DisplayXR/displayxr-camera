@@ -10,6 +10,7 @@
 #include "view_math.h"
 
 #include <cmath>
+#include <initializer_list>
 #include <cstdio>
 
 using namespace dxrcam;
@@ -127,15 +128,87 @@ main()
 		CHECK(!sample_source(m.eye[0], 0.99f, 0.5f, &s, &t));
 	}
 
-	std::printf("convergence under the mirror keeps the on-screen disparity sign\n");
+	// Where a scene point at upright-eye position u (of upright eye k) lands on
+	// the source frame (whole SBS UV), at a given turn.
+	auto source_of = [](uint32_t rot, uint32_t k, float u, float v, float *s_, float *t_) {
+		const uint32_t half = rot == 180 ? 1u - k : k;
+		const float hs = rot == 180 ? 1.0f - u : u, ht = rot == 180 ? 1.0f - v : v;
+		*s_ = 0.5f * ((float)half + hs);
+		*t_ = ht;
+	};
+	// The canvas x at which displayed eye e shows source point s (row y fixed).
+	auto canvas_x_of = [](const EyeSampling &e, float s_) {
+		const float hs = 2.0f * s_ - (float)e.source_half;
+		return (hs - e.a[2] - e.a[1] * 0.5f) / e.a[0];
+	};
+
+	std::printf("on-screen disparity is d - c, mirrored or not, at every half turn\n");
+	for (uint32_t rot : {0u, 180u}) {
+		for (bool mirror : {false, true}) {
+			ViewParams p = base();
+			p.rotation_cw = rot;
+			p.mirror = mirror;
+			p.canvas_aspect = 1.6f; // with the fill crop
+			p.convergence = 0.04f;
+			const ViewMapping m = compute_view_mapping(p);
+			const float d = 0.07f, u0 = 0.55f, u1 = u0 - d; // x_right = x_left - d
+			float s0, s1, t0, t1;
+			source_of(rot, 0, u0, 0.5f, &s0, &t0);
+			source_of(rot, 1, u1, 0.5f, &s1, &t1);
+			// Which displayed eye shows which upright eye.
+			const uint32_t shows_u0 = mirror ? 1 : 0;
+			const float x0 = canvas_x_of(m.eye[shows_u0], s0);
+			const float x1 = canvas_x_of(m.eye[1 - shows_u0], s1);
+			const float xl = shows_u0 == 0 ? x0 : x1, xr = shows_u0 == 0 ? x1 : x0;
+			const float on_screen = xl - xr; // displayed left minus displayed right, canvas widths
+			std::printf("  turn %3u mirror %d: on-screen %.5f\n", rot, (int)mirror, on_screen);
+			CHECK_NEAR(on_screen, (d - p.convergence) / m.visible_u);
+			// and the samplers agree: each displayed eye reads that source point there
+			float s, t;
+			CHECK(sample_source(m.eye[shows_u0], x0, 0.5f, &s, &t));
+			CHECK_NEAR(s, s0);
+		}
+	}
+
+	std::printf("tap aim: the U0 point shown under the finger, mirrored or not, every turn; reticle round trip\n");
+	for (uint32_t rot : {0u, 180u}) {
+		for (bool mirror : {false, true}) {
+			for (float x : {0.2f, 0.5f, 0.8f}) {
+				ViewParams p = base();
+				p.rotation_cw = rot;
+				p.mirror = mirror;
+				p.canvas_aspect = 1.6f;
+				p.convergence = 0.04f;
+				const ViewMapping m = compute_view_mapping(p);
+				float u, v;
+				canvas_to_upright_left(p, x, 0.3f, &u, &v);
+				// The displayed eye that shows U0 samples U0's (u, v) at this point.
+				float s, t, es, et;
+				CHECK(sample_source(m.eye[mirror ? 1 : 0], x, 0.3f, &s, &t));
+				source_of(rot, 0, u, v, &es, &et);
+				CHECK_NEAR(s, es);
+				CHECK_NEAR(t, et);
+				float cx, cy;
+				upright_left_to_canvas(p, u, v, &cx, &cy);
+				CHECK_NEAR(cx, x);
+				CHECK_NEAR(cy, 0.3);
+			}
+		}
+	}
+
+	std::printf("a quarter turn shows one lens in both eyes: no convergence shift\n");
 	{
 		ViewParams p = base();
-		p.mirror = true;
-		p.convergence = 0.1f;
+		p.rotation_cw = 90;
+		p.canvas_aspect = 720.0f / 1280.0f;
+		p.convergence = 0.05f;
 		ViewMapping m = compute_view_mapping(p);
-		// Displayed left eye (the right lens, flipped) shows content from u + c/2 of the flipped picture.
-		CHECK(sample_source(m.eye[0], 0.45f, 0.5f, &s, &t));
-		CHECK_NEAR(s, 0.5 + 0.5 * (1.0 - 0.5));
+		CHECK(!m.stereo);
+		float sa, ta, sb, tb;
+		CHECK(sample_source(m.eye[0], 0.5f, 0.5f, &sa, &ta));
+		CHECK(sample_source(m.eye[1], 0.5f, 0.5f, &sb, &tb));
+		CHECK_NEAR(sa, sb);
+		CHECK_NEAR(ta, tb);
 	}
 
 	std::printf("fill + centre crop: 16:9 eyes on a 16:10 canvas\n");

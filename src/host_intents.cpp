@@ -1,0 +1,108 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  camui intents -> viewfinder commands, see host_intents.h.
+ */
+
+#include "host_intents.h"
+
+#include <cstdio>
+
+namespace dxrcam {
+
+void
+picture_to_canvas(const PictureRect &p, float nx, float ny, float *cx, float *cy)
+{
+	*cx = p.x + nx * p.w;
+	*cy = p.y + ny * p.h;
+}
+
+HostCommands
+apply_intents(const std::vector<camui::Intent> &intents,
+              const ViewParams &view,
+              const PictureRect &picture,
+              HostUiState *host)
+{
+	HostCommands c;
+	char b[192];
+	const bool stereo = compute_view_mapping(view).stereo;
+	for (const camui::Intent &it : intents) {
+		switch (it.kind) {
+		case camui::IntentKind::TapPicture: {
+			float cx, cy;
+			picture_to_canvas(picture, it.x, it.y, &cx, &cy);
+			if (!stereo) {
+				c.log.push_back("ui: tap ignored: the picture is turned a quarter, no stereo to converge");
+				break;
+			}
+			canvas_to_upright_left(view, cx, cy, &c.tap_u, &c.tap_v);
+			c.converge_on_tap = true;
+			c.automatic = false;
+			std::snprintf(b, sizeof(b), "ui: tap picture %.3f,%.3f (canvas %.3f,%.3f) -> left eye %.3f,%.3f", it.x,
+			              it.y, cx, cy, c.tap_u, c.tap_v);
+			c.log.push_back(b);
+			break;
+		}
+		case camui::IntentKind::DoubleTapPicture:
+			c.automatic = true;
+			c.converge_on_tap = false; // double tap = automatic overrides the tap's target
+			c.log.push_back("ui: double tap: automatic convergence");
+			break;
+		case camui::IntentKind::Flip:
+			c.flip = !c.flip;
+			c.clear_hold = true;
+			host->depth_plane = camui::DepthPlaneMode::FollowSubject;
+			host->depth_plane_m = 0;
+			c.log.push_back("ui: flip camera");
+			break;
+		case camui::IntentKind::WarningAction:
+			c.want_front = true;
+			c.clear_hold = true;
+			host->depth_plane = camui::DepthPlaneMode::FollowSubject;
+			host->depth_plane_m = 0;
+			c.log.push_back("ui: warning action: use the front camera");
+			break;
+		case camui::IntentKind::CameraCardAction:
+			c.card_action = true;
+			c.log.push_back("ui: camera card action");
+			break;
+		case camui::IntentKind::SetProOpen:
+			host->pro_open = it.value > 0.5f;
+			c.log.push_back(host->pro_open ? "ui: pro panel open" : "ui: pro panel closed");
+			break;
+		case camui::IntentKind::SetGrid:
+			host->grid = it.value > 0.5f;
+			c.log.push_back(host->grid ? "ui: grid on" : "ui: grid off");
+			break;
+		case camui::IntentKind::SetDepthGuide:
+			host->depth_guide = it.value > 0.5f;
+			c.log.push_back(host->depth_guide ? "ui: depth guide on" : "ui: depth guide off");
+			break;
+		case camui::IntentKind::SetKeepOriginals:
+			host->keep_originals = it.value > 0.5f;
+			c.log.push_back("ui: keep originals (capture is the next stage)");
+			break;
+		case camui::IntentKind::SetDepthPlaneMode: {
+			const bool hold = (int)it.value == (int)camui::DepthPlaneMode::Hold;
+			host->depth_plane = hold ? camui::DepthPlaneMode::Hold : camui::DepthPlaneMode::FollowSubject;
+			c.hold = hold ? 1 : 0;
+			c.log.push_back(hold ? "ui: depth plane HOLD" : "ui: depth plane follow subject");
+			break;
+		}
+		case camui::IntentKind::SetMode:
+			host->mode = it.value > 0.5f ? camui::Mode::Video : camui::Mode::Photo;
+			c.log.push_back(host->mode == camui::Mode::Video ? "ui: mode video (capture is the next stage)"
+			                                                 : "ui: mode photo (capture is the next stage)");
+			break;
+		default:
+			std::snprintf(b, sizeof(b), "ui: intent %d (value %.3f, phase %d): capture is the next stage",
+			              (int)it.kind, it.value, (int)it.phase);
+			c.log.push_back(b);
+			break;
+		}
+	}
+	return c;
+}
+
+} // namespace dxrcam

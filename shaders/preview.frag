@@ -30,15 +30,23 @@ void main() {
         return;
     }
     vec2 uv = pc.rect.xy + h * pc.rect.zw;
+    // Each eye only ever samples its own rectangle: clamp half a texel inside
+    // it, per plane (the CbCr plane has half the texels), so the bilinear
+    // filter never reaches across the seam into the other eye.
+    vec2 lo = pc.rect.xy, hi = pc.rect.xy + pc.rect.zw;
+    vec2 t0 = 0.5 / vec2(textureSize(plane0, 0));
+    vec2 uv0 = clamp(uv, lo + t0, hi - t0);
     vec3 rgb;
     if (pc.flags.x == 0) {
-        float y = texture(plane0, uv).r;
-        vec2 cbcr = texture(plane1, uv).rg - vec2(0.5);
+        vec2 t1 = 0.5 / vec2(textureSize(plane1, 0));
+        vec2 uv1 = clamp(uv, lo + t1, hi - t1);
+        float y = texture(plane0, uv0).r;
+        vec2 cbcr = texture(plane1, uv1).rg - vec2(0.5);
         rgb = vec3(y + 1.402 * cbcr.y,
                    y - 0.344136 * cbcr.x - 0.714136 * cbcr.y,
                    y + 1.772 * cbcr.x);
     } else {
-        rgb = texture(plane0, uv).rgb;
+        rgb = texture(plane0, uv0).rgb;
     }
     rgb = clamp(rgb, 0.0, 1.0);
     if (pc.flags.y != 0) {

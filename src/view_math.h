@@ -80,8 +80,10 @@ struct ViewMapping
 ViewMapping
 compute_view_mapping(const ViewParams &p);
 
-//! Where a point of the canvas (0..1, y down) lies in the upright LEFT eye
-//! (content UV), ignoring the scene's own disparity. Used to aim a tap.
+//! Where a point of the canvas (0..1, y down) lies in the upright LEFT eye U0
+//! (content UV), as U0 is SHOWN at that point (the displayed left eye, or the
+//! displayed right eye when mirrored: a mirror shows U0 to the right eye).
+//! Used to aim a tap; the convergence tracker measures on U0.
 void
 canvas_to_upright_left(const ViewParams &p, float cx, float cy, float *u, float *v);
 

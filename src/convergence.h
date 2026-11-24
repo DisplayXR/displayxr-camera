@@ -50,6 +50,22 @@ constexpr float kConvMax = 0.30f;
 void
 grid_from_y8(const uint8_t *y, uint32_t pitch, uint32_t eye_w, uint32_t eye_h, bool rotate180, float *out);
 
+/*!
+ * The two UPRIGHT eyes' grids (view_math.h) from the source pair's luma:
+ * the left half is lens 0. After a half turn the upright left eye is the
+ * source's RIGHT half turned (the lenses swap), the upright right eye the left
+ * half turned. A quarter turn has no stereo: returns false, nothing written.
+ */
+bool
+upright_grids(const uint8_t *left_half,
+              const uint8_t *right_half,
+              uint32_t pitch,
+              uint32_t eye_w,
+              uint32_t eye_h,
+              uint32_t rotation_cw,
+              float *left_grid,
+              float *right_grid);
+
 enum class ConvMode : uint32_t
 {
 	Auto = 0,
@@ -142,12 +158,12 @@ private:
 	float tmpl_[16 * 6];
 	bool have_tmpl_ = false;
 	uint32_t tap_misses_ = 0;
-	bool force_cut_ = false;
-	bool held_ = false;
+	bool force_cut_ = false; //!< a tap / double tap: the next measurement is a confirmed cut
+	bool held_ = false;      //!< depth plane Hold
 	bool held_have_ = false;
 	float held_value_ = 0.0f;
-	float last_value_ = 0.0f;
-	bool last_have_ = false; //!< a tap / double tap: the next measurement is a confirmed cut
+	float last_value_ = 0.0f; //!< the last filtered value (what Hold freezes)
+	bool last_have_ = false;
 };
 
 //! Map a convergence to the filter's 0..1 and back.

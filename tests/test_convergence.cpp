@@ -84,29 +84,28 @@ make_pair(int d_px, int move_px = 0, int width_div = 2)
 	return y;
 }
 
-//! Upright grids of both eyes; @p rot180 = the frame arrives turned by half a
-//! turn (the halves swapped, each eye upside down) and is turned back here.
+//! Upright grids of both eyes through the APP's own code (upright_grids). With
+//! @p rot180 the frame is delivered turned by half a turn (as a camera held the
+//! other way up delivers it), and upright_grids must turn it back AND swap the
+//! lenses.
 void
 grids(const std::vector<uint8_t> &y, bool rot180, std::vector<float> &gl, std::vector<float> &gr)
 {
 	gl.assign(U_STEREO_AUTO_CELLS, 0.0f);
 	gr.assign(U_STEREO_AUTO_CELLS, 0.0f);
+	const uint32_t W = 2 * kEyeW;
 	if (!rot180) {
-		grid_from_y8(y.data(), 2 * kEyeW, kEyeW, kEyeH, false, gl.data());
-		grid_from_y8(y.data() + kEyeW, 2 * kEyeW, kEyeW, kEyeH, false, gr.data());
+		CHECK(upright_grids(y.data(), y.data() + kEyeW, W, kEyeW, kEyeH, 0, gl.data(), gr.data()));
 		return;
 	}
-	// Build the turned frame, then read it back the way the app does.
 	std::vector<uint8_t> t(y.size());
-	const uint32_t W = 2 * kEyeW;
 	for (uint32_t row = 0; row < kEyeH; row++) {
 		for (uint32_t x = 0; x < W; x++) {
 			t[(size_t)(kEyeH - 1 - row) * W + (W - 1 - x)] = y[(size_t)row * W + x];
 		}
 	}
-	// Upright left = the turned frame's RIGHT half turned back.
-	grid_from_y8(t.data() + kEyeW, W, kEyeW, kEyeH, true, gl.data());
-	grid_from_y8(t.data(), W, kEyeW, kEyeH, true, gr.data());
+	// The delivered (turned) frame's halves, as the source hands them over.
+	CHECK(upright_grids(t.data(), t.data() + kEyeW, W, kEyeW, kEyeH, 180, gl.data(), gr.data()));
 }
 
 float
@@ -249,6 +248,29 @@ main()
 		const float v1 = run(c, gl2, gr2, 10);
 		std::printf("  %.4f -> %.4f\n", v0, v1);
 		CHECK_NEAR(v1, v0, 0.0005);
+	}
+
+	std::printf("a quarter turn has no stereo: upright_grids refuses it\n");
+	{
+		std::vector<float> a(U_STEREO_AUTO_CELLS), b2(U_STEREO_AUTO_CELLS);
+		CHECK(!upright_grids(y.data(), y.data() + kEyeW, 2 * kEyeW, kEyeW, kEyeH, 90, a.data(), b2.data()));
+	}
+
+	std::printf("hold freezes the delivered value; reset drops the hold (a new camera)\n");
+	{
+		grids(y, false, gl, gr);
+		Convergence c;
+		c.set_comfort(1.0f, 1.0f, false);
+		const float v0 = run(c, gl, gr, 4);
+		c.hold(true);
+		CHECK(c.held());
+		const auto y2 = make_pair(20); // the scene changes a lot
+		std::vector<float> gl2, gr2;
+		grids(y2, false, gl2, gr2);
+		const float v1 = run(c, gl2, gr2, 10);
+		CHECK_NEAR(v1, v0, 1e-6);
+		c.reset();
+		CHECK(!c.held());
 	}
 
 	std::printf("unit mapping round-trips\n");
