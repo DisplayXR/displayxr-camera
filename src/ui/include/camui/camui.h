@@ -1,0 +1,302 @@
+// DisplayXR Camera — UI module (camui).
+//
+// A self-contained UI layer: a pure function of a plain State (owned by the
+// host) plus a little animation state, producing
+//   (a) draw data for one frame (DrawList), and
+//   (b) user intents from touch input (Intent).
+// No dependency on the camera, OpenXR, the session or any graphics API. The
+// Vulkan backend lives in camui/vk_renderer.h.
+//
+// Coordinates: the UI is laid out in dp for a 1280x800 dp reference and drawn
+// in surface pixels; `density` is pixels per dp (2.0 on a 2560x1600 tablet).
+// Spec: docs/UI.md and the mock-ups in docs/ui/.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace camui {
+
+// ─── State (host-owned, read every frame) ──────────────────────────────────
+
+enum class Screen { Viewfinder, Review };
+enum class Mode { Photo, Video };
+enum class RecState { Idle, Recording, Paused };
+enum class FocusMode { Linked, Lock, Manual };
+enum class DepthPlaneMode { FollowSubject, Hold };
+enum class Warning { None, TooNear, TooDeep };
+enum class CameraStatus { Live, Paused, Unavailable };
+
+// Image slots the host fills (camui::VkRenderer::set_image). Slot 0 is the
+// UI's own glyph atlas and never a host image.
+enum ImageSlot : uint32_t { kSlotAtlas = 0, kSlotThumbnail = 1, kSlotUser = 2 };
+
+struct ReticleState {
+	bool visible = false;
+	float x = 0.5f, y = 0.5f;   // centre, normalised to the picture rect
+	float distance_m = 0.0f;     // <= 0: no distance shown
+	bool locked = false;         // subject lock (shown while recording)
+	uint32_t serial = 0;         // bump on every tap/set: restarts appear + idle timer
+};
+
+// Depth meter positions are fractions of the bar: 0 = FAR end (top),
+// 1 = NEAR end (bottom). `screen` is the centre of the screen-plane tick.
+struct DepthMeterState {
+	bool visible = true;
+	float comfort_far = 0.214f, comfort_near = 0.810f;  // the outlined comfortable box
+	float scene_far = 0.310f, scene_near = 0.714f;      // the scene's near-to-far range
+	float screen = 0.556f;                              // screen plane
+};
+
+struct WarningState {
+	Warning kind = Warning::None;
+	float suggest_m = 0.6f;        // "Step back to about 0.6 m"
+	bool offer_front_camera = true;  // TooNear on the rear pair: show "Use front camera"
+};
+
+struct ProState {
+	bool open = false;
+	FocusMode focus_mode = FocusMode::Linked;
+	float focus_m = 1.4f;          // current focus distance; INFINITY allowed
+	DepthPlaneMode depth_plane = DepthPlaneMode::FollowSubject;
+	float depth_plane_m = 1.4f;    // shown as "Held · 1.4 m" when Hold
+	float ev = 0.0f, ev_min = -3.0f, ev_max = 3.0f;
+	bool grid = false, keep_originals = false, depth_guide = true;
+};
+
+struct ReviewState {
+	bool is_video = false;
+	bool has_depth_map = true;     // stills: background blur slider shown only with a depth map
+	bool show_2d = false;
+	std::string when = "Today, 10:42";
+	std::string info = "Rear camera \xC2\xB7 4096 \xC3\x97 3072 per eye";
+	float blur = 0.38f;            // 0..1
+	float depth_plane = 0.54f;     // 0..1 along the slider
+	float depth_plane_as_shot = 0.54f;
+	float depth_plane_m = 1.4f;
+	float position = 0.0f;         // video scrubber 0..1
+	double duration_s = 0.0;
+	bool hint_visible = true;
+};
+
+struct State {
+	Screen screen = Screen::Viewfinder;
+
+	// Chips (top left)
+	bool viewer_tracked = true;          // false: "2D" chip + "Showing 2D..." hint
+	std::string camera_name = "Rear camera";
+	std::string capture_text = "4096 \xC3\x97 3072 per eye";  // third chip; empty hides it
+	bool can_focus = true;               // false on fixed-focus (front) cameras
+	CameraStatus camera_status = CameraStatus::Live;
+
+	// Capture
+	Mode mode = Mode::Photo;
+	RecState rec = RecState::Idle;
+	double rec_elapsed_s = 0.0;
+	double clip_target_s = 0.0;          // 0: no target (no progress line)
+	bool thumbnail_available = true;
+	float thumbnail_aspect = 1.0f;       // width / height of the image in kSlotThumbnail
+
+	ReticleState reticle;
+	DepthMeterState meter;
+	WarningState warning;
+	bool hint_visible = false;           // the first-sessions hint pill
+	ProState pro;
+	ReviewState review;
+};
+
+// ─── Intents (UI -> host) ──────────────────────────────────────────────────
+
+enum class IntentKind {
+	Shutter,            // photo: take; video: start / stop recording
+	PhotoWhileRecording,
+	PauseResume,
+	SetMode,            // value: 0 photo, 1 video
+	Flip,               // switch front / rear
+	SetProOpen,         // value: 0 close, 1 open
+	SetFocusMode,       // value: (int)FocusMode
+	SetFocusDistance,   // value: metres (INFINITY at the end); phase
+	SetDepthPlaneMode,  // value: (int)DepthPlaneMode
+	SetExposure,        // value: EV; phase
+	SetGrid, SetKeepOriginals, SetDepthGuide,  // value: 0 / 1
+	TapPicture,         // x, y: normalised to the picture rect
+	DoubleTapPicture,   // x, y
+	OpenReview,
+	Back,
+	Toggle2D,           // value: new show_2d (0 / 1)
+	Delete,
+	OpenInPlayer,
+	PostToGallery,
+	SetBlur,            // value 0..1; phase
+	SetReviewDepthPlane,  // value 0..1; phase
+	Scrub,              // value 0..1; phase
+	WarningAction,      // the warning card's button ("Use front camera")
+	CameraCardAction,   // the paused / unavailable card's button
+};
+
+// Slider gestures: Begin, Change..., then End (commit) or Cancel (the touch
+// was cancelled by the system: restore `value`, the value before the drag).
+enum class Phase { None, Begin, Change, End, Cancel };
+
+struct Intent {
+	IntentKind kind;
+	float value = 0.0f;
+	float x = 0.0f, y = 0.0f;
+	Phase phase = Phase::None;
+};
+
+// ─── Touch input (host -> UI) ──────────────────────────────────────────────
+
+enum class TouchType { Down, Move, Up, Cancel };
+
+struct TouchEvent {
+	TouchType type;
+	int pointer_id = 0;
+	float x = 0, y = 0;   // surface pixels, same space as the DrawList
+	double t = 0;         // seconds, same clock as update()
+};
+
+// ─── Draw data (UI -> renderer) ────────────────────────────────────────────
+
+enum class PrimKind : uint32_t {
+	RRect = 0,   // rounded rect: fill + inside stroke, per-corner radii
+	Mask = 1,    // atlas coverage (glyphs, icons, shadows) x fill colour
+	Image = 2,   // host image in `image` slot, clipped to the rounded `shape`
+};
+
+// One instanced quad. Colours are straight (non-premultiplied) sRGB-encoded
+// RGBA in 0..1; the renderer blends premultiplied in the target's encoding.
+struct Prim {
+	float quad[4];    // x0 y0 x1 y1, pixels: the area drawn (clips the shape)
+	float shape[4];   // x0 y0 x1 y1, pixels: the rounded rect (RRect, Image clip)
+	float radii[4];   // tl tr br bl, pixels
+	float fill[4];
+	float stroke[4];
+	float params[4];  // [0] stroke width px, [1] kind, [2] global alpha, [3] unused
+	float uv[4];      // u0 v0 u1 v1 (Mask: atlas; Image: image)
+	uint32_t image = kSlotAtlas;
+};
+
+struct AtlasView {
+	const uint8_t *pixels = nullptr;  // R8, `size` x `size`
+	int size = 0;
+	// Rows [dirty_y0, dirty_y1) changed since the last take_atlas_dirty().
+	int dirty_y0 = 0, dirty_y1 = 0;
+	uint64_t generation = 0;  // bumps when the atlas is reset (all rows dirty)
+	int used_rows = 0;        // rows [0, used_rows) hold glyphs; the rest is never sampled
+};
+
+struct DrawList {
+	int width = 0, height = 0;  // surface pixels
+	std::vector<Prim> prims;    // painter's order
+};
+
+// A host image in `slot` covering x0,y0..x1,y1 pixels (object-fit: cover for
+// `aspect` = image width / height; 0 = stretch). For hosts and the preview
+// tool that want to put something under or over the UI in the same pass.
+Prim make_image_prim(uint32_t slot, float x0, float y0, float x1, float y1, float aspect = 0.0f);
+
+// ─── The UI ────────────────────────────────────────────────────────────────
+
+struct Rect {
+	float x = 0, y = 0, w = 0, h = 0;
+	bool contains(float px, float py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+};
+
+class Ui {
+public:
+	Ui();
+	~Ui();
+	Ui(const Ui &) = delete;
+	Ui &operator=(const Ui &) = delete;
+
+	// Surface size in pixels and density in pixels per dp. Call on every
+	// change (rotation, resize); cheap when unchanged.
+	void set_viewport(int width_px, int height_px, float density);
+
+	// Queue a touch event; processed by the next update() against the layout
+	// the user saw (the previous frame's). Not thread-safe: call from the
+	// thread that calls update(), or serialise.
+	void touch(const TouchEvent &e);
+
+	// Drop any gesture in progress (and queued touches) as if cancelled: a
+	// slider being dragged emits Phase::Cancel with its value from before the
+	// drag. Call on pause, focus loss and surface changes; set_viewport()
+	// calls it when the size or density changes.
+	void reset_input();
+
+	// One frame: process queued touches, advance animations to `time_s`
+	// (seconds, monotonic, any epoch), lay out and paint. Returns the frame's
+	// draw data, valid until the next update().
+	const DrawList &update(const State &state, double time_s);
+
+	// Intents produced since the last call, in order.
+	std::vector<Intent> take_intents();
+
+	// Jump every animation to its end state at the next update() (first
+	// frame, screenshots, tests).
+	void settle();
+
+	// The glyph/icon atlas the DrawList's Mask prims sample (slot 0).
+	AtlasView atlas() const;
+	void clear_atlas_dirty();
+
+	// The picture rect (pixels) of the last update(): picture taps are
+	// normalised to it. The viewfinder's is the surface minus the rail.
+	Rect picture_rect() const;
+
+	// Hit-test the last frame's layout: the control id under (x, y) pixels,
+	// or -1 for the picture, -2 for chrome that is not a control.
+	int hit_test(float x, float y) const;
+	// The rect (pixels) of control `id` in the last frame, or false.
+	bool control_rect(int id, Rect *out) const;
+
+	// The last frame's layout, for tests and tools: every touch target and
+	// every text run, in pixels.
+	struct LayoutItem {
+		int id;
+		Rect drawn;       // the control as drawn
+		Rect target;      // its touch target (>= 44 dp, clipped by a scroll view)
+		bool clipped;     // partly scrolled out of view
+	};
+	struct TextItem {
+		int owner;  // the control the text labels; 0 chrome; -1 picture overlay (meter, reticle)
+		Rect rect;  // line box
+		std::string text;
+	};
+	std::vector<LayoutItem> layout_controls() const;
+	std::vector<TextItem> layout_texts() const;
+
+	struct Impl;
+
+private:
+	Impl *m_;
+};
+
+// Control ids (hit_test / control_rect), stable for tests and hosts.
+enum ControlId : int {
+	kCtlPro = 1, kCtlModePhoto, kCtlModeVideo, kCtlShutter, kCtlFlip, kCtlThumbnail,
+	kCtlPhotoWhileRec, kCtlPause,
+	kCtlProClose, kCtlFocusLinked, kCtlFocusLock, kCtlFocusManual, kCtlFocusSlider,
+	kCtlPlaneFollow, kCtlPlaneHold, kCtlExposureSlider, kCtlGrid, kCtlKeepOriginals,
+	kCtlDepthGuide,
+	kCtlWarningAction, kCtlCameraCardAction,
+	kCtlBack, kCtlToggle2D, kCtlDelete, kCtlOpenInPlayer, kCtlPostToGallery,
+	kCtlBlurSlider, kCtlReviewPlaneSlider, kCtlScrubSlider,
+	kCtlCount
+};
+
+// ─── Value mappings shared with the host ───────────────────────────────────
+
+// Focus slider: 11 cm .. infinity on a log scale (0.46 at 1.4 m, the mock-up).
+float focus_to_slider(float metres);
+float slider_to_focus(float t);  // INFINITY at the far end
+// "1.4 m", "0.3 m", "11 cm", "12 m", "∞" (UTF-8).
+std::string format_distance(float metres);
+// "−0.3 EV", "+1.0 EV", "0.0 EV" (true minus sign).
+std::string format_ev(float ev);
+// "00:12", "1:02:03".
+std::string format_clock(double seconds);
+
+}  // namespace camui
