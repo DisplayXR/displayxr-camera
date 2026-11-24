@@ -37,6 +37,11 @@ struct WallTime
 	int32_t utc_offset_min = 0;
 };
 
+//! @p name with "_<n>" before its suffix ("_sbs.mp4" or the extension): a
+//! second file of the same second; n = 0 returns @p name (FORMAT.md §1.1, §3.1).
+std::string
+name_variant(const std::string &name, uint32_t n);
+
 //! Wall clock now (UTC + the device's local offset, from the C library's zone).
 WallTime
 wall_time_now();
@@ -91,6 +96,15 @@ struct CaptureFacts
 	std::string pixel_source;    //!< "still" | "stream"
 	int lossy = -1;              //!< 1 / 0 / -1 unknown
 };
+
+/*!
+ * The convergence snapshot carried to another image of the same pair
+ * (review #9): every disparity times @p k = disparity_scale(measured-on,
+ * stored). @p k <= 0 (a focal fraction unknown) makes it unknown: absent in
+ * the file, never a number of another geometry.
+ */
+ConvergenceSnapshot
+rescaled(const ConvergenceSnapshot &c, double k);
 
 //! The disparity c as a distance from the camera (mm): Z = fx * B / (c * W).
 //! False for c <= 0 (infinity) or no pinhole.

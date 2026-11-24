@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 using namespace dxrcam;
 
@@ -152,6 +153,74 @@ test_still()
 	CHECK(!still_rectification(viewc, bad, 4208, 3120, &st, &how));
 }
 
+// Review #9: a disparity fraction measured on the viewfinder's rectification,
+// carried to a still whose focal fraction differs (the recomputed 4208x3120
+// field), must be scaled; the numbers are checked by projecting a real point.
+static void
+test_disparity_scale()
+{
+	std::printf("review #9: disparities carried to a still with another f/W\n");
+	const RawCalibration c = synth::make_rig(LensModel::Radtan5);
+	Rectification view, still;
+	std::string why, how;
+	CHECK(compute_rectification(c, c.width, c.height, RectifyOptions(), &view, &why));
+	RawCalibration s4 = c;
+	s4.width = 4208;
+	s4.height = 3120;
+	for (int e = 0; e < 2; e++) {
+		s4.eye[e] = lens_rescaled(c.eye[e], 1920, 1440, 4208, 3120);
+	}
+	CHECK(still_rectification(view, s4, 4208, 3120, &still, &how));
+	CHECK(how.find("recomputed") != std::string::npos);
+	const StoredGeometry gv = stored_geometry(&view, RectifiedCalibration(), 1920, 1440, full_window(1920, 1440), false);
+	const StoredGeometry gs = stored_geometry(&still, RectifiedCalibration(), 4208, 3120, full_window(4208, 3120), false);
+	const double k = disparity_scale(gv.source, gs.stored);
+	std::printf("  f/W viewfinder %.5f, still %.5f: scale %.5f\n", view.f / 1920.0, still.f / 4208.0, k);
+	CHECK(std::fabs(k - 1.0) > 1e-4); // the case the review found: the recomputed field has another f/W
+	auto disparity = [](const RawCalibration &cal, const Rectification &r, const double X[3], double *d) {
+		double XR[3], ul, vl, ur, vr, a, b, a2, b2;
+		synth::to_right(cal, X, XR);
+		if (!synth::project(cal.eye[0], X, &ul, &vl) || !synth::project(cal.eye[1], XR, &ur, &vr) ||
+		    !raw_to_rect(r, 0, ul, vl, &a, &b) || !raw_to_rect(r, 1, ur, vr, &a2, &b2)) {
+			return false;
+		}
+		*d = (a - a2) / r.width;
+		return true;
+	};
+	for (double Z : {600.0, 1500.0, 4000.0}) {
+		const double X[3] = {80.0, -40.0, Z};
+		double dv = 0, ds = 0;
+		CHECK(disparity(c, view, X, &dv) && disparity(s4, still, X, &ds));
+		CHECK_NEAR(ds, dv * k, 1e-9 + 1e-6 * ds);         // scaled: exact
+		CHECK(std::fabs(ds - dv) > 2e-4 * ds);             // unscaled (the bug): off by the f/W ratio
+	}
+	// Same f/W (a 2x still of the same field): scale 1.
+	CHECK_NEAR(disparity_scale(gv.source, stored_pinhole(view, full_window(1920, 1440), true)), 1.0, 1e-12);
+	CHECK(disparity_scale(gv.source, Pinhole()) == 0);
+}
+
+// Review #11: no runtime calibration -> the stored pinhole and baseline are UNKNOWN.
+static void
+test_unknown_pinhole()
+{
+	std::printf("review #11: no calibration means no pinhole, not an invented one\n");
+	bool known = true;
+	const Rectification id = identity_rectification(RectifiedCalibration(), 640, 480, &known);
+	CHECK(!known && id.valid); // still usable to sample
+	const StoredGeometry g = stored_geometry(nullptr, RectifiedCalibration(), 640, 480, full_window(640, 480), false);
+	CHECK(!g.stored.valid && !g.source.valid && g.baseline_mm == 0 && !g.app_rectified);
+	RectifiedCalibration rc;
+	rc.valid = true;
+	rc.eye_w = 640;
+	rc.eye_h = 480;
+	rc.fx = rc.fy = 500;
+	rc.cx_left = rc.cx_right = 319.5;
+	rc.cy = 239.5;
+	rc.baseline_mm = 30;
+	const StoredGeometry g2 = stored_geometry(nullptr, rc, 640, 480, full_window(640, 480), false);
+	CHECK(g2.stored.valid && g2.stored.fx == 500 && g2.baseline_mm == 30);
+}
+
 static void
 test_identity()
 {
@@ -193,7 +262,27 @@ test_layout()
 	CHECK(std::fabs((double)l.eye_w / l.eye_h - 4208.0 / 3120.0) < 0.01);
 	lim.align = 16;
 	l = choose_sbs_layout(1281, 721, lim);
-	CHECK(l.valid && l.eye_w == 1280 && l.eye_h == 720);
+	CHECK(l.valid && l.eye_w == 1280 && l.eye_h == 720 && l.cropped && !l.scaled);
+	CHECK_NEAR(l.window.crop_x, 0.5, 1e-12);
+	CHECK_NEAR(l.window.crop_y, 0.5, 1e-12);
+	CHECK(l.window.scale == 1.0);
+
+	std::printf("review #8: a 1080-row eye is never resampled on one axis\n");
+	lim = VideoLimits(); // align 2: HEVC 4:2:0
+	l = choose_sbs_layout(1920, 1080, lim);
+	CHECK(l.valid && l.eye_w == 1920 && l.eye_h == 1080 && !l.cropped && !l.scaled);
+	lim.align = 16; // an encoder that wants 16: crop 4 rows top and bottom, scale stays 1
+	l = choose_sbs_layout(1920, 1080, lim);
+	CHECK(l.valid && l.eye_w == 1920 && l.eye_h == 1072 && l.cropped && l.window.scale == 1.0);
+	CHECK_NEAR(l.window.crop_y, 4.0, 1e-12);
+	lim = VideoLimits();
+	lim.max_w = 3000; // scaled: one factor for both axes, the rest cropped
+	l = choose_sbs_layout(1920, 1080, lim);
+	CHECK(l.valid && l.scaled && l.width <= 3000);
+	CHECK_NEAR((double)l.eye_w / l.window.scale + 2 * l.window.crop_x, 1920.0, 1e-9);
+	CHECK_NEAR((double)l.eye_h / l.window.scale + 2 * l.window.crop_y, 1080.0, 1e-9);
+	CHECK(l.window.crop_x >= 0 && l.window.crop_y >= 0 && l.window.crop_x < 1.0 / l.window.scale * 2 &&
+	      l.window.crop_y < 1.0 / l.window.scale * 2);
 	lim = VideoLimits();
 	lim.max_w = 4096;
 	l = choose_sbs_layout(2560, 1920, lim);
@@ -209,14 +298,24 @@ test_stored_map()
 	Rectification r;
 	std::string why;
 	CHECK(compute_rectification(c, c.width, c.height, RectifyOptions(), &r, &why));
+	std::vector<StoredWindow> wins;
+	wins.push_back(full_window(1920, 1440));
+	{
+		VideoLimits lim;
+		lim.max_w = 2 * 1280;
+		wins.push_back(choose_sbs_layout(1920, 1440, lim).window); // scaled
+		lim = VideoLimits();
+		lim.align = 64;
+		wins.push_back(choose_sbs_layout(1920, 1440, lim).window); // cropped (1440 -> 1408)
+		CHECK(wins.back().crop_y > 0);
+	}
 	for (bool turn : {false, true}) {
-		for (uint32_t ow : {1920u, 1280u}) {
-			const uint32_t oh = ow * 1440 / 1920;
-			const Pinhole p = stored_pinhole(r, ow, oh, turn);
-			CHECK(p.valid);
+		for (const StoredWindow &w : wins) {
+			const Pinhole p = stored_pinhole(r, w, turn);
+			CHECK(p.valid && p.fx == p.fy); // square pixels
 			// A ray in rectified eye src: its pixel there, and its pixel in the stored eye.
 			for (uint32_t se = 0; se < 2; se++) {
-				const EyeMap m = stored_eye_map(se, ow, oh, r.width, r.height, turn);
+				const EyeMap m = stored_eye_map(se, w, turn);
 				CHECK(m.src_eye == (turn ? 1 - se : se));
 				const double xs[3] = {-0.3, 0.05, 0.4}, ys[3] = {-0.2, 0.0, 0.3};
 				for (double xn : xs) {
@@ -245,6 +344,8 @@ main()
 	test_rect_turn();
 	test_still();
 	test_identity();
+	test_disparity_scale();
+	test_unknown_pinhole();
 	test_layout();
 	test_stored_map();
 	return CHECK_DONE();

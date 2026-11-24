@@ -56,6 +56,11 @@ test_names()
 	t.unix_s = 0;
 	t.utc_offset_min = 0;
 	CHECK(exif_datetime(t) == "1970:01:01 00:00:00");
+	std::printf("review #16: name variants keep the _sbs.mp4 suffix last\n");
+	CHECK(name_variant("DXR_20261124_111112_sbs.mp4", 0) == "DXR_20261124_111112_sbs.mp4");
+	CHECK(name_variant("DXR_20261124_111112_sbs.mp4", 3) == "DXR_20261124_111112_3_sbs.mp4");
+	CHECK(name_variant("DXR_20261124_111112.jpg", 2) == "DXR_20261124_111112_2.jpg");
+	CHECK(name_variant("noext", 1) == "noext_1");
 }
 
 static CaptureFacts
@@ -76,7 +81,11 @@ facts(Rectification *rect, RawCalibration *raw)
 	f.camera_name = "Built-in 3D camera";
 	f.eye_w = 64;
 	f.eye_h = 48;
-	f.stored = stored_pinhole(*rect, 64, 48, false);
+	StoredWindow w;
+	w.out_w = 64;
+	w.out_h = 48;
+	w.scale = 64.0 / 1920.0;
+	f.stored = stored_pinhole(*rect, w, false);
 	f.baseline_mm = rect->baseline_mm;
 	f.rect = rect;
 	f.raw = raw;
@@ -159,6 +168,36 @@ test_meta()
 }
 
 static void
+test_review()
+{
+	std::printf("review #11: no calibration, through the capture path: no pinhole facts in the file\n");
+	Rectification rect;
+	RawCalibration raw;
+	CaptureFacts f = facts(&rect, &raw);
+	const StoredGeometry g =
+	    stored_geometry(nullptr, RectifiedCalibration(), 64, 48, full_window(64, 48), false); // a runtime-rectified frame, no calibration
+	f.rect = nullptr;
+	f.raw = nullptr;
+	f.stored = g.stored;
+	f.baseline_mm = g.baseline_mm;
+	const dxrmedia::StereoMeta s = stereo_meta_of(f);
+	CHECK(!s.focalFrac && !s.focalYFrac && !s.cxFrac && !s.cyFrac && !s.baselineMm);
+	CHECK(!s.convergenceDistanceMm);
+	CHECK(s.calibrationSource == "none" && !s.calibration);
+
+	std::printf("review #9: the convergence snapshot rescaled; unknown scale = absent\n");
+	ConvergenceSnapshot c;
+	c.valid = c.range_valid = true;
+	c.c = 0.02f;
+	c.near_d = 0.04f;
+	c.far_d = 0.001f;
+	const ConvergenceSnapshot r = rescaled(c, 1.25);
+	CHECK(r.valid && std::fabs(r.c - 0.025f) < 1e-7 && std::fabs(r.near_d - 0.05f) < 1e-7);
+	const ConvergenceSnapshot u = rescaled(c, 0);
+	CHECK(!u.valid && !u.range_valid);
+}
+
+static void
 test_frame_meta()
 {
 	std::printf("timed metadata sample bits\n");
@@ -234,6 +273,7 @@ main()
 {
 	test_names();
 	test_meta();
+	test_review();
 	test_frame_meta();
 	test_median();
 	test_round_trip();

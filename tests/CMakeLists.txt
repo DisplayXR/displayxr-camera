@@ -37,7 +37,9 @@ add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/capture_meta.cpp
     ${REPO_ROOT}/src/recording.cpp
     ${REPO_ROOT}/src/thumbnail.cpp
-    ${REPO_ROOT}/src/jpeg_encode.cpp)
+    ${REPO_ROOT}/src/jpeg_encode.cpp
+    ${REPO_ROOT}/src/still_logic.cpp
+    ${REPO_ROOT}/src/capture_sweep.cpp)
 target_include_directories(dxrcam_core PUBLIC ${REPO_ROOT}/src ${REPO_ROOT}/shaders)
 target_include_directories(dxrcam_core PRIVATE ${REPO_ROOT}/third_party/stb)
 # The format library (docs/FORMAT.md): the capture metadata is written with it.
@@ -54,11 +56,13 @@ enable_testing()
 foreach(t test_convergence test_view_math test_ui_inputs test_camui_state test_camera_controller
          test_gate test_frame_layout test_host_intents test_rectify
          test_camera_modes test_focus test_rate_limit
-         test_refinement test_capture_geometry test_capture_meta test_recording test_thumbnail)
+         test_refinement test_capture_geometry test_capture_meta test_recording test_thumbnail
+         test_still_logic test_capture_sweep)
     add_executable(${t} ${t}.cpp)
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
+target_include_directories(test_capture_sweep PRIVATE ${REPO_ROOT}/libs/dxrmedia/tests)
 
 
 # Cross-check against the runtime's own CPU rectifier (HOST TEST ONLY; the app

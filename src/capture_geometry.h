@@ -58,9 +58,12 @@ still_rectification(const Rectification &view,
 
 //! A Rectification that maps an already rectified pair onto itself (the
 //! runtime's RECTIFIED frames): pinhole of @p rc, no distortion, identity
-//! rotations; carried to @p w x @p h.
+//! rotations; carried to @p w x @p h. It is always usable for SAMPLING; its
+//! pinhole is a fact only when @p rc has one (@p pinhole_known): without a
+//! calibration any focal length maps a pinhole onto itself, and the one used
+//! here (w) is invented, never to be written to a file (FORMAT.md §0).
 Rectification
-identity_rectification(const RectifiedCalibration &rc, uint32_t w, uint32_t h);
+identity_rectification(const RectifiedCalibration &rc, uint32_t w, uint32_t h, bool *pinhole_known = nullptr);
 
 //! The same pair seen after a half turn of the whole side-by-side frame: eyes
 //! swapped, each turned 180 degrees (lens numbers, rotations, extrinsics and
@@ -81,6 +84,29 @@ struct VideoLimits
 	uint32_t align = 2;               //!< every dimension a multiple of this (4:2:0 needs 2)
 };
 
+/*!
+ * Which part of a rectified eye a stored eye shows, and how big: the stored
+ * eye is the rectified window starting at (crop_x, crop_y) rectified pixels,
+ * scaled by @c scale (the SAME on both axes: pixels stay square). A crop is
+ * symmetric; it only removes the few rows / columns an alignment needs.
+ */
+struct StoredWindow
+{
+	uint32_t out_w = 0, out_h = 0; //!< one stored eye
+	double scale = 1.0;
+	double crop_x = 0, crop_y = 0; //!< rectified pixels left of / above the window
+};
+
+//! The whole rectified eye, unscaled (a still).
+inline StoredWindow
+full_window(uint32_t w, uint32_t h)
+{
+	StoredWindow s;
+	s.out_w = w;
+	s.out_h = h;
+	return s;
+}
+
 //! Where the eyes go in a stored side-by-side image.
 struct SbsLayout
 {
@@ -88,10 +114,16 @@ struct SbsLayout
 	uint32_t width = 0, height = 0; //!< the stored frame (2 * eye_w x eye_h)
 	uint32_t eye_w = 0, eye_h = 0;  //!< one stored eye
 	bool scaled = false;            //!< smaller than the rectified eye (limits)
+	bool cropped = false;           //!< a few edge pixels left out (alignment)
+	StoredWindow window;            //!< the window of the rectified eye each stored eye shows
 };
 
-//! Full resolution when the encoder takes it, else the largest aligned size
-//! that fits, keeping the eye's aspect to within the alignment.
+/*!
+ * Full resolution when the encoder takes it; else ONE scale for both axes
+ * that fits the limits. Each stored dimension is then a multiple of
+ * lim.align; what that rounding leaves over is cropped symmetrically, never
+ * stretched (square pixels; the crop shows in the stored pinhole's cx / cy).
+ */
 SbsLayout
 choose_sbs_layout(uint32_t eye_w, uint32_t eye_h, const VideoLimits &lim);
 
@@ -108,13 +140,44 @@ struct EyeMap
 };
 
 EyeMap
-stored_eye_map(uint32_t stored_eye, uint32_t out_w, uint32_t out_h, uint32_t rect_w, uint32_t rect_h, bool turn180);
+stored_eye_map(uint32_t stored_eye, const StoredWindow &win, bool turn180);
 
 //! The pinhole of the stored pixels (what FORMAT.md's FocalFrac / CxFrac /
 //! CyFrac and the rectified calibration describe), from the rectification's
-//! own (@p r at its size) after the same scale and half turn.
+//! own (@p r at its size) after the same window and half turn.
 Pinhole
-stored_pinhole(const Rectification &r, uint32_t out_w, uint32_t out_h, bool turn180);
+stored_pinhole(const Rectification &r, const StoredWindow &win, bool turn180);
+
+/*!
+ * The stored pixels' geometry as a capture writes it: from the app's
+ * rectification (@p app_rect, the RAW path), else from the runtime's
+ * rectified calibration (@p runtime_cal). Without either the pinhole and the
+ * baseline are UNKNOWN (invalid / 0): the file then states none of them.
+ */
+struct StoredGeometry
+{
+	Pinhole stored;          //!< of the stored pixels (invalid: unknown)
+	Pinhole source;          //!< of the rectified pair the convergence was measured on (invalid: unknown)
+	double baseline_mm = 0;  //!< 0: unknown
+	bool app_rectified = false;
+};
+
+StoredGeometry
+stored_geometry(const Rectification *app_rect,
+                const RectifiedCalibration &runtime_cal,
+                uint32_t rect_w,
+                uint32_t rect_h,
+                const StoredWindow &win,
+                bool turn180);
+
+/*!
+ * Disparities are fractions of ONE EYE'S WIDTH (FORMAT.md §0), so a value
+ * measured on one rectified image means something else on another whose
+ * focal fraction f / W differs (a still with its own field, a cropped video
+ * eye): d_to = d_from * (f_to / W_to) / (f_from / W_from). 0 when either is unknown.
+ */
+double
+disparity_scale(const Pinhole &from, const Pinhole &to);
 
 //! True when @p rotation_cw (view_math.h upright_rotation) can be stored as a
 //! stereo pair (0 or 180), and whether it needs the half turn.

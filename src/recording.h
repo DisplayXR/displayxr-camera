@@ -119,6 +119,139 @@ private:
 	uint64_t unmatched_ = 0, dropped_ = 0;
 };
 
+/*!
+ * Audio timestamps from ONE anchor (review #6): the first (frame position,
+ * time) pair fixes the clock, and every later chunk is stamped by its sample
+ * count from it, so timestamps never go backwards (a muxer refuses that). A
+ * later timestamp report, a failed one, or the wall clock never moves it.
+ */
+class AudioClock
+{
+public:
+	//! The first call wins; later ones are ignored. False when already anchored.
+	bool
+	anchor(int64_t frame_pos, int64_t time_ns, int32_t rate);
+	bool
+	anchored() const
+	{
+		return anchored_;
+	}
+	int64_t
+	time_of(int64_t frame_index) const;
+
+private:
+	bool anchored_ = false;
+	int64_t pos_ = 0, t_ = 0;
+	int32_t rate_ = 0;
+};
+
+/*!
+ * How many frames may wait in the encoder before the next one is dropped
+ * (review #14). Counts only frames that were really presented; an encoder
+ * that drops an input (no output for it) or a lost present cannot block the
+ * clip: with no output for @p stale_ns while full, the count resynchronises.
+ */
+class EncoderBudget
+{
+public:
+	explicit EncoderBudget(uint32_t max_in_flight = 3, int64_t stale_ns = 500000000LL)
+	    : max_(max_in_flight), stale_(stale_ns)
+	{}
+	bool
+	can_submit(int64_t now_ns);
+	void
+	on_presented(bool ok, int64_t now_ns);
+	void
+	on_output(int64_t now_ns);
+	uint32_t
+	in_flight() const
+	{
+		return n_;
+	}
+	uint64_t
+	resyncs() const
+	{
+		return resyncs_;
+	}
+
+private:
+	uint32_t max_;
+	int64_t stale_;
+	uint32_t n_ = 0;
+	int64_t progress_ns_ = 0; //!< the last output, or the submit that made the count non-zero
+	uint64_t resyncs_ = 0;
+};
+
+//! AMediaCodec_dequeueOutputBuffer's result (review #5): a negative value other
+//! than the three "info" codes is an ERROR, not "try again".
+enum class DequeueKind
+{
+	Buffer,
+	TryAgain,       //!< AMEDIACODEC_INFO_TRY_AGAIN_LATER (-1)
+	FormatChanged,  //!< AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED (-2)
+	BuffersChanged, //!< AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED (-3)
+	Error,
+};
+DequeueKind
+classify_dequeue(long result);
+
+/*!
+ * A clip follows ONE camera stream (review #4). A frame of another stream (a
+ * restart, a flip) or no frames while the camera is not streaming for
+ * @p gap_ns ends the clip at its last good frame.
+ */
+class ClipGuard
+{
+public:
+	void
+	start(uint64_t generation, int64_t now_ns, int64_t gap_ns = 1500000000LL)
+	{
+		gen_ = generation;
+		last_ok_ns_ = now_ns;
+		gap_ = gap_ns;
+		stop_ = false;
+	}
+	enum class Action
+	{
+		Record,
+		Skip, //!< not a frame of this clip, but no reason to stop
+		Stop,
+	};
+	Action
+	on_frame(bool valid, uint64_t generation, int64_t now_ns);
+	//! Every render frame: @p streaming = the camera delivers frames.
+	bool
+	on_tick(bool streaming, int64_t now_ns);
+	bool
+	stopped() const
+	{
+		return stop_;
+	}
+
+private:
+	uint64_t gen_ = 0;
+	int64_t last_ok_ns_ = 0, gap_ = 0;
+	bool stop_ = false;
+};
+
+//! A scene cut seen on a render frame waits for the next RECORDED frame (review #12).
+struct SceneCutLatch
+{
+	bool pending = false;
+	void
+	on_render(bool cut)
+	{
+		pending = pending || cut;
+	}
+	bool
+	take()
+	{
+		const bool c = pending;
+		pending = false;
+		return c;
+	}
+};
+
 //! Interleaved 16-bit PCM: mono -> stereo by duplication (FORMAT.md §3.1).
 void
 mono_to_stereo(const int16_t *in, size_t frames, int16_t *out);

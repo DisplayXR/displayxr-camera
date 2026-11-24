@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 
 namespace dxrcam {
 
@@ -105,6 +106,84 @@ make_thumbnail(const Nv12Image &img,
 			}
 			p[3] = 255;
 		}
+	}
+	return true;
+}
+
+namespace {
+
+float
+bilinear_uv(const Nv12Image &m, uint32_t eye, double x, double y, int c)
+{
+	// CbCr samples sit at chroma pixel centres: chroma (i, j) covers luma 2i..2i+1.
+	const uint32_t cw = m.eye_w / 2, ch = m.eye_h / 2;
+	const double cx = std::min(std::max((x + 0.5) * 0.5 - 0.5, 0.0), cw - 1.0);
+	const double cy = std::min(std::max((y + 0.5) * 0.5 - 0.5, 0.0), ch - 1.0);
+	const uint32_t x0 = (uint32_t)cx, y0 = (uint32_t)cy;
+	const uint32_t x1 = std::min(x0 + 1, cw - 1), y1 = std::min(y0 + 1, ch - 1);
+	const double fx = cx - x0, fy = cy - y0;
+	auto at = [&](uint32_t xi, uint32_t yi) {
+		return (double)m.uv[(size_t)yi * m.uv_pitch + 2 * ((size_t)eye * cw + xi) + c];
+	};
+	const double a = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx;
+	const double b = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx;
+	return (float)(a + (b - a) * fy);
+}
+
+} // namespace
+
+bool
+rectify_to_rgba(const Nv12Image &img,
+                const Rectification &rect,
+                const StoredWindow &win,
+                bool turn180,
+                uint8_t *out,
+                uint32_t stride,
+                uint32_t threads)
+{
+	if (img.y == nullptr || img.uv == nullptr || img.eye_w < 2 || img.eye_h < 2 || out == nullptr ||
+	    win.out_w == 0 || win.out_h == 0 || stride < 2 * win.out_w * 4 || !rect.valid ||
+	    rect.width != img.eye_w || rect.height != img.eye_h) {
+		return false;
+	}
+	const EyeMap maps[2] = {stored_eye_map(0, win, turn180), stored_eye_map(1, win, turn180)};
+	auto rows = [&](uint32_t j0, uint32_t j1) {
+		for (uint32_t j = j0; j < j1; j++) {
+			uint8_t *row = out + (size_t)j * stride;
+			for (uint32_t e = 0; e < 2; e++) {
+				const EyeMap &m = maps[e];
+				for (uint32_t i = 0; i < win.out_w; i++) {
+					uint8_t *p = row + ((size_t)e * win.out_w + i) * 4;
+					const double ru = m.ax * (double)i + m.bx, rv = m.ay * (double)j + m.by;
+					double x, y;
+					if (!rect_to_raw(rect, m.src_eye, ru, rv, &x, &y)) {
+						p[0] = p[1] = p[2] = 0;
+						p[3] = 255;
+						continue;
+					}
+					const float Y = bilinear_y(img, m.src_eye, x, y);
+					const float cb = bilinear_uv(img, m.src_eye, x, y, 0) - 128.0f;
+					const float cr = bilinear_uv(img, m.src_eye, x, y, 1) - 128.0f;
+					p[0] = clamp8(Y + 1.402f * cr);
+					p[1] = clamp8(Y - 0.344136f * cb - 0.714136f * cr);
+					p[2] = clamp8(Y + 1.772f * cb);
+					p[3] = 255;
+				}
+			}
+		}
+	};
+	const uint32_t n = std::max(1u, std::min(threads, 16u));
+	if (n == 1) {
+		rows(0, win.out_h);
+		return true;
+	}
+	std::vector<std::thread> ts;
+	for (uint32_t k = 0; k < n; k++) {
+		const uint32_t a = win.out_h * k / n, b = win.out_h * (k + 1) / n;
+		ts.emplace_back(rows, a, b);
+	}
+	for (std::thread &t : ts) {
+		t.join();
 	}
 	return true;
 }

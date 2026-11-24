@@ -119,6 +119,109 @@ FrameMetaQueue::take(int64_t pts_us, bool *matched)
 	return dxrmedia::FrameMeta();
 }
 
+bool
+AudioClock::anchor(int64_t frame_pos, int64_t time_ns, int32_t rate)
+{
+	if (anchored_ || rate <= 0) {
+		return false;
+	}
+	anchored_ = true;
+	pos_ = frame_pos;
+	t_ = time_ns;
+	rate_ = rate;
+	return true;
+}
+
+int64_t
+AudioClock::time_of(int64_t frame_index) const
+{
+	return audio_frame_time_ns(pos_, t_, frame_index, rate_);
+}
+
+bool
+EncoderBudget::can_submit(int64_t now)
+{
+	if (n_ < max_) {
+		return true;
+	}
+	if (now - progress_ns_ >= stale_) {
+		// Full and nothing came out for a while: inputs the encoder dropped or
+		// presents that never reached it. Start counting again.
+		n_ = 0;
+		progress_ns_ = now;
+		resyncs_++;
+		return true;
+	}
+	return false;
+}
+
+void
+EncoderBudget::on_presented(bool ok, int64_t now)
+{
+	if (!ok) {
+		return; // never reached the encoder: nothing to wait for
+	}
+	if (n_ == 0) {
+		progress_ns_ = now;
+	}
+	n_++;
+}
+
+void
+EncoderBudget::on_output(int64_t now)
+{
+	if (n_ > 0) {
+		n_--;
+	}
+	progress_ns_ = now;
+}
+
+DequeueKind
+classify_dequeue(long r)
+{
+	if (r >= 0) {
+		return DequeueKind::Buffer;
+	}
+	switch (r) {
+	case -1: return DequeueKind::TryAgain;
+	case -2: return DequeueKind::FormatChanged;
+	case -3: return DequeueKind::BuffersChanged;
+	default: return DequeueKind::Error;
+	}
+}
+
+ClipGuard::Action
+ClipGuard::on_frame(bool valid, uint64_t generation, int64_t now)
+{
+	if (stop_) {
+		return Action::Stop;
+	}
+	if (!valid) {
+		return Action::Skip;
+	}
+	if (generation != gen_) {
+		stop_ = true; // another stream: the clip ends at its last good frame
+		return Action::Stop;
+	}
+	last_ok_ns_ = now;
+	return Action::Record;
+}
+
+bool
+ClipGuard::on_tick(bool streaming, int64_t now)
+{
+	if (streaming) {
+		if (!stop_ && now - last_ok_ns_ > gap_ * 4) {
+			stop_ = true; // streaming, but none of this clip's frames for long: another stream
+		}
+		return stop_;
+	}
+	if (!stop_ && now - last_ok_ns_ > gap_) {
+		stop_ = true;
+	}
+	return stop_;
+}
+
 void
 mono_to_stereo(const int16_t *in, size_t frames, int16_t *out)
 {

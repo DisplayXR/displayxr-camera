@@ -98,9 +98,81 @@ test_audio()
 	CHECK(audio_frame_time_ns(0, 7, 100, 0) == 7);
 }
 
+static void
+test_review()
+{
+	std::printf("review #6: audio timestamps from one anchor, never backwards\n");
+	{
+		AudioClock c;
+		CHECK(!c.anchored());
+		CHECK(c.anchor(0, 1000 * MS, 48000));
+		// A later report (or the wall clock after a failed report) never moves it.
+		CHECK(!c.anchor(48000, 999 * MS, 48000));
+		int64_t prev = -1;
+		bool mono = true;
+		for (int64_t f = 0; f < 48000 * 3; f += 960) {
+			const int64_t t = c.time_of(f);
+			mono = mono && t > prev;
+			prev = t;
+		}
+		CHECK(mono);
+		CHECK(c.time_of(48000) == 2000 * MS);
+	}
+	std::printf("review #14: encoder budget: a lost present or a dropped input never blocks the clip\n");
+	{
+		EncoderBudget b(3, 500 * MS);
+		int64_t t = 0;
+		for (int i = 0; i < 3; i++) {
+			CHECK(b.can_submit(t));
+			b.on_presented(true, t);
+			t += 33 * MS;
+		}
+		CHECK(!b.can_submit(t)); // 3 waiting
+		b.on_output(t);
+		CHECK(b.can_submit(t));
+		b.on_presented(false, t); // a failed present: not counted
+		CHECK(b.in_flight() == 2 && b.can_submit(t));
+		b.on_presented(true, t);
+		// The encoder drops these inputs: no output ever. Within 0.5 s it resyncs.
+		t += 100 * MS;
+		CHECK(!b.can_submit(t));
+		t += 500 * MS;
+		CHECK(b.can_submit(t) && b.in_flight() == 0 && b.resyncs() == 1);
+	}
+	std::printf("review #5: dequeue results\n");
+	CHECK(classify_dequeue(0) == DequeueKind::Buffer && classify_dequeue(5) == DequeueKind::Buffer);
+	CHECK(classify_dequeue(-1) == DequeueKind::TryAgain);
+	CHECK(classify_dequeue(-2) == DequeueKind::FormatChanged);
+	CHECK(classify_dequeue(-3) == DequeueKind::BuffersChanged);
+	CHECK(classify_dequeue(-10000) == DequeueKind::Error && classify_dequeue(-4) == DequeueKind::Error);
+	std::printf("review #4: a clip follows one stream\n");
+	{
+		ClipGuard g;
+		g.start(5, 0);
+		CHECK(g.on_frame(true, 5, 10 * MS) == ClipGuard::Action::Record);
+		CHECK(g.on_frame(false, 0, 20 * MS) == ClipGuard::Action::Skip);
+		CHECK(!g.on_tick(true, 30 * MS));
+		CHECK(g.on_frame(true, 6, 40 * MS) == ClipGuard::Action::Stop); // a restart: stop at the last good frame
+		CHECK(g.stopped() && g.on_frame(true, 5, 50 * MS) == ClipGuard::Action::Stop);
+		ClipGuard h;
+		h.start(5, 0);
+		h.on_frame(true, 5, 10 * MS);
+		CHECK(!h.on_tick(false, 1000 * MS));
+		CHECK(h.on_tick(false, 1600 * MS)); // the camera stopped streaming for 1.5 s
+	}
+	std::printf("review #12: a scene cut waits for the next recorded frame\n");
+	{
+		SceneCutLatch l;
+		l.on_render(true);  // seen on a render frame that recorded nothing
+		l.on_render(false);
+		CHECK(l.take() && !l.take());
+	}
+}
+
 int
 main()
 {
+	test_review();
 	test_timeline();
 	test_queue();
 	test_audio();

@@ -117,16 +117,47 @@ exif_offset(const WallTime &t)
 }
 
 std::string
+name_variant(const std::string &name, uint32_t n)
+{
+	if (n == 0) {
+		return name;
+	}
+	static const std::string kSbs = "_sbs.mp4";
+	size_t cut = std::string::npos;
+	if (name.size() > kSbs.size() && name.compare(name.size() - kSbs.size(), kSbs.size(), kSbs) == 0) {
+		cut = name.size() - kSbs.size(); // the layout suffix stays last
+	} else {
+		cut = name.rfind('.');
+	}
+	if (cut == std::string::npos) {
+		cut = name.size();
+	}
+	return name.substr(0, cut) + "_" + std::to_string(n) + name.substr(cut);
+}
+
+std::string
 capture_file_name(const WallTime &t, bool video, uint32_t n)
 {
 	const Local l = local_of(t);
 	char b[64];
 	std::snprintf(b, sizeof(b), "DXR_%04d%02u%02u_%02u%02u%02u", l.y, l.mo, l.d, l.h, l.mi, l.s);
-	std::string s = b;
-	if (n > 0) {
-		s += "_" + std::to_string(n);
+	return name_variant(std::string(b) + (video ? "_sbs.mp4" : ".jpg"), n);
+}
+
+ConvergenceSnapshot
+rescaled(const ConvergenceSnapshot &c, double k)
+{
+	ConvergenceSnapshot o = c;
+	if (!(k > 0) || !std::isfinite(k)) {
+		o.valid = false;
+		o.range_valid = false;
+		o.c = o.near_d = o.far_d = 0;
+		return o;
 	}
-	return s + (video ? "_sbs.mp4" : ".jpg");
+	o.c = (float)(c.c * k);
+	o.near_d = (float)(c.near_d * k);
+	o.far_d = (float)(c.far_d * k);
+	return o;
 }
 
 bool

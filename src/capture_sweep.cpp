@@ -1,0 +1,200 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  Start-up sweep, see capture_sweep.h.
+ */
+
+#include "capture_sweep.h"
+
+#include "dxrmedia/stills.h"
+#include "dxrmedia/video.h"
+#include "dxrmedia/xmp.h"
+
+#include <dirent.h>
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+namespace dxrcam {
+
+namespace {
+
+bool
+ends_with(const std::string &s, const std::string &x)
+{
+	return s.size() >= x.size() && s.compare(s.size() - x.size(), x.size(), x) == 0;
+}
+
+bool
+exists(const std::string &p)
+{
+	struct stat st;
+	return stat(p.c_str(), &st) == 0;
+}
+
+int64_t
+mtime_ms(const std::string &p)
+{
+	struct stat st;
+	if (stat(p.c_str(), &st) != 0) {
+		return 0;
+	}
+#ifdef __APPLE__
+	return (int64_t)st.st_mtimespec.tv_sec * 1000 + st.st_mtimespec.tv_nsec / 1000000;
+#else
+	return (int64_t)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000;
+#endif
+}
+
+bool
+read_text(const std::string &p, std::string *out)
+{
+	std::ifstream f(p, std::ios::binary);
+	if (!f) {
+		return false;
+	}
+	std::ostringstream ss;
+	ss << f.rdbuf();
+	*out = ss.str();
+	return true;
+}
+
+bool
+quarantine(const std::string &dir, const std::string &name)
+{
+	const std::string bdir = dir + "/broken";
+	mkdir(bdir.c_str(), 0755);
+	return std::rename((dir + "/" + name).c_str(), (bdir + "/" + name).c_str()) == 0;
+}
+
+bool
+finalised(const dxrmedia::Mp4Info &info)
+{
+	if (!info.hasXmp) {
+		return false;
+	}
+	for (const dxrmedia::Mp4Track &t : info.tracks) {
+		if (t.handler == "vide" && !t.hasSt3d) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+std::vector<SweepItem>
+SweepResult::to_publish() const
+{
+	std::vector<SweepItem> v;
+	for (const SweepItem &i : items) {
+		if (i.action == "publish" || i.action == "finalized+publish") {
+			v.push_back(i);
+		}
+	}
+	return v;
+}
+
+SweepResult
+sweep_captures(const std::string &dir, const std::vector<std::string> &skip)
+{
+	SweepResult r;
+	std::vector<std::string> names;
+	if (DIR *d = opendir(dir.c_str())) {
+		while (struct dirent *e = readdir(d)) {
+			const std::string n = e->d_name;
+			if (n == "." || n == ".." || n == "broken") {
+				continue;
+			}
+			if (std::find(skip.begin(), skip.end(), n) != skip.end()) {
+				continue;
+			}
+			names.push_back(n);
+		}
+		closedir(d);
+	}
+	std::sort(names.begin(), names.end());
+	for (const std::string &n : names) {
+		const std::string p = dir + "/" + n;
+		SweepItem it;
+		it.name = n;
+		it.mtime_ms = mtime_ms(p);
+		if (ends_with(n, ".mp4.xmp")) {
+			if (exists(p) && !exists(p.substr(0, p.size() - 4))) { // (gone already: moved with its clip)
+				std::remove(p.c_str());
+				it.action = "removed";
+				it.why = "a sidecar whose clip is gone";
+				r.items.push_back(it);
+			}
+			continue; // handled with its clip
+		}
+		if (ends_with(n, ".jpg")) {
+			const dxrmedia::StillFile f = dxrmedia::read_still_file(p);
+			if (f.status == dxrmedia::ReadStatus::Ours) {
+				it.action = "publish";
+				it.why = "a finished still";
+			} else {
+				quarantine(dir, n);
+				it.action = "quarantined";
+				it.why = std::string("not a complete still (") + dxrmedia::to_string(f.status) +
+				         (f.error.empty() ? "" : ": " + f.error) + ")";
+			}
+			r.items.push_back(it);
+			continue;
+		}
+		if (ends_with(n, ".mp4")) {
+			it.video = true;
+			dxrmedia::Mp4Info info;
+			std::string err;
+			const std::string side = sidecar_path(p);
+			if (!dxrmedia::mp4_probe(p, info, &err)) {
+				quarantine(dir, n);
+				if (exists(side)) {
+					quarantine(dir, n + ".xmp");
+				}
+				it.action = "quarantined";
+				it.why = "the clip does not parse (" + err + "): the muxer never closed it";
+			} else if (finalised(info)) {
+				std::remove(side.c_str());
+				it.action = "publish";
+				it.why = "a finished clip";
+			} else {
+				std::string packet;
+				dxrmedia::StereoMeta meta;
+				if (!read_text(side, &packet) || !dxrmedia::xmp_parse(packet, meta)) {
+					quarantine(dir, n);
+					it.action = "quarantined";
+					it.why = "a closed clip without its sidecar XMP: cannot be finalised truthfully";
+				} else {
+					dxrmedia::Mp4FinalizeOptions opt;
+					opt.addSt3d = true;
+					opt.xmp = &meta;
+					dxrmedia::Mp4FinalizeResult res;
+					if (dxrmedia::mp4_finalize(p, opt, &res, &err)) {
+						std::remove(side.c_str());
+						it.action = "finalized+publish";
+						it.why = "finalisation completed at start-up";
+					} else {
+						quarantine(dir, n);
+						quarantine(dir, n + ".xmp");
+						it.action = "quarantined";
+						it.why = "mp4_finalize failed: " + err;
+					}
+				}
+			}
+			r.items.push_back(it);
+			continue;
+		}
+		quarantine(dir, n);
+		it.action = "quarantined";
+		it.why = "not a capture file";
+		r.items.push_back(it);
+	}
+	return r;
+}
+
+} // namespace dxrcam

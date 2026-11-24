@@ -108,14 +108,17 @@ still_rectification(const Rectification &view,
 }
 
 Rectification
-identity_rectification(const RectifiedCalibration &rc, uint32_t w, uint32_t h)
+identity_rectification(const RectifiedCalibration &rc, uint32_t w, uint32_t h, bool *pinhole_known)
 {
 	Rectification r;
 	r.valid = true;
 	r.width = w;
 	r.height = h;
 	const double s = rc.eye_w > 0 ? (double)w / (double)rc.eye_w : 1.0;
-	const bool have = rc.valid && rc.fx > 0;
+	const bool have = rc.valid && rc.fx > 0 && rc.eye_w > 0 && rc.eye_h > 0;
+	if (pinhole_known != nullptr) {
+		*pinhole_known = have;
+	}
 	r.f = have ? rc.fx * s : (double)w; // any focal length maps a pinhole onto itself
 	r.cx = have ? (rc.cx_left + 0.5) * s - 0.5 : (w - 1) * 0.5;
 	r.cy = have ? (rc.cy + 0.5 - rc.eye_h * 0.5) * s + h * 0.5 - 0.5 : (h - 1) * 0.5;
@@ -199,8 +202,9 @@ choose_sbs_layout(uint32_t eye_w, uint32_t eye_h, const VideoLimits &lim)
 	s = std::min(s, (double)lim.max_w / (2.0 * eye_w));
 	s = std::min(s, (double)lim.max_h / (double)eye_h);
 	s = std::min(s, std::sqrt((double)lim.max_pixels / (2.0 * eye_w * (double)eye_h)));
-	uint32_t ew = align_down((uint32_t)std::floor(eye_w * s + 1e-9), a);
-	uint32_t eh = align_down((uint32_t)std::floor(eye_h * s + 1e-9), a);
+	// One scale for both axes; the alignment's remainder is cropped, never stretched.
+	const uint32_t ew = align_down((uint32_t)std::floor(eye_w * s + 1e-9), a);
+	const uint32_t eh = align_down((uint32_t)std::floor(eye_h * s + 1e-9), a);
 	if (ew == 0 || eh == 0) {
 		return l;
 	}
@@ -209,23 +213,30 @@ choose_sbs_layout(uint32_t eye_w, uint32_t eye_h, const VideoLimits &lim)
 	l.eye_h = eh;
 	l.width = 2 * ew;
 	l.height = eh;
-	l.scaled = ew != eye_w || eh != eye_h;
+	l.scaled = s < 1.0;
+	l.window.out_w = ew;
+	l.window.out_h = eh;
+	l.window.scale = s;
+	l.window.crop_x = ((double)eye_w - ew / s) * 0.5;
+	l.window.crop_y = ((double)eye_h - eh / s) * 0.5;
+	l.cropped = l.window.crop_x > 1e-6 || l.window.crop_y > 1e-6;
 	return l;
 }
 
 EyeMap
-stored_eye_map(uint32_t stored_eye, uint32_t out_w, uint32_t out_h, uint32_t rect_w, uint32_t rect_h, bool turn180)
+stored_eye_map(uint32_t stored_eye, const StoredWindow &w, bool turn180)
 {
 	EyeMap m;
 	m.src_eye = turn180 ? 1 - (stored_eye & 1) : (stored_eye & 1);
-	const double sx = out_w > 0 ? (double)rect_w / out_w : 1.0;
-	const double sy = out_h > 0 ? (double)rect_h / out_h : 1.0;
-	double ax = sx, bx = 0.5 * sx - 0.5, ay = sy, by = 0.5 * sy - 0.5;
+	const double k = w.scale > 0 ? 1.0 / w.scale : 1.0;
+	// Stored pixel u -> rectified ru = crop + (u + 0.5) / scale - 0.5; a half turn
+	// first maps u to (out_w - 1 - u) of the other eye.
+	double ax = k, bx = w.crop_x + 0.5 * k - 0.5, ay = k, by = w.crop_y + 0.5 * k - 0.5;
 	if (turn180) {
-		ax = -ax;
-		bx = (double)rect_w - 1.0 - bx;
-		ay = -ay;
-		by = (double)rect_h - 1.0 - by;
+		ax = -k;
+		bx = w.crop_x + ((double)w.out_w - 0.5) * k - 0.5;
+		ay = -k;
+		by = w.crop_y + ((double)w.out_h - 0.5) * k - 0.5;
 	}
 	m.ax = (float)ax;
 	m.bx = (float)bx;
@@ -235,25 +246,60 @@ stored_eye_map(uint32_t stored_eye, uint32_t out_w, uint32_t out_h, uint32_t rec
 }
 
 Pinhole
-stored_pinhole(const Rectification &r, uint32_t out_w, uint32_t out_h, bool turn180)
+stored_pinhole(const Rectification &r, const StoredWindow &w, bool turn180)
 {
 	Pinhole p;
-	if (!r.valid || r.width == 0 || r.height == 0 || out_w == 0 || out_h == 0) {
+	if (!r.valid || r.width == 0 || r.height == 0 || w.out_w == 0 || w.out_h == 0 || !(w.scale > 0)) {
 		return p;
 	}
-	const double sx = (double)out_w / r.width, sy = (double)out_h / r.height;
+	const double s = w.scale;
 	p.valid = true;
-	p.w = out_w;
-	p.h = out_h;
-	p.fx = r.f * sx;
-	p.fy = r.f * sy;
-	p.cx = (r.cx + 0.5) * sx - 0.5;
-	p.cy = (r.cy + 0.5) * sy - 0.5;
+	p.w = w.out_w;
+	p.h = w.out_h;
+	p.fx = r.f * s;
+	p.fy = r.f * s;
+	p.cx = (r.cx - w.crop_x + 0.5) * s - 0.5;
+	p.cy = (r.cy - w.crop_y + 0.5) * s - 0.5;
 	if (turn180) {
-		p.cx = out_w - 1.0 - p.cx;
-		p.cy = out_h - 1.0 - p.cy;
+		p.cx = w.out_w - 1.0 - p.cx;
+		p.cy = w.out_h - 1.0 - p.cy;
 	}
 	return p;
+}
+
+StoredGeometry
+stored_geometry(const Rectification *app_rect,
+                const RectifiedCalibration &runtime_cal,
+                uint32_t rect_w,
+                uint32_t rect_h,
+                const StoredWindow &win,
+                bool turn180)
+{
+	StoredGeometry g;
+	if (app_rect != nullptr && app_rect->valid) {
+		g.app_rectified = true;
+		g.stored = stored_pinhole(*app_rect, win, turn180);
+		g.source = stored_pinhole(*app_rect, full_window(app_rect->width, app_rect->height), false);
+		g.baseline_mm = app_rect->baseline_mm > 0 ? app_rect->baseline_mm : 0;
+		return g;
+	}
+	bool known = false;
+	const Rectification id = identity_rectification(runtime_cal, rect_w, rect_h, &known);
+	if (known) {
+		g.stored = stored_pinhole(id, win, turn180);
+		g.source = stored_pinhole(id, full_window(rect_w, rect_h), false);
+		g.baseline_mm = runtime_cal.baseline_mm > 0 ? runtime_cal.baseline_mm : 0;
+	}
+	return g;
+}
+
+double
+disparity_scale(const Pinhole &from, const Pinhole &to)
+{
+	if (!from.valid || !to.valid || from.w == 0 || to.w == 0 || !(from.fx > 0) || !(to.fx > 0)) {
+		return 0;
+	}
+	return (to.fx / to.w) / (from.fx / from.w);
 }
 
 } // namespace dxrcam

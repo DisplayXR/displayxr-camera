@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "capture_geometry.h"
 #include "stereo_rectify.h"
 
 #include <cstdint>
@@ -40,6 +41,24 @@ make_thumbnail(const Nv12Image &img,
                uint32_t out_w,
                std::vector<uint8_t> *rgba,
                uint32_t *out_h);
+
+/*!
+ * The capture pass (shaders/capture.frag) on the CPU, for a still whose GPU
+ * work cannot run (the app left the foreground, a GPU allocation failed):
+ * both stored eyes side by side into @p out (RGBA8, 2 * win.out_w x
+ * win.out_h, @p stride bytes per row), each stored pixel through
+ * stored_eye_map -> rect_to_raw -> bilinear Y and CbCr -> BT.601 full range.
+ * Slower than the GPU (seconds for a full-resolution pair) but the same map.
+ * @p threads > 1 splits the rows.
+ */
+bool
+rectify_to_rgba(const Nv12Image &img,
+                const Rectification &rect,
+                const StoredWindow &win,
+                bool turn180,
+                uint8_t *out,
+                uint32_t stride,
+                uint32_t threads);
 
 //! Box-filter downscale of RGBA8 (@p w x @p h, @p pitch bytes) to @p out_w wide.
 void

@@ -67,6 +67,37 @@ main()
 
 	CHECK(!make_thumbnail(Nv12Image(), nullptr, false, 16, &t, &th));
 
+	std::printf("review #1: the CPU capture pass (the still's fallback when the GPU stage cannot run)\n");
+	{
+		const Rectification idr = identity_rectification(rc, W, H);
+		std::vector<uint8_t> out((size_t)2 * W * H * 4), out4((size_t)2 * W * H * 4);
+		CHECK(rectify_to_rgba(img, idr, full_window(W, H), false, out.data(), 2 * W * 4, 1));
+		CHECK(rectify_to_rgba(img, idr, full_window(W, H), false, out4.data(), 2 * W * 4, 4));
+		CHECK(out == out4); // threads change nothing
+		// Identity: stored = source. Left eye luma ramp, grey; right eye flat 200, reddish.
+		const uint8_t *p = &out[((size_t)5 * 2 * W + 10) * 4];
+		CHECK(p[0] == 40 && p[1] == 40 && p[2] == 40 && p[3] == 255);
+		const uint8_t *q = &out[((size_t)5 * 2 * W + W + 10) * 4];
+		CHECK(q[0] == 255 && q[2] == 200 && q[1] < 180);
+		// Turned: stored left = the right lens turned; stored right pixel (u, v) = left (W-1-u, H-1-v).
+		CHECK(rectify_to_rgba(img, idr, full_window(W, H), true, out.data(), 2 * W * 4, 2));
+		const uint8_t *t0 = &out[((size_t)5 * 2 * W + 10) * 4];
+		CHECK(t0[0] == 255 && t0[2] == 200);
+		const uint8_t *t1 = &out[((size_t)5 * 2 * W + W + 10) * 4];
+		CHECK(t1[0] == (uint8_t)((W - 1 - 10) * 4));
+		// A real map: each stored pixel equals the raw pixel rect_to_raw names (an integer one here).
+		Rectification sh2 = idr;
+		sh2.raw[0].cx += 3; // raw = rect + 3 in x for the left eye
+		CHECK(rectify_to_rgba(img, sh2, full_window(W, H), false, out.data(), 2 * W * 4, 1));
+		CHECK(out[((size_t)5 * 2 * W + 10) * 4] == 52);
+		// Past the raw image: its own eye's edge (the shader clamps to the eye's half), never the other eye.
+		Rectification off = idr;
+		off.raw[0].cx += 1000;
+		CHECK(rectify_to_rgba(img, off, full_window(W, H), false, out.data(), 2 * W * 4, 1));
+		CHECK(out[((size_t)5 * 2 * W + 10) * 4] == 252);
+		CHECK(!rectify_to_rgba(img, Rectification(), full_window(W, H), false, out.data(), 2 * W * 4, 1));
+	}
+
 	std::printf("box downscale\n");
 	std::vector<uint8_t> rgba((size_t)4 * 2 * 4, 0);
 	for (int i = 0; i < 4; i++) {
