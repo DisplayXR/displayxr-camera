@@ -72,8 +72,10 @@ encoder output (its own MPF index plus a gain-map JPEG after EOI) is stored as
 its SDR primary only; the reference writer reports this rather than dropping it
 silently.
 
-File name: `DXR_YYYYMMDD_HHMMSS.jpg` (videos: `.mp4`), saved under
-`DCIM/DisplayXR/`.
+File name: `DXR_YYYYMMDD_HHMMSS.jpg` (videos: `_sbs.mp4`, section 3.1), saved under
+`DCIM/DisplayXR/`. A second file of the same second, or a name already taken in
+that folder, gets `_<n>` (n = 1, 2, ...) before the suffix, which stays last:
+`DXR_20261124_101112_2.jpg`, `DXR_20261124_101112_2_sbs.mp4`.
 
 ### 1.2 EXIF (image 0)
 
@@ -213,7 +215,11 @@ File name ends `_sbs.mp4` so name-based detectors recognise the layout.
 A top-level `uuid` box with the XMP UUID
 (`BE7ACFCB-97A9-42E8-9C71-999491E3AFAC`) holding the same XMP packet as a
 still (section 1.3), `dxr:Layout="sbs-lr"`, with `dxr:Convergence` = the
-median of the clip. The packet is at most 1 MiB (1048576 bytes). Written after
+median of the clip. The geometry attributes and `dxr:Calibration` hold for
+EVERY frame of the clip: a writer rectifies all of a clip's frames with one
+rectification (the one in force at its first frame), so a calibration update
+during the recording (e.g. an online vertical refinement) does not change the
+clip's pixels; it applies from the next clip on. The packet is at most 1 MiB (1048576 bytes). Written after
 `moov`; the writer may patch it in after the muxer closes the file. The reference
 post-pass appends it as the last top-level box; re-running it replaces the
 previous packet (the older XMP box becomes a `free` box only once the new one is

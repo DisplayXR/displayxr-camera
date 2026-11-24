@@ -12,6 +12,8 @@
 
 #include "camui/camui.h"
 
+#include <string>
+
 namespace dxrcam {
 
 //! What the host keeps for the UI between frames (set by intents).
@@ -33,6 +35,7 @@ struct HostUiState
 	double clip_target_s = 0;     //!< the gallery clip length mark (0 = none)
 	bool thumbnail = false;       //!< a last-capture image is bound to kSlotThumbnail
 	float thumbnail_aspect = 1.0f;
+	std::string notice;           //!< a one-line notice in the hint pill (empty = none)
 };
 
 //! FORMAT/DESIGN: the DisplayXR Gallery takes clips up to this long; the

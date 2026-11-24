@@ -101,8 +101,9 @@ still() { # <label>
 	else
 		fail "$1 still saved" "no result line in 25 s"
 	fi
-	applog "$t" | grep -E "still: (full resolution|no full-resolution|still requested)|camera: still" | sed 's/^/      /'
-	if applog "$t" | grep -q "still: no full-resolution still"; then
+	applog "$t" | grep -E "still: (full resolution|storing the stream frame|rectifying on the CPU|GPU rectification|CPU rectification)|camera: still" | sed 's/^/      /'
+	if applog "$t" | grep -q "rectifying on the CPU"; then fail "$1 still rectified on the GPU" "CPU fallback (reason above)"; else pass "$1 still rectified on the GPU"; fi
+	if applog "$t" | grep -q "still: storing the stream frame on screen"; then
 		fail "$1 still from the full-resolution request" "fell back to the stream frame (reason above)"
 	else
 		pass "$1 still from the full-resolution request"
@@ -129,7 +130,8 @@ clip() { # <label>
 	else
 		fail "$1: clip saved" "no result line in 40 s"
 	fi
-	applog "$t" | grep -E "video: (stop|finalize|encoder output|muxer started|encoder surface|RECORD_AUDIO|the microphone|no audio)|recording: viewfinder" | tail -12 | sed 's/^/      /'
+	applog "$t" | grep -E "video: (stop|finalize|encoder output|muxer started|encoder surface|RECORD_AUDIO|the microphone|no audio|the HEVC|the AAC)|recording: viewfinder|capture: notice" | tail -14 | sed 's/^/      /'
+	if applog "$t" | grep -q "capture: notice"; then fail "$1: the clip ran to the user's stop" "$(applog "$t" | grep -o 'notice: .*' | head -1)"; fi
 	if applog "$t" | grep -q "MediaMuxer refused the timed metadata track"; then fail "$1: MediaMuxer accepted the metadata track"; else
 		if applog "$t" | grep -q "metadata [0-9]"; then pass "$1: MediaMuxer accepted the metadata track" "$(applog "$t" | grep -o 'tracks: video.*' | head -1)"; else skip "$1: MediaMuxer accepted the metadata track" "no muxer line"; fi
 	fi

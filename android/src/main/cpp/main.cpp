@@ -43,6 +43,7 @@
 #include <openxr/XR_DXR_stereo_comfort.h>
 
 #include "camera_stream.h"
+#include "capture_sweep.h"
 #include "capture_host.h"
 #include "capture_meta.h"
 #include "convergence.h"
@@ -232,6 +233,7 @@ struct Run
 	ConvergenceSnapshot g_frame_conv;          //!< this frame's convergence, of the shown stream
 	uint32_t g_last_cuts = 0;
 	uint64_t g_frame_conv_gen = 0;             //!< the stream g_frame_conv belongs to
+	int64_t notice_until_ns = 0;
 	float idle_fps = 0, rec_fps_sum = 0;       //!< viewfinder rate before / while recording
 	uint32_t rec_fps_n = 0;
 	float rec_fps_before = 0;
@@ -1335,6 +1337,7 @@ struct Run
 			rec_fps_sum = 0;
 			rec_fps_n = 0;
 			if (g_video.start(ctx, ctx.frame->width / 2, ctx.frame->height, g_audio_granted.load(), &why)) {
+				g_feedback = (int)CaptureFeedback::RecordingStarted; // at the press (review #18)
 				return;
 			}
 		}
@@ -1346,12 +1349,14 @@ struct Run
 	stop_recording(const char *why)
 	{
 		const VideoRecorder::State st = g_video.state();
-		if (st != VideoRecorder::State::Recording && st != VideoRecorder::State::Paused) {
+		if (st != VideoRecorder::State::Recording && st != VideoRecorder::State::Paused &&
+		    st != VideoRecorder::State::Starting) {
 			return;
 		}
 		LOGW("video: stop (%s); viewfinder %.1f fps before recording, %.1f fps while recording (mean of %u windows)",
 		     why, rec_fps_before, rec_fps_n ? rec_fps_sum / rec_fps_n : 0.0f, rec_fps_n);
-		g_video.stop();
+		g_video.stop(why);
+		g_feedback = (int)CaptureFeedback::RecordingStopped;
 	}
 
 	void
@@ -1372,10 +1377,13 @@ struct Run
 				g_feedback = (int)CaptureFeedback::Failed;
 				return;
 			}
-			g_still.shoot(ctx);
+			if (g_still.shoot(ctx)) {
+				g_feedback = (int)CaptureFeedback::StillTaken; // sound + tap at the press (review #18)
+			}
 			return;
 		}
 		switch (g_video.state()) {
+		case VideoRecorder::State::Starting:
 		case VideoRecorder::State::Recording:
 		case VideoRecorder::State::Paused: stop_recording("the shutter"); break;
 		case VideoRecorder::State::Finishing: LOGW("video: the previous clip is still being saved"); break;
@@ -1443,9 +1451,20 @@ struct Run
 			start_recording();
 		}
 		const VideoRecorder::State st = g_video.state();
-		g_host_ui.rec = st == VideoRecorder::State::Recording ? camui::RecState::Recording
-		                : st == VideoRecorder::State::Paused  ? camui::RecState::Paused
-		                                                      : camui::RecState::Idle;
+		g_host_ui.rec = (st == VideoRecorder::State::Recording || st == VideoRecorder::State::Starting)
+		                    ? camui::RecState::Recording
+		                : st == VideoRecorder::State::Paused ? camui::RecState::Paused
+		                                                     : camui::RecState::Idle;
+		// A clip that stopped by itself says why (review #4), for 4 s.
+		const std::string notice = g_video.take_stop_notice();
+		if (!notice.empty()) {
+			LOGW("capture: notice: %s", notice.c_str());
+			g_host_ui.notice = notice;
+			notice_until_ns = mono_ns() + 4000000000LL;
+			g_feedback = (int)CaptureFeedback::RecordingStopped;
+		} else if (!g_host_ui.notice.empty() && mono_ns() > notice_until_ns) {
+			g_host_ui.notice.clear();
+		}
 		g_host_ui.rec_elapsed_s = g_host_ui.rec != camui::RecState::Idle ? g_video.elapsed_s(mono_ns()) : 0.0;
 		g_host_ui.clip_target_s = kGalleryClipSeconds;
 		float aspect = 1.0f;
@@ -1549,10 +1568,9 @@ struct Run
 					const int64_t tb0 = mono_ns();
 					slot = g_renderer.begin_frame(&cmd);
 					if (g_capture_ready) {
-						// This slot's previous work finished: a still's read-back, the
-						// encoder's semaphores.
-						g_still.slot_done(slot);
-						g_video.slot_done(slot);
+						// This slot's previous work finished: the clip's guard, and the
+						// encoder surface's release after a clip.
+						g_video.tick(cs.streaming, mono_ns());
 					}
 					const int64_t tb1 = mono_ns();
 					have_pair = g_pairs.prepare(cmd, slot, &pair);
@@ -1675,6 +1693,7 @@ struct Run
 					    cmd, slot, g_atlas.images[idx].image, g_atlas.w, g_atlas.h, tl, have_pair ? &pair : nullptr,
 					    mapping, dump ? dump_path.c_str() : nullptr);
 					if (g_capture_ready) {
+						g_still.submitted(submitted); // not submitted: its GPU work is recorded again
 						g_video.present(submitted);
 					}
 					prof_submit += mono_ns() - ts0;
@@ -1796,6 +1815,25 @@ struct Run
 		}
 		g_capture_host.dir = g_files_dir + "/captures";
 		mkdir(g_capture_host.dir.c_str(), 0755);
+		// What a crash or a killed process left behind (review #2): once per process,
+		// before any capture of this process writes there.
+		static std::once_flag swept;
+		std::call_once(swept, [this] {
+			const SweepResult r = sweep_captures(g_capture_host.dir);
+			for (const SweepItem &i : r.items) {
+				LOGW("capture: start-up sweep: %s -> %s (%s)", i.name.c_str(), i.action.c_str(), i.why.c_str());
+			}
+			for (const SweepItem &i : r.to_publish()) {
+				PublishRequest pr;
+				pr.path = g_capture_host.dir + "/" + i.name;
+				pr.display_name = i.name;
+				pr.mime = i.video ? "video/mp4" : "image/jpeg";
+				pr.video = i.video;
+				pr.date_taken_ms = i.mtime_ms;
+				std::lock_guard<std::mutex> lk(g_publish_mutex);
+				g_publish_queue.push_back(pr);
+			}
+		});
 		{
 			std::lock_guard<std::mutex> lk(g_device_mutex);
 			g_capture_host.make = g_make;
@@ -2342,7 +2380,7 @@ Java_com_displayxr_camera_MainActivity_nativeSetDeviceInfo(JNIEnv *env, jobject,
 
 //! Polled: the next finished file to publish, as "path\nname\nmime\nvideo(0|1)\ndate_ms", or null.
 extern "C" JNIEXPORT jstring JNICALL
-Java_com_displayxr_camera_MainActivity_nativeTakePublishRequest(JNIEnv *env, jobject)
+Java_com_displayxr_camera_MainActivity_nativeTakePublishRequest(JNIEnv *env, jclass)
 {
 	PublishRequest r;
 	{
@@ -2358,8 +2396,19 @@ Java_com_displayxr_camera_MainActivity_nativeTakePublishRequest(JNIEnv *env, job
 	return env->NewStringUTF(s.c_str());
 }
 
+//! The publisher's name for a file whose name is taken in the gallery (review #16):
+//! "_<n>" before the suffix, keeping "_sbs.mp4" last (FORMAT.md naming).
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_displayxr_camera_MainActivity_nativeNameVariant(JNIEnv *env, jclass, jstring name, jint n)
+{
+	const char *c = env->GetStringUTFChars(name, nullptr);
+	const std::string s = name_variant(c != nullptr ? c : "", (uint32_t)n);
+	env->ReleaseStringUTFChars(name, c);
+	return env->NewStringUTF(s.c_str());
+}
+
 extern "C" JNIEXPORT void JNICALL
-Java_com_displayxr_camera_MainActivity_nativeOnPublished(JNIEnv *env, jobject, jstring name, jstring uri, jboolean ok)
+Java_com_displayxr_camera_MainActivity_nativeOnPublished(JNIEnv *env, jclass, jstring name, jstring uri, jboolean ok)
 {
 	const char *n = name != nullptr ? env->GetStringUTFChars(name, nullptr) : nullptr;
 	const char *u = uri != nullptr ? env->GetStringUTFChars(uri, nullptr) : nullptr;

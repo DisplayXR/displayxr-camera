@@ -50,7 +50,6 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import java.io.File
-import java.util.concurrent.Executors
 
 class MainActivity : NativeActivity() {
 
@@ -63,6 +62,87 @@ class MainActivity : NativeActivity() {
 
         init {
             System.loadLibrary("displayxr_camera")
+        }
+
+        // ---- capture publishing (review #2): process-wide, independent of the activity ----
+        @JvmStatic private external fun nativeTakePublishRequest(): String?
+        @JvmStatic private external fun nativeOnPublished(name: String, uri: String, ok: Boolean)
+        @JvmStatic private external fun nativeNameVariant(name: String, n: Int): String
+
+        @Volatile private var publisherStarted = false
+
+        // One thread for the process: finished files go to MediaStore whether the
+        // activity is resumed, paused or gone (it polls the native queue; the
+        // start-up sweep also feeds it).
+        fun startPublisher(context: Context) {
+            if (publisherStarted) return
+            publisherStarted = true
+            val app = context.applicationContext
+            Thread({
+                while (true) {
+                    val req = try { nativeTakePublishRequest() } catch (_: Throwable) { null }
+                    if (req == null) {
+                        Thread.sleep(200)
+                        continue
+                    }
+                    publish(app, req)
+                }
+            }, "dxrcam-publisher").apply { isDaemon = true }.start()
+        }
+
+        // "path\nname\nmime\nvideo\ndate_ms" from native. The file is complete and
+        // finalised in app-private storage; it reaches the gallery only whole
+        // (IS_PENDING until the copy is done), under a name not taken there (the
+        // provider would otherwise rename it "... (1)", breaking "_sbs.mp4",
+        // review #16), then the private copy goes.
+        private fun publish(context: Context, req: String) {
+            val p = req.split('\n')
+            if (p.size < 5) return
+            val path = p[0]
+            val name0 = p[1]
+            val mime = p[2]
+            val video = p[3] == "1"
+            val date = p[4].toLongOrNull() ?: System.currentTimeMillis()
+            val resolver = context.contentResolver
+            var uri: android.net.Uri? = null
+            var ok = false
+            var name = name0
+            try {
+                val collection = if (video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val dir = Environment.DIRECTORY_DCIM + "/DisplayXR/"
+                for (n in 0 until 1000) {
+                    name = if (n == 0) name0 else nativeNameVariant(name0, n)
+                    val taken = resolver.query(
+                        collection, arrayOf(MediaStore.MediaColumns._ID),
+                        "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?",
+                        arrayOf(dir, name), null,
+                    )?.use { it.count > 0 } ?: false
+                    if (!taken) break
+                }
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, dir)
+                    put(MediaStore.MediaColumns.DATE_TAKEN, date)
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                uri = resolver.insert(collection, values) ?: throw java.io.IOException("MediaStore insert refused")
+                resolver.openOutputStream(uri)!!.use { out ->
+                    File(path).inputStream().use { it.copyTo(out, 1 shl 20) }
+                }
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+                ok = true
+                File(path).delete()
+                File("$path.xmp").delete() // a clip's sidecar, if still there
+            } catch (t: Throwable) {
+                Log.w(TAG, "publish $name failed; it stays in app storage (the start-up sweep retries)", t)
+                try { uri?.let { resolver.delete(it, null, null) } } catch (_: Throwable) {}
+                uri = null
+            }
+            try { nativeOnPublished(name, uri?.toString() ?: "", ok) } catch (_: Throwable) {}
         }
     }
 
@@ -80,8 +160,6 @@ class MainActivity : NativeActivity() {
     private external fun nativeTakePermissionRequest(): Boolean
     private external fun nativeTakeSettingsRequest(): Boolean
     private external fun nativeSetDeviceInfo(make: String, model: String, version: String)
-    private external fun nativeTakePublishRequest(): String?
-    private external fun nativeOnPublished(name: String, uri: String, ok: Boolean)
     private external fun nativeTakeFeedback(): Int
     private external fun nativeTakeAudioPermissionRequest(): Boolean
     private external fun nativeSetAudioPermission(granted: Boolean, decided: Boolean)
@@ -100,7 +178,6 @@ class MainActivity : NativeActivity() {
                 if (nativeTakePermissionRequest()) requestCameraPermission()
                 if (nativeTakeSettingsRequest()) openAppSettings()
                 if (nativeTakeAudioPermissionRequest()) requestAudioPermission()
-                while (true) publish(nativeTakePublishRequest() ?: break)
                 val fb = nativeTakeFeedback()
                 if (fb != 0) shutterFeedback(fb)
             } catch (_: Throwable) {
@@ -278,52 +355,8 @@ class MainActivity : NativeActivity() {
         }
     }
 
-    // ---- capture: publish, feedback, microphone ----
-    // One thread: files are published in the order they were finished.
-    private val publisher = Executors.newSingleThreadExecutor()
+    // ---- capture: feedback, microphone (publishing: the companion's thread) ----
     private val sound = MediaActionSound()
-
-    // "path\nname\nmime\nvideo\ndate_ms" from native. The file is complete and
-    // finalised in app-private storage; it reaches the gallery only whole
-    // (IS_PENDING until the copy is done), then the private copy goes.
-    private fun publish(req: String) {
-        val p = req.split('\n')
-        if (p.size < 5) return
-        val path = p[0]
-        val name = p[1]
-        val mime = p[2]
-        val video = p[3] == "1"
-        val date = p[4].toLongOrNull() ?: System.currentTimeMillis()
-        publisher.execute {
-            var uri: android.net.Uri? = null
-            var ok = false
-            try {
-                val collection = if (video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/DisplayXR")
-                    put(MediaStore.MediaColumns.DATE_TAKEN, date)
-                    put(MediaStore.MediaColumns.IS_PENDING, 1)
-                }
-                uri = contentResolver.insert(collection, values) ?: throw java.io.IOException("MediaStore insert refused")
-                contentResolver.openOutputStream(uri)!!.use { out ->
-                    File(path).inputStream().use { it.copyTo(out, 1 shl 20) }
-                }
-                values.clear()
-                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                contentResolver.update(uri, values, null, null)
-                ok = true
-                File(path).delete()
-            } catch (t: Throwable) {
-                Log.w(TAG, "publish $name failed; it stays in app storage", t)
-                try { uri?.let { contentResolver.delete(it, null, null) } } catch (_: Throwable) {}
-                uri = null
-            }
-            try { nativeOnPublished(name, uri?.toString() ?: "", ok) } catch (_: Throwable) {}
-        }
-    }
 
     // 1 still taken, 2 recording started, 3 recording stopped, 4 nothing saved.
     private fun shutterFeedback(kind: Int) {
@@ -397,6 +430,7 @@ class MainActivity : NativeActivity() {
         sound.load(MediaActionSound.START_VIDEO_RECORDING)
         sound.load(MediaActionSound.STOP_VIDEO_RECORDING)
         pushAudioPermission()
+        startPublisher(this)
         pushRotation()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, null)
         checkCameraPermission()
@@ -450,9 +484,6 @@ class MainActivity : NativeActivity() {
     }
 
     override fun onDestroy() {
-        // Queued publishes still finish (the executor's thread outlives the
-        // activity in this process); nothing new is accepted.
-        publisher.shutdown()
         try {
             (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener)
         } catch (_: Throwable) {

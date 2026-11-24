@@ -1055,6 +1055,21 @@ CameraStream::close_stream(double now)
 		wake_fd_ = -1;
 	}
 	if (stream_ != XR_NULL_HANDLE) {
+		// A still outstanding on this stream dies with it (and is never released again).
+		bool lost = false;
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			if (still_req_.outstanding() && still_req_.stream() == (uint64_t)stream_) {
+				still_req_.done();
+				lost = true;
+			}
+			still_releases_.clear();
+		}
+		if (lost) {
+			StillResult r;
+			r.error = "the stream closed while the still was being taken";
+			still_done(std::move(r));
+		}
 		stop_(stream_);
 		destroy_(stream_);
 		stream_ = XR_NULL_HANDLE;
@@ -1081,21 +1096,31 @@ CameraStream::handle_events(double now)
 	}
 	for (const PendingEvent &e : evs) {
 		if (e.kind == PendingEvent::StillReady || e.kind == PendingEvent::StillFailed) {
-			uint64_t want_id;
-			XrStereoCameraStreamDXR want_stream;
+			// Review #13: only the outstanding request, on the stream it was made
+			// on; a cancelled one was released at the cancel and is ignored here.
+			bool ours;
 			{
 				std::lock_guard<std::mutex> lk(mutex_);
-				want_id = still_asked_ ? still_request_id_ : 0;
-				want_stream = still_stream_;
+				ours = e.kind == PendingEvent::StillReady
+				           ? still_req_.on_ready(e.camera_id, (uint64_t)e.stream) == StillRequests::OnReady::Acquire
+				           : still_req_.on_failed(e.camera_id, (uint64_t)e.stream);
 			}
-			if (want_id == 0 || e.camera_id != want_id || e.stream != want_stream) {
-				if (e.kind == PendingEvent::StillReady && e.stream == stream_ && release_still_ != nullptr) {
-					release_still_(stream_, e.camera_id); // a cancelled one: free the runtime's copy
-				}
+			if (!ours) {
 				continue;
 			}
 			if (e.kind == PendingEvent::StillReady) {
-				still_ready(e.camera_id);
+				if (e.stream != stream_) {
+					// The stream it was made on is gone (closed): its copy went with it.
+					{
+						std::lock_guard<std::mutex> lk(mutex_);
+						still_req_.done();
+					}
+					StillResult r;
+					r.error = "the stream closed before the still could be acquired";
+					still_done(std::move(r));
+					continue;
+				}
+				still_ready(e.camera_id, e.stream);
 			} else {
 				StillResult r;
 				r.error = std::string("the runtime could not take the still (") + result_name((XrResult)e.value) + ")";
@@ -1326,8 +1351,9 @@ CameraStream::cancel_still(uint64_t ticket)
 	if (ticket == 0 || ticket != still_ticket_) {
 		return;
 	}
-	if (still_asked_ && !still_have_result_) {
-		still_cancel_id_ = still_request_id_; // the worker releases it
+	uint64_t id = 0, st = 0;
+	if (still_req_.cancel(&id, &st)) {
+		still_releases_.push_back({id, st}); // released once by the worker, on that stream
 	}
 	still_ticket_ = 0;
 	still_asked_ = false;
@@ -1354,16 +1380,18 @@ CameraStream::still_done(StillResult r)
 void
 CameraStream::service_still()
 {
-	uint64_t cancel = 0;
+	std::vector<std::pair<uint64_t, uint64_t>> releases;
 	bool ask = false;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
-		cancel = still_cancel_id_;
-		still_cancel_id_ = 0;
+		releases.swap(still_releases_);
 		ask = still_ticket_ != 0 && !still_asked_ && !still_have_result_;
 	}
-	if (cancel != 0 && stream_ != XR_NULL_HANDLE && release_still_ != nullptr) {
-		release_still_(stream_, cancel);
+	for (const auto &r : releases) {
+		// On the stream it was made on; a closed stream took its stills with it.
+		if (release_still_ != nullptr && stream_ != XR_NULL_HANDLE && (uint64_t)stream_ == r.second) {
+			release_still_(stream_, r.first);
+		}
 	}
 	if (!ask) {
 		return;
@@ -1393,14 +1421,22 @@ CameraStream::service_still()
 	LOGW("camera: still requested (id %llu, %s, NV12, largest still mode)", (unsigned long long)id,
 	     raw_ ? "RAW" : "RECTIFIED");
 	std::lock_guard<std::mutex> lk(mutex_);
+	if (still_ticket_ == 0) {
+		// Cancelled while the request was being made: release it right away, once.
+		release_still_(stream_, id);
+		return;
+	}
 	still_asked_ = true;
-	still_request_id_ = id;
-	still_stream_ = stream_;
+	still_req_.requested(id, (uint64_t)stream_);
 }
 
 void
-CameraStream::still_ready(uint64_t request_id)
+CameraStream::still_ready(uint64_t request_id, XrStereoCameraStreamDXR stream)
 {
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		still_req_.done(); // acquired (or failed) below, then released exactly once
+	}
 	StillResult res;
 	XrStereoCameraStillDXR st = {XR_TYPE_STEREO_CAMERA_STILL_DXR};
 	XrStereoCameraCaptureResultDXR cres = {XR_TYPE_STEREO_CAMERA_CAPTURE_RESULT_DXR};
@@ -1412,14 +1448,14 @@ CameraStream::still_ready(uint64_t request_id)
 	if (refinement_chain_ok_ && raw_) {
 		cal.next = &ref;
 	}
-	XrResult r = acquire_still_(stream_, request_id, &st);
+	XrResult r = acquire_still_(stream, request_id, &st);
 	if (r == XR_ERROR_VALIDATION_FAILURE && cal.next != nullptr) {
 		cal.next = nullptr; // a runtime that refuses the chained refinement
-		r = acquire_still_(stream_, request_id, &st);
+		r = acquire_still_(stream, request_id, &st);
 	}
 	if (XR_FAILED(r)) {
 		res.error = std::string("xrAcquireStereoCameraStillDXR -> ") + result_name(r);
-		release_still_(stream_, request_id);
+		release_still_(stream, request_id);
 		still_done(std::move(res));
 		return;
 	}
@@ -1537,7 +1573,7 @@ CameraStream::still_ready(uint64_t request_id)
 	if (fd >= 0) {
 		close(fd);
 	}
-	release_still_(stream_, request_id);
+	release_still_(stream, request_id);
 	still_done(std::move(res));
 }
 

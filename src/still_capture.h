@@ -3,19 +3,28 @@
 /*!
  * @file
  * @brief  Taking a still: a full-resolution pair from the runtime (spec v8
- *         still request), rectified on the GPU with the viewfinder's
- *         rectification (vertical refinement included, capture_geometry.h),
- *         read back, two JPEGs, one .jpg written by libs/dxrmedia (MPF second
- *         view, EXIF, XMP dxr:), in app-private storage, then handed to the
- *         host to publish. No still request (a v7 runtime), a refused or
- *         failed one, or none within 2.5 s: the stream frame that was on
- *         screen at the shutter is stored instead, and dxr:PixelSource says
- *         "stream".
+ *         still request), rectified with the viewfinder's rectification
+ *         (vertical refinement included, capture_geometry.h), two JPEGs, one
+ *         .jpg written by libs/dxrmedia (MPF second view, EXIF, XMP dxr:), in
+ *         app-private storage, then handed to the host to publish.
  *
- * Threads. shoot / record / slot_done: the render thread (the GPU work goes
- * into the frame's own command buffer: the queue is shared with the runtime).
- * Everything else (waiting for the runtime, the uploads' CPU copies, JPEG
- * encoding, the file) runs on this object's worker.
+ * A shutter that was pressed gives a correct file or a reported failure,
+ * never a file from an unwritten buffer (review #1):
+ *  - pixels: the full-resolution still; when there is none (a v7 runtime, a
+ *    refused or failed request, none within 2.5 s, another stream) or it
+ *    cannot be rectified, the stream frame that was on screen at the shutter
+ *    (dxr:PixelSource="stream", the reason logged) (still_logic.h);
+ *  - rectification: on the GPU, recorded into a frame's command buffer (the
+ *    queue is the runtime's too: only the render thread submits), its
+ *    completion seen through a VkEvent, so it does not depend on later frames;
+ *    a frame that was not submitted records it again (GpuJobGate). When no
+ *    frame takes it within 1.5 s (the app left the foreground, the tear-down)
+ *    or the GPU objects cannot be had, the same map runs on the CPU
+ *    (thumbnail.h rectify_to_rgba): slower, same pixels.
+ *
+ * Threads. shoot / record / submitted: the render thread. Everything else
+ * (the runtime wait, the copies, the CPU fallback, JPEG, the file) runs on
+ * this object's worker. destroy() lets a still in progress finish (CPU path).
  */
 
 #pragma once
@@ -23,6 +32,7 @@
 #include "camera_stream.h"
 #include "capture_host.h"
 #include "capture_pass.h"
+#include "still_logic.h"
 #include "vk_util.h"
 
 #include <atomic>
@@ -30,6 +40,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace dxrcam {
 
@@ -38,38 +49,35 @@ class StillCapture
 public:
 	bool
 	init(const VkCtx &ctx, CameraStream *camera, const CaptureHost *host, uint32_t slots);
-	//! Render thread, the device idle for this object's work. Waits for the worker (bounded).
+	//! Render thread, after the device went idle. Waits for a still in progress.
 	void
 	destroy();
 
-	//! A still is being taken (the shutter ignores a second press meanwhile).
 	bool
 	busy() const
 	{
 		return busy_.load();
 	}
 
-	//! The shutter (render thread).
-	void
+	//! The shutter (render thread). False when a still is already being taken.
+	bool
 	shoot(const ShotContext &ctx);
 
 	//! Record this frame's share of the GPU work, if any (render thread, outside
 	//! a render pass, after the viewfinder's source was prepared).
 	void
 	record(VkCommandBuffer cmd, uint32_t slot);
-
-	//! The frame slot @p slot finished on the GPU (render thread, after begin_frame).
+	//! The frame recorded above was submitted (or not: it is recorded again later).
 	void
-	slot_done(uint32_t slot);
+	submitted(bool ok);
 
 private:
-	enum class Gpu
+	struct Rendered
 	{
-		Idle,
-		Ready,    //!< the worker prepared a job: record it
-		InFlight, //!< recorded into slot gpu_slot_
-		Done,     //!< finished: the worker reads it back
-		Free,     //!< the worker is done with the read-back: free the GPU objects
+		const uint8_t *px = nullptr; //!< RGBA, both eyes side by side
+		uint32_t stride = 0;
+		bool gpu = false;
+		std::vector<uint8_t> cpu;    //!< the CPU path's pixels
 	};
 
 	void
@@ -77,9 +85,11 @@ private:
 	void
 	take(const ShotContext &ctx);
 	bool
+	render(const CpuStereoFrame &f, const Rectification &rect, bool turn180, Rendered *out, std::string *why);
+	bool
 	prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, bool turn180, std::string *why);
 	void
-	free_gpu_locked();
+	free_gpu();
 
 	VkCtx ctx_;
 	CameraStream *camera_ = nullptr;
@@ -96,9 +106,10 @@ private:
 	bool have_shot_ = false;
 	ShotContext shot_;
 
-	// GPU job (mutex_).
-	Gpu gpu_ = Gpu::Idle;
-	uint32_t gpu_slot_ = 0;
+	// GPU job (mutex_ for the gate and draw_; the objects are the worker's).
+	GpuJobGate gate_;
+	bool recorded_now_ = false; //!< render thread: record() recorded it into this frame
+	VkEvent done_event_ = VK_NULL_HANDLE;
 	VkBufferMem staging_;
 	VkBufferMem readback_;
 	VkImageMem y_, uv_;
@@ -108,7 +119,6 @@ private:
 	CapturePass::Draw draw_;
 	size_t uv_off_ = 0;
 	uint32_t y_row_ = 0, uv_row_ = 0; //!< staging row lengths, texels
-	int64_t gpu_t0_ = 0, gpu_ms_ = 0;
 };
 
 } // namespace dxrcam

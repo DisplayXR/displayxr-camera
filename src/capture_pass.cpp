@@ -203,6 +203,7 @@ CapturePass::destroy()
 void
 CapturePass::forget(VkImageView view)
 {
+	std::lock_guard<std::mutex> lk(fb_mutex_);
 	auto it = fbs_.find(view);
 	if (it != fbs_.end()) {
 		vkDestroyFramebuffer(ctx_.device, it->second.fb, nullptr);
@@ -218,6 +219,7 @@ CapturePass::record(VkCommandBuffer cmd, uint32_t slot, const Draw &dr)
 		return false;
 	}
 	VkDevice d = ctx_.device;
+	std::lock_guard<std::mutex> lk(fb_mutex_);
 	Fb &fb = fbs_[dr.target];
 	if (fb.fb != VK_NULL_HANDLE && (fb.w != dr.target_w || fb.h != dr.target_h)) {
 		vkDestroyFramebuffer(d, fb.fb, nullptr); // a recycled view handle: the old use is finished

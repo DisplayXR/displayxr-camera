@@ -115,6 +115,9 @@ struct State {
 	DepthMeterState meter;
 	WarningState warning;
 	bool hint_visible = false;           // the first-sessions hint pill
+	// A one-line notice in the hint pill (e.g. "Recording stopped: the camera
+	// restarted"), shown while non-empty, over any other hint. The host clears it.
+	std::string notice;
 	ProState pro;
 	ReviewState review;
 };

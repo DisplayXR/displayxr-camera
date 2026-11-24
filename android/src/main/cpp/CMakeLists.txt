@@ -58,6 +58,7 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/capture_geometry.cpp
     ${REPO_ROOT}/src/capture_meta.cpp
     ${REPO_ROOT}/src/capture_pass.cpp
+    ${REPO_ROOT}/src/capture_sweep.cpp
     ${REPO_ROOT}/src/camui_overlay.cpp
     ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/convergence.cpp
@@ -74,6 +75,7 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/refinement.cpp
     ${REPO_ROOT}/src/stereo_rectify.cpp
     ${REPO_ROOT}/src/still_capture.cpp
+    ${REPO_ROOT}/src/still_logic.cpp
     ${REPO_ROOT}/src/thumbnail.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/video_recorder.cpp

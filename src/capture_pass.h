@@ -20,6 +20,7 @@
 #include "stereo_rectify.h"
 #include "vk_util.h"
 
+#include <mutex>
 #include <unordered_map>
 
 namespace dxrcam {
@@ -55,7 +56,7 @@ public:
 	bool
 	record(VkCommandBuffer cmd, uint32_t slot, const Draw &d);
 
-	//! The view is about to be destroyed: drop its framebuffer.
+	//! The view is about to be destroyed: drop its framebuffer (any thread).
 	void
 	forget(VkImageView view);
 
@@ -76,6 +77,7 @@ private:
 		VkFramebuffer fb = VK_NULL_HANDLE;
 		uint32_t w = 0, h = 0;
 	};
+	std::mutex fb_mutex_; //!< record (render thread) vs forget (a still's worker)
 	std::unordered_map<VkImageView, Fb> fbs_;
 };
 

@@ -8,12 +8,13 @@
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include "video_recorder.h"
 
-#include "capture_geometry.h"
 #include "capture_meta.h"
+#include "capture_sweep.h"
 #include "log.h"
 #include "thumbnail.h"
 
 #include "dxrmedia/video.h"
+#include "dxrmedia/xmp.h"
 
 #include <aaudio/AAudio.h>
 #include <android/native_window.h>
@@ -47,6 +48,35 @@ now_ns()
 	return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
 }
 
+AMediaCodec *
+configure_hevc(const SbsLayout &l, int32_t bitrate, media_status_t *status)
+{
+	AMediaCodec *c = AMediaCodec_createEncoderByType("video/hevc");
+	if (c == nullptr) {
+		*status = AMEDIA_ERROR_UNSUPPORTED;
+		return nullptr;
+	}
+	AMediaFormat *vf = AMediaFormat_new();
+	AMediaFormat_setString(vf, AMEDIAFORMAT_KEY_MIME, "video/hevc");
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_WIDTH, (int32_t)l.width);
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_HEIGHT, (int32_t)l.height);
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatSurface);
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_BIT_RATE, bitrate);
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_FRAME_RATE, 30);
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_PROFILE, 1);        // HEVCProfileMain
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_COLOR_STANDARD, 1); // BT.709 (FORMAT.md 3.1)
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_COLOR_RANGE, 2);    // limited
+	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_COLOR_TRANSFER, 3); // SDR video
+	*status = AMediaCodec_configure(c, vf, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
+	AMediaFormat_delete(vf);
+	if (*status != AMEDIA_OK) {
+		AMediaCodec_delete(c);
+		return nullptr;
+	}
+	return c;
+}
+
 } // namespace
 
 bool
@@ -72,19 +102,16 @@ VideoRecorder::init(const VkCtx &ctx, const VideoVulkanCaps &caps, const Capture
 void
 VideoRecorder::destroy()
 {
-	if (state_ == State::Recording || state_ == State::Paused) {
-		stop();
+	if (state_ == State::Starting || state_ == State::Recording || state_ == State::Paused) {
+		stop("the app closes");
 	}
-	// The finish thread needs the swapchain gone; the device is idle here.
-	destroy_swapchain();
-	{
-		std::lock_guard<std::mutex> lk(mutex_);
-		swapchain_gone_ = true;
+	if (setup_thread_.joinable()) {
+		setup_thread_.join();
 	}
-	cv_.notify_all();
 	if (finish_thread_.joinable()) {
-		finish_thread_.join();
+		finish_thread_.join(); // bounded: its waits time out
 	}
+	destroy_swapchain(); // the device is idle here
 	if (pass_ok_) {
 		pass_.destroy();
 		pass_ok_ = false;
@@ -105,6 +132,15 @@ VideoRecorder::elapsed_s(int64_t t) const
 	return timeline_.elapsed_s(t);
 }
 
+std::string
+VideoRecorder::take_stop_notice()
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	std::string s;
+	s.swap(stop_notice_);
+	return s;
+}
+
 void
 VideoRecorder::reset_session()
 {
@@ -121,10 +157,11 @@ VideoRecorder::reset_session()
 	vfmt_t_ = 0;
 	pending_.clear();
 	video_eos_ = audio_eos_ = stop_requested_ = false;
-	frames_in_ = frames_out_ = frames_dropped_busy_ = meta_unmatched_ = audio_frames_ = 0;
+	frames_in_ = frames_out_ = frames_dropped_busy_ = meta_unmatched_ = audio_frames_ = samples_written_ = 0;
 	encode_cpu_ns_ = 0;
 	encode_cpu_n_ = 0;
 	meta_ = FrameMetaQueue();
+	budget_ = EncoderBudget();
 	conv_values_.clear();
 	timeline_ = RecordingTimeline();
 }
@@ -202,12 +239,21 @@ VideoRecorder::create_swapchain(ANativeWindow *win, uint32_t w, uint32_t h, std:
 			return false;
 		}
 	}
+	if (pass_ok_ && pass_format_ != fmt.format) {
+		pass_.destroy(); // no frame uses it: the previous clip's swapchain is gone (start() checks)
+		pass_ok_ = false;
+	}
 	if (!pass_ok_) {
 		pass_ok_ = pass_.init(ctx_, fmt.format, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, slots_);
+		pass_format_ = fmt.format;
 		if (!pass_ok_) {
 			*why = "the capture pass for the encoder could not be created";
 			return false;
 		}
+	}
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		budget_ = EncoderBudget(n > 1 ? n - 1 : 1);
 	}
 	LOGW("video: encoder surface swapchain %ux%u, %u images, FIFO", w, h, n);
 	return true;
@@ -246,6 +292,81 @@ VideoRecorder::destroy_swapchain()
 	pending_present_ = false;
 }
 
+void
+VideoRecorder::release_codecs()
+{
+	if (venc_ != nullptr) {
+		AMediaCodec_stop(venc_);
+		AMediaCodec_delete(venc_);
+		venc_ = nullptr;
+	}
+	if (aenc_ != nullptr) {
+		AMediaCodec_stop(aenc_);
+		AMediaCodec_delete(aenc_);
+		aenc_ = nullptr;
+	}
+	if (astream_ != nullptr) {
+		AAudioStream_requestStop(astream_);
+		AAudioStream_close(astream_);
+		astream_ = nullptr;
+	}
+}
+
+dxrmedia::StereoMeta
+VideoRecorder::clip_xmp(bool with_median)
+{
+	CaptureFacts f;
+	f.make = host_->make;
+	f.model = host_->model;
+	f.software = host_->software;
+	f.time = ctx0_.time;
+	f.front = front_;
+	f.camera_name = camera_name_;
+	f.eye_w = layout_.eye_w;
+	f.eye_h = layout_.eye_h;
+	f.stored = geo_.stored; // invalid when unknown (review #11)
+	f.baseline_mm = geo_.baseline_mm;
+	f.turn180 = turn180_;
+	Rectification rect_file; // read by stereo_meta_of below only
+	RawCalibration raw_file;
+	if (app_rect_ && raw0_.valid) {
+		rect_file = turn180_ ? rectification_turned_180(rect0_) : rect0_;
+		raw_file = turn180_ ? raw_calibration_turned_180(raw0_) : raw0_;
+		f.rect = &rect_file;
+		f.raw = &raw_file;
+	}
+	f.calibration_generation = calib_generation_;
+	if (with_median) {
+		std::lock_guard<std::mutex> lk(mutex_);
+		float med = 0;
+		if (clip_median(conv_values_, &med)) { // values already in the stored geometry
+			f.conv.valid = true;
+			f.conv.c = med; // FORMAT.md 3.2: the median of the clip
+			f.conv.source = ctx0_.conv.source;
+		}
+	}
+	f.pixel_source = "stream";
+	return stereo_meta_of(f);
+}
+
+bool
+VideoRecorder::write_sidecar(const dxrmedia::StereoMeta &m)
+{
+	std::string packet;
+	if (!dxrmedia::xmp_serialize(m, packet)) {
+		return false;
+	}
+	const std::string p = sidecar_path(path_), tmp = p + ".tmp";
+	FILE *f = std::fopen(tmp.c_str(), "wb");
+	if (f == nullptr) {
+		return false;
+	}
+	const bool ok = std::fwrite(packet.data(), 1, packet.size(), f) == packet.size() && std::fflush(f) == 0 &&
+	                fsync(fileno(f)) == 0;
+	std::fclose(f);
+	return ok && std::rename(tmp.c_str(), p.c_str()) == 0; // replaced whole or not at all
+}
+
 bool
 VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, bool with_audio, std::string *why)
 {
@@ -257,6 +378,13 @@ VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, boo
 		*why = state_ == State::Finishing ? "the previous clip is still being saved" : "already recording";
 		return false;
 	}
+	if (swapchain_ != VK_NULL_HANDLE) {
+		*why = "the previous clip's encoder surface is still being released";
+		return false;
+	}
+	if (setup_thread_.joinable()) {
+		setup_thread_.join();
+	}
 	if (finish_thread_.joinable()) {
 		finish_thread_.join();
 	}
@@ -264,26 +392,108 @@ VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, boo
 		*why = "the pair is turned a quarter (no stereo pair to store upright)";
 		return false;
 	}
-	if (ctx.frame == nullptr || eye_w == 0) {
+	if (ctx.frame == nullptr || !ctx.frame->id.valid || eye_w == 0) {
 		*why = "no camera picture yet";
 		return false;
 	}
 	reset_session();
 	ctx0_ = ctx;
+	with_audio_ = with_audio;
+	eye_w_ = eye_w;
+	eye_h_ = eye_h;
 	generation_ = ctx.frame->id.generation;
-	rect0_app_ = ctx.frame->rect != nullptr;
-	rect0_ = rect0_app_ ? *ctx.frame->rect : identity_rectification(ctx.frame->calib, eye_w, eye_h);
-	VideoLimits lim;
-	lim.align = 16; // macroblock-friendly; 1440 and 1080 rows keep their height to within 15 px
-	layout_ = choose_sbs_layout(eye_w, eye_h, lim);
-	if (!layout_.valid) {
-		*why = "no video size for this eye size";
-		return false;
+	front_ = ctx.frame->id.facing == Facing::Front;
+	camera_name_ = ctx.cs_matches ? ctx.cs.camera.name : std::string();
+	focus_calibration_ = ctx.cs_matches ? ctx.cs.caps.focus_calibration : 0;
+	calib_generation_ = ctx.frame->calib_generation;
+	// ONE rectification for the whole clip (review #20, FORMAT.md 3.2).
+	app_rect_ = ctx.frame->rect != nullptr;
+	cal0_ = ctx.frame->calib;
+	rect0_ = app_rect_ ? *ctx.frame->rect : identity_rectification(cal0_, eye_w, eye_h);
+	rectify_uniforms(rect0_, &uniforms0_);
+	raw0_ = app_rect_ && ctx.cs_matches ? ctx.cs.raw_calib : RawCalibration();
+	first_frame_ = true;
+	last_frame_index_ = 0;
+	ticks_since_present_ = 0;
+	cut_latch_ = SceneCutLatch();
+	cancel_start_ = false;
+	codec_error_ = false;
+	quit_ = false;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		stop_notice_.clear();
+	}
+	state_ = State::Starting;
+	setup_thread_ = std::thread(&VideoRecorder::setup, this);
+	return true;
+}
+
+void
+VideoRecorder::setup()
+{
+	const int64_t t0 = now_ns();
+	auto fail = [&](const std::string &w) {
+		LOGW("video: NOT started: %s", w.c_str());
+		release_codecs();
+		if (mux_ != nullptr) {
+			AMediaMuxer_delete(mux_);
+			mux_ = nullptr;
+		}
+		// The swapchain (if made) is released by the render thread (tick).
+		if (fd_ >= 0) {
+			close(fd_);
+			fd_ = -1;
+			unlink(path_.c_str());
+			unlink(sidecar_path(path_).c_str());
+		}
+		ctx0_.frame.reset();
+		if (host_->feedback && !cancel_start_) {
+			host_->feedback(CaptureFeedback::Failed);
+		}
+		state_ = State::Idle;
+	};
+
+	// The thumbnail now (the frame is let go after the setup: no pool entry pinned, review #19).
+	{
+		const CpuStereoFrame &fr = *ctx0_.frame;
+		Nv12Image img{fr.data.data(), fr.data.data() + fr.uv_offset, fr.y_pitch, fr.uv_pitch, fr.width / 2, fr.height};
+		thumb_.clear();
+		if (!make_thumbnail(img, fr.rect.get(), turn180_, 256, &thumb_, &thumb_h_)) {
+			thumb_.clear();
+		}
 	}
 
-	// The file, in app-private storage.
+	// Layout: full resolution, 4:2:0 alignment (2); an encoder that refuses it gets
+	// a 16-aligned crop (never a one-axis resample, review #8).
+	media_status_t ms = AMEDIA_OK;
+	for (uint32_t align : {2u, 16u}) {
+		VideoLimits lim;
+		lim.align = align;
+		layout_ = choose_sbs_layout(eye_w_, eye_h_, lim);
+		if (!layout_.valid) {
+			break;
+		}
+		const int64_t px = (int64_t)layout_.width * layout_.height;
+		bitrate_ = (int32_t)std::min<int64_t>(80000000, std::max<int64_t>(8000000, px * 30 * 3 / 10));
+		venc_ = configure_hevc(layout_, bitrate_, &ms);
+		if (venc_ != nullptr) {
+			break;
+		}
+		LOGW("video: the HEVC encoder refused %ux%u (%d)%s", layout_.width, layout_.height, (int)ms,
+		     align == 2 ? ": retrying 16-aligned (cropped)" : "");
+	}
+	if (venc_ == nullptr) {
+		fail("no HEVC encoder takes this size");
+		return;
+	}
+	geo_ = stored_geometry(app_rect_ ? &rect0_ : nullptr, cal0_, eye_w_, eye_h_, layout_.window, turn180_);
+	const StoredGeometry src = stored_geometry(app_rect_ ? &rect0_ : nullptr, cal0_, eye_w_, eye_h_,
+	                                           full_window(eye_w_, eye_h_), false);
+	disparity_k_ = (layout_.window.scale == 1.0 && !layout_.cropped) ? 1.0 : disparity_scale(src.source, geo_.stored);
+
+	// The file, in app-private storage, and its sidecar.
 	for (uint32_t n = 0; n < 100; n++) {
-		name_ = capture_file_name(ctx.time, true, n);
+		name_ = capture_file_name(ctx0_.time, true, n);
 		path_ = host_->dir + "/" + name_;
 		if (access(path_.c_str(), F_OK) != 0) {
 			break;
@@ -291,68 +501,35 @@ VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, boo
 	}
 	fd_ = open(path_.c_str(), O_RDWR | O_CREAT | O_EXCL, 0644);
 	if (fd_ < 0) {
-		*why = "cannot create " + path_;
-		return false;
+		fail("cannot create " + path_);
+		return;
 	}
-	auto fail = [&](const std::string &w) {
-		*why = w;
-		if (venc_ != nullptr) {
-			AMediaCodec_delete(venc_);
-			venc_ = nullptr;
-		}
-		if (mux_ != nullptr) {
-			AMediaMuxer_delete(mux_);
-			mux_ = nullptr;
-		}
-		destroy_swapchain();
-		close(fd_);
-		fd_ = -1;
-		unlink(path_.c_str());
-		return false;
-	};
+	if (!write_sidecar(clip_xmp(false))) {
+		LOGW("video: the sidecar XMP could not be written: a crash before finalisation would lose the clip");
+	}
 
-	// HEVC from a Surface.
-	venc_ = AMediaCodec_createEncoderByType("video/hevc");
-	if (venc_ == nullptr) {
-		return fail("no HEVC encoder");
-	}
-	const int64_t px = (int64_t)layout_.width * layout_.height;
-	const int32_t bitrate = (int32_t)std::min<int64_t>(80000000, std::max<int64_t>(8000000, px * 30 * 3 / 10));
-	AMediaFormat *vf = AMediaFormat_new();
-	AMediaFormat_setString(vf, AMEDIAFORMAT_KEY_MIME, "video/hevc");
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_WIDTH, (int32_t)layout_.width);
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_HEIGHT, (int32_t)layout_.height);
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_COLOR_FORMAT, kColorFormatSurface);
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_BIT_RATE, bitrate);
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_FRAME_RATE, 30);
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_I_FRAME_INTERVAL, 1);
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_PROFILE, 1);        // HEVCProfileMain
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_COLOR_STANDARD, 1); // BT.709 (FORMAT.md 3.1)
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_COLOR_RANGE, 2);    // limited
-	AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_COLOR_TRANSFER, 3); // SDR video
-	media_status_t ms = AMediaCodec_configure(venc_, vf, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE);
-	AMediaFormat_delete(vf);
-	if (ms != AMEDIA_OK) {
-		return fail("HEVC encoder refused " + std::to_string(layout_.width) + "x" + std::to_string(layout_.height) +
-		            " (" + std::to_string((int)ms) + ")");
-	}
 	if (AMediaCodec_createInputSurface(venc_, &window_) != AMEDIA_OK || window_ == nullptr) {
-		return fail("the HEVC encoder gave no input surface");
+		fail("the HEVC encoder gave no input surface");
+		return;
 	}
-	if (!create_swapchain(window_, layout_.width, layout_.height, why)) {
-		return fail(*why);
+	std::string why;
+	if (!create_swapchain(window_, layout_.width, layout_.height, &why)) {
+		fail(why);
+		return;
 	}
 	if (AMediaCodec_start(venc_) != AMEDIA_OK) {
-		return fail("the HEVC encoder did not start");
+		fail("the HEVC encoder did not start");
+		return;
 	}
 	mux_ = AMediaMuxer_new(fd_, AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
 	if (mux_ == nullptr) {
-		return fail("AMediaMuxer_new failed");
+		fail("AMediaMuxer_new failed");
+		return;
 	}
 
 	// Audio: AAC-LC 48 kHz stereo from the microphone (mono duplicated).
 	bool audio = false;
-	if (with_audio) {
+	if (with_audio_) {
 		AAudioStreamBuilder *b = nullptr;
 		if (AAudio_createStreamBuilder(&b) == AAUDIO_OK) {
 			AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
@@ -403,29 +580,27 @@ VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, boo
 	} else {
 		LOGW("video: RECORD_AUDIO not granted: recording without sound");
 	}
-
+	if (cancel_start_) {
+		fail("stopped before it started");
+		return;
+	}
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		want_audio_ = audio;
-		swapchain_gone_ = false;
-		timeline_.start(now_ns());
 	}
-	last_frame_index_ = 0;
-	frames_since_stop_ = 0;
-	quit_ = false;
-	state_ = State::Recording;
 	drain_thread_ = std::thread(&VideoRecorder::drain_video, this);
 	if (audio) {
 		audio_thread_ = std::thread(&VideoRecorder::audio_loop, this);
 	}
-	LOGW("video: recording %s: %ux%u side by side (eye %ux%u%s, turned %d), HEVC %d Mbps, %s, stream %llu, %s",
+	ctx0_.frame.reset(); // review #19: no pool entry pinned for the whole clip
+	LOGW("video: recording %s: %ux%u side by side (eye %ux%u%s%s, turned %d), HEVC %d Mbps, %s, stream %llu, %s, "
+	     "disparity scale %.5f; setup %.0f ms off the render thread",
 	     name_.c_str(), layout_.width, layout_.height, layout_.eye_w, layout_.eye_h, layout_.scaled ? " SCALED" : "",
-	     (int)turn180_, bitrate / 1000000, audio ? "AAC 48 kHz stereo" : "no sound", (unsigned long long)generation_,
-	     rect0_app_ ? "RAW pair rectified by the app" : "the runtime's rectified pair");
-	if (host_->feedback) {
-		host_->feedback(CaptureFeedback::RecordingStarted);
-	}
-	return true;
+	     layout_.cropped ? " CROPPED" : "", (int)turn180_, bitrate_ / 1000000, audio ? "AAC 48 kHz stereo" : "no sound",
+	     (unsigned long long)generation_, app_rect_ ? "RAW pair rectified by the app" : "the runtime's rectified pair",
+	     disparity_k_, (now_ns() - t0) / 1e6);
+	guard_.start(generation_, now_ns());
+	state_ = State::Recording; // the render thread may use the swapchain from here
 }
 
 void
@@ -436,7 +611,7 @@ VideoRecorder::pause_resume(int64_t t)
 		return;
 	}
 	std::lock_guard<std::mutex> lk(mutex_);
-	if (state_ == State::Recording) {
+	if (state_ == State::Recording && timeline_.started()) {
 		timeline_.pause(t);
 		state_ = State::Paused;
 		LOGW("video: paused at %.2f s", timeline_.elapsed_s(t));
@@ -448,23 +623,57 @@ VideoRecorder::pause_resume(int64_t t)
 }
 
 void
-VideoRecorder::stop()
+VideoRecorder::stop(const char *reason)
 {
+	if (state_ == State::Starting) {
+		cancel_start_ = true; // the setup thread gives up (and cleans up)
+		LOGW("video: stopped while starting (%s)", reason);
+		return;
+	}
 	if (state_ != State::Recording && state_ != State::Paused) {
 		return;
 	}
 	state_ = State::Finishing;
-	frames_since_stop_ = 0;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		stop_requested_ = true;
 	}
 	cv_.notify_all();
-	if (host_->feedback) {
-		host_->feedback(CaptureFeedback::RecordingStopped);
-	}
+	LOGW("video: stop (%s)", reason);
 	// The presents already went out (present() runs right after each submission).
 	finish_thread_ = std::thread(&VideoRecorder::finish, this);
+}
+
+void
+VideoRecorder::tick(bool streaming, int64_t t)
+{
+	if (state_ == State::Recording || state_ == State::Paused) {
+		const char *why = nullptr;
+		std::string notice;
+		if (codec_error_) {
+			why = "the video encoder failed";
+			notice = "Recording stopped: the video encoder failed";
+		} else if (guard_.on_tick(streaming, t)) {
+			why = "the camera stopped or changed";
+			notice = "Recording stopped: the camera stopped";
+		}
+		if (why != nullptr) {
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				stop_notice_ = notice;
+			}
+			stop(why);
+		}
+	}
+	// The encoder's swapchain goes once no submission can still use it: a few
+	// frames (frame fences) after its last present, whatever the state is now.
+	const State s = state_.load(); // (the setup thread owns the swapchain while Starting)
+	if (s != State::Recording && s != State::Paused && s != State::Starting && swapchain_ != VK_NULL_HANDLE) {
+		if (++ticks_since_present_ >= 5) {
+			destroy_swapchain();
+			LOGW("video: encoder surface released");
+		}
+	}
 }
 
 void
@@ -477,30 +686,48 @@ VideoRecorder::frame(VkCommandBuffer cmd,
                      VkSemaphore *signal)
 {
 	*wait = *signal = VK_NULL_HANDLE;
-	if ((state_ != State::Recording) || swapchain_ == VK_NULL_HANDLE || pair == nullptr || slot >= slots_) {
+	cut_latch_.on_render(conv.scene_cut); // review #12: a cut waits for the next recorded frame
+	if ((state_ != State::Recording && state_ != State::Paused) || swapchain_ == VK_NULL_HANDLE || pair == nullptr ||
+	    slot >= slots_) {
 		return;
-	}
-	if (!pair->id.valid || pair->id.generation != generation_) {
-		return; // another stream (a flip mid-clip): its frames are not this clip's
 	}
 	if (pair->time.frame_index == last_frame_index_) {
 		return; // one encoder frame per camera frame
 	}
-	if (pair->kind != PixelKind::Nv12 && pair->kind != PixelKind::Nv12Raw) {
+	const int64_t t0 = now_ns();
+	switch (guard_.on_frame(pair->id.valid, pair->id.generation, t0)) {
+	case ClipGuard::Action::Skip: return;
+	case ClipGuard::Action::Stop: {
+		// Another stream (a restart, a flip): end the clip at its last good frame.
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			stop_notice_ = "Recording stopped: the camera restarted";
+		}
+		stop("the camera's stream changed");
 		return;
 	}
-	const int64_t t0 = now_ns();
+	case ClipGuard::Action::Record: break;
+	}
+	if (state_ != State::Recording) {
+		last_frame_index_ = pair->time.frame_index;
+		return; // paused
+	}
+	if ((pair->kind == PixelKind::Nv12Raw) != app_rect_) {
+		return; // not the clip's rectification path (cannot happen within one stream)
+	}
 	const int64_t cap = pair->time.left_ns > 0 ? pair->time.left_ns : t0;
 	int64_t media = 0;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
+		if (first_frame_) {
+			timeline_.start(cap); // the clip (and its timer) starts at its first recorded frame
+			first_frame_ = false;
+		}
 		if (!timeline_.media_ns(cap, &media)) {
 			last_frame_index_ = pair->time.frame_index;
-			return; // captured before the start or during a pause
+			return; // captured during a pause
 		}
-		// Never more frames in the encoder than it has images minus one: the
-		// acquire below must not block the render thread.
-		if (frames_in_ - frames_out_ + 1 >= images_.size()) {
+		if (!budget_.can_submit(t0)) {
 			frames_dropped_busy_++;
 			last_frame_index_ = pair->time.frame_index;
 			return;
@@ -518,14 +745,7 @@ VideoRecorder::frame(VkCommandBuffer cmd,
 	CapturePass::Draw d;
 	d.y = pair->eye[0].plane0;
 	d.uv = pair->eye[0].plane1;
-	// The pair's own map (RAW: the rectification of exactly these pixels, as the
-	// preview samples them); a rectified pair maps onto itself.
-	const Rectification ident = identity_rectification(pair->calib, pair->eye_w, pair->eye_h);
-	if (pair->kind == PixelKind::Nv12Raw) {
-		d.rect = pair->rect;
-	} else {
-		rectify_uniforms(ident, &d.rect);
-	}
+	d.rect = uniforms0_; // the clip's one rectification (review #20)
 	d.target_image = images_[idx];
 	d.target = views_[idx];
 	d.target_w = layout_.width;
@@ -533,39 +753,32 @@ VideoRecorder::frame(VkCommandBuffer cmd,
 	d.eye_w = layout_.eye_w;
 	d.eye_h = layout_.eye_h;
 	for (uint32_t e = 0; e < 2; e++) {
-		d.map[e] = stored_eye_map(e, layout_.eye_w, layout_.eye_h, pair->eye_w, pair->eye_h, turn180_);
+		d.map[e] = stored_eye_map(e, layout_.window, turn180_);
 	}
 	if (!pass_.record(cmd, slot, d)) {
-		// The image is acquired: it must still be presented (content undefined).
-		LOGW("video: capture pass not recorded");
+		LOGW("video: capture pass not recorded"); // the image still goes back (present)
 	}
 	last_frame_index_ = pair->time.frame_index;
-	// pair->calib is the pinhole of the rectified pair (the app's on the RAW path).
-	const Pinhole stored = stored_pinhole(ident, layout_.eye_w, layout_.eye_h, turn180_);
+	ConvergenceSnapshot c = rescaled(conv, disparity_k_); // preview geometry -> stored (review #9)
+	c.scene_cut = cut_latch_.take();
 	const CaptureResult res = turn180_ ? result_turned_180(result) : result;
-	const dxrmedia::FrameMeta fm =
-	    frame_meta_of(conv, res, ctx0_.cs_matches ? ctx0_.cs.caps.focus_calibration : 0, stored, pair->calib.baseline_mm);
-	const int64_t pts_ns = caps_.display_timing ? media : 0; // 0: stamped when queued (present())
+	const dxrmedia::FrameMeta fm = frame_meta_of(c, res, focus_calibration_, geo_.stored, geo_.baseline_mm);
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		if (caps_.display_timing) {
 			meta_.push(media / 1000, fm);
 		}
-		if (conv.valid) {
-			conv_values_.push_back(conv.c);
+		if (c.valid) {
+			conv_values_.push_back(c.c);
 		}
-		frames_in_++;
 	}
 	pending_present_ = true;
 	pending_index_ = idx;
 	pending_acquire_ = acq;
-	pending_pts_ns_ = pts_ns;
+	pending_pts_ns_ = caps_.display_timing ? media : 0;
+	pending_meta_ = fm;
 	*wait = acq;
 	*signal = done_sems_[idx];
-	// Without timestamps, the sample is queued at present time (present()).
-	if (!caps_.display_timing) {
-		pending_meta_ = fm;
-	}
 	encode_cpu_ns_ += now_ns() - t0;
 	encode_cpu_n_++;
 }
@@ -577,6 +790,7 @@ VideoRecorder::present(bool submitted)
 		return;
 	}
 	pending_present_ = false;
+	ticks_since_present_ = 0;
 	VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
 	// Not submitted: present on the acquire semaphore itself, so the image goes
 	// back (its content is undefined; the encoder gets one odd frame).
@@ -601,31 +815,14 @@ VideoRecorder::present(bool submitted)
 		meta_.push(now_ns() / 1000, pending_meta_);
 	}
 	const VkResult r = vkQueuePresentKHR(ctx_.queue, &pi);
-	if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
+	const bool ok = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+	if (!ok) {
 		LOGW("video: present to the encoder -> %d", (int)r);
 	}
-}
-
-void
-VideoRecorder::slot_done(uint32_t)
-{
-	if (state_ != State::Finishing || swapchain_ == VK_NULL_HANDLE) {
-		return;
-	}
-	bool eos;
-	{
-		std::lock_guard<std::mutex> lk(mutex_);
-		eos = video_eos_;
-	}
-	// Every frame slot has completed since the last present (its semaphores and
-	// the pass are done), and the encoder has taken the end of stream.
-	if (++frames_since_stop_ >= 4 && (eos || frames_since_stop_ > 300)) {
-		destroy_swapchain();
-		{
-			std::lock_guard<std::mutex> lk(mutex_);
-			swapchain_gone_ = true;
-		}
-		cv_.notify_all();
+	std::lock_guard<std::mutex> lk(mutex_);
+	budget_.on_presented(ok, now_ns()); // review #14: a failed present is not waited for
+	if (ok) {
+		frames_in_++;
 	}
 }
 
@@ -656,6 +853,7 @@ VideoRecorder::maybe_start_muxer_locked()
 	}
 	if (vtrack_ < 0 || AMediaMuxer_start(mux_) != AMEDIA_OK) {
 		LOGE("video: the muxer did not start (video track %d)", vtrack_);
+		codec_error_ = true;
 		return false;
 	}
 	mux_started_ = true;
@@ -664,7 +862,9 @@ VideoRecorder::maybe_start_muxer_locked()
 		const int t = p.track == 0 ? vtrack_ : (p.track == 1 ? atrack_ : mtrack_);
 		if (t >= 0) {
 			AMediaCodecBufferInfo info = {0, (int32_t)p.data.size(), p.pts_us, p.flags};
-			AMediaMuxer_writeSampleData(mux_, (size_t)t, p.data.data(), &info);
+			if (AMediaMuxer_writeSampleData(mux_, (size_t)t, p.data.data(), &info) == AMEDIA_OK) {
+				samples_written_++;
+			}
 		}
 	}
 	pending_.clear();
@@ -686,7 +886,9 @@ VideoRecorder::write_sample(int track, const uint8_t *data, size_t size, int64_t
 		return;
 	}
 	AMediaCodecBufferInfo info = {0, (int32_t)size, pts_us, flags};
-	AMediaMuxer_writeSampleData(mux_, (size_t)t, data, &info);
+	if (AMediaMuxer_writeSampleData(mux_, (size_t)t, data, &info) == AMEDIA_OK) {
+		samples_written_++;
+	}
 }
 
 void
@@ -695,7 +897,8 @@ VideoRecorder::drain_video()
 	for (;;) {
 		AMediaCodecBufferInfo info;
 		const ssize_t idx = AMediaCodec_dequeueOutputBuffer(venc_, &info, 10000);
-		if (idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+		switch (classify_dequeue((long)idx)) {
+		case DequeueKind::FormatChanged: {
 			std::lock_guard<std::mutex> lk(mutex_);
 			if (vfmt_ != nullptr) {
 				AMediaFormat_delete(vfmt_);
@@ -706,18 +909,27 @@ VideoRecorder::drain_video()
 			maybe_start_muxer_locked();
 			continue;
 		}
-		if (idx < 0) {
+		case DequeueKind::TryAgain:
+		case DequeueKind::BuffersChanged: {
 			std::lock_guard<std::mutex> lk(mutex_);
 			if (!mux_started_ && vfmt_ != nullptr) {
 				maybe_start_muxer_locked(); // the audio-format wait times out here
 			}
-			if (stop_requested_ && video_eos_) {
-				break;
-			}
-			if (quit_) {
-				break;
+			if ((stop_requested_ && video_eos_) || quit_) {
+				return;
 			}
 			continue;
+		}
+		case DequeueKind::Error: {
+			// A real codec error (review #5): no spinning; end the clip with what exists.
+			LOGW("video: the HEVC encoder failed (%d): the clip ends with what was recorded", (int)idx);
+			std::lock_guard<std::mutex> lk(mutex_);
+			codec_error_ = true;
+			video_eos_ = true;
+			cv_.notify_all();
+			return;
+		}
+		case DequeueKind::Buffer: break;
 		}
 		size_t cap = 0;
 		uint8_t *buf = AMediaCodec_getOutputBuffer(venc_, (size_t)idx, &cap);
@@ -734,6 +946,7 @@ VideoRecorder::drain_video()
 				const auto bytes = dxrmedia::encode_frame_meta(m);
 				write_sample(2, bytes.data(), bytes.size(), info.presentationTimeUs, 0);
 				frames_out_++;
+				budget_.on_output(now_ns());
 			}
 			if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
 				video_eos_ = true;
@@ -742,7 +955,7 @@ VideoRecorder::drain_video()
 		AMediaCodec_releaseOutputBuffer(venc_, (size_t)idx, false);
 		cv_.notify_all();
 		if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
-			break;
+			return;
 		}
 	}
 }
@@ -753,60 +966,15 @@ VideoRecorder::audio_loop()
 	std::vector<int16_t> buf(2 * 960); // 20 ms mono, room for the stereo copy
 	int64_t frames_read = 0;
 	bool eos_sent = false;
-	for (;;) {
-		bool stop;
-		{
-			std::lock_guard<std::mutex> lk(mutex_);
-			stop = stop_requested_ || quit_ || audio_failed_;
-		}
-		if (!eos_sent) {
-			int32_t n = 0;
-			if (!stop) {
-				n = AAudioStream_read(astream_, buf.data(), 960, 100000000LL);
-			}
-			if (n > 0 || stop) {
-				int64_t pos = 0, t = 0;
-				int64_t pts_ns = now_ns();
-				if (AAudioStream_getTimestamp(astream_, CLOCK_MONOTONIC, &pos, &t) == AAUDIO_OK) {
-					pts_ns = audio_frame_time_ns(pos, t, frames_read, kAudioRate);
-				}
-				frames_read += n > 0 ? n : 0;
-				int64_t media = 0;
-				bool keep;
-				{
-					std::lock_guard<std::mutex> lk(mutex_);
-					keep = n > 0 && timeline_.media_ns(pts_ns, &media);
-				}
-				if (keep || stop) {
-					const ssize_t in = AMediaCodec_dequeueInputBuffer(aenc_, 20000);
-					if (in >= 0) {
-						size_t cap = 0;
-						uint8_t *dst = AMediaCodec_getInputBuffer(aenc_, (size_t)in, &cap);
-						size_t bytes = 0;
-						if (keep && dst != nullptr) {
-							const size_t frames = std::min((size_t)n, cap / 4);
-							mono_to_stereo(buf.data(), frames, buf.data());
-							std::memcpy(dst, buf.data(), frames * 4);
-							bytes = frames * 4;
-						}
-						AMediaCodec_queueInputBuffer(aenc_, (size_t)in, 0, bytes, keep ? media / 1000 : 0,
-						                             stop ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0);
-						if (stop) {
-							eos_sent = true;
-						}
-						if (keep) {
-							std::lock_guard<std::mutex> lk(mutex_);
-							audio_frames_ += (uint64_t)n;
-						}
-					}
-				}
-			}
-		}
-		// Drain what the AAC encoder has.
+	bool mic_error = false;
+	AudioClock clock; // ONE anchor: timestamps never go backwards (review #6)
+	auto drain = [&](bool block) {
+		// The AAC encoder's output; false when the track ended (EOS or an error).
 		for (;;) {
 			AMediaCodecBufferInfo info;
-			const ssize_t idx = AMediaCodec_dequeueOutputBuffer(aenc_, &info, eos_sent ? 10000 : 0);
-			if (idx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+			const ssize_t idx = AMediaCodec_dequeueOutputBuffer(aenc_, &info, block ? 10000 : 0);
+			const DequeueKind k = classify_dequeue((long)idx);
+			if (k == DequeueKind::FormatChanged) {
 				std::lock_guard<std::mutex> lk(mutex_);
 				if (afmt_ != nullptr) {
 					AMediaFormat_delete(afmt_);
@@ -815,8 +983,18 @@ VideoRecorder::audio_loop()
 				maybe_start_muxer_locked();
 				continue;
 			}
-			if (idx < 0) {
-				break;
+			if (k == DequeueKind::Error) {
+				LOGW("video: the AAC encoder failed (%d): the sound stops here, the picture goes on", (int)idx);
+				std::lock_guard<std::mutex> lk(mutex_);
+				audio_eos_ = true;
+				if (!mux_started_) {
+					audio_failed_ = true; // no audio track then
+				}
+				cv_.notify_all();
+				return false;
+			}
+			if (k != DequeueKind::Buffer) {
+				return true;
 			}
 			size_t cap = 0;
 			uint8_t *ob = AMediaCodec_getOutputBuffer(aenc_, (size_t)idx, &cap);
@@ -833,8 +1011,76 @@ VideoRecorder::audio_loop()
 			AMediaCodec_releaseOutputBuffer(aenc_, (size_t)idx, false);
 			if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
 				cv_.notify_all();
-				return;
+				return false;
 			}
+		}
+	};
+	int64_t last_pts_us = -1;
+	for (;;) {
+		bool stop;
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			stop = stop_requested_ || quit_ || audio_failed_;
+		}
+		stop = stop || mic_error;
+		if (!eos_sent) {
+			int32_t n = 0;
+			if (!stop) {
+				n = AAudioStream_read(astream_, buf.data(), 960, 100000000LL);
+				if (n < 0) {
+					// A route change, the mic taken away (review #5): stop the sound, keep the picture.
+					LOGW("video: the microphone failed (%s): the sound stops here, the picture goes on",
+					     AAudio_convertResultToText(n));
+					mic_error = true;
+					stop = true;
+					n = 0;
+				}
+			}
+			if (n > 0 && !clock.anchored()) {
+				int64_t pos = 0, t = 0;
+				if (AAudioStream_getTimestamp(astream_, CLOCK_MONOTONIC, &pos, &t) == AAUDIO_OK) {
+					clock.anchor(pos, t, kAudioRate);
+				} else {
+					clock.anchor(frames_read + n, now_ns(), kAudioRate); // the end of this chunk is now
+				}
+			}
+			if (n > 0 || stop) {
+				const int64_t pts_ns = clock.anchored() ? clock.time_of(frames_read) : now_ns();
+				frames_read += n;
+				int64_t media = 0;
+				bool keep;
+				{
+					std::lock_guard<std::mutex> lk(mutex_);
+					keep = n > 0 && timeline_.media_ns(pts_ns, &media) && media / 1000 > last_pts_us;
+				}
+				if (keep || stop) {
+					const ssize_t in = AMediaCodec_dequeueInputBuffer(aenc_, 20000);
+					if (in >= 0) {
+						size_t cap = 0;
+						uint8_t *dst = AMediaCodec_getInputBuffer(aenc_, (size_t)in, &cap);
+						size_t bytes = 0;
+						if (keep && dst != nullptr) {
+							const size_t frames = std::min((size_t)n, cap / 4);
+							mono_to_stereo(buf.data(), frames, buf.data());
+							std::memcpy(dst, buf.data(), frames * 4);
+							bytes = frames * 4;
+							last_pts_us = media / 1000;
+						}
+						AMediaCodec_queueInputBuffer(aenc_, (size_t)in, 0, bytes, keep ? media / 1000 : last_pts_us + 1,
+						                             stop ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0);
+						if (stop) {
+							eos_sent = true;
+						}
+						if (keep) {
+							std::lock_guard<std::mutex> lk(mutex_);
+							audio_frames_ += (uint64_t)n;
+						}
+					}
+				}
+			}
+		}
+		if (!drain(eos_sent)) {
+			return;
 		}
 		if (eos_sent) {
 			std::lock_guard<std::mutex> lk(mutex_);
@@ -851,11 +1097,15 @@ void
 VideoRecorder::finish()
 {
 	const int64_t t0 = now_ns();
+	const double secs = elapsed_s(t0);
 	// 1. End of the video stream: the frames already queued are encoded first.
-	AMediaCodec_signalEndOfInputStream(venc_);
+	if (!codec_error_) {
+		AMediaCodec_signalEndOfInputStream(venc_);
+	}
 	{
 		std::unique_lock<std::mutex> lk(mutex_);
-		cv_.wait_for(lk, std::chrono::seconds(5), [this] { return video_eos_ && (!want_audio_ || audio_eos_ || audio_failed_); });
+		cv_.wait_for(lk, std::chrono::seconds(5),
+		             [this] { return video_eos_ && (!want_audio_ || audio_eos_ || audio_failed_); });
 		if (!video_eos_ || (want_audio_ && !audio_eos_)) {
 			LOGW("video: end of stream not reached within 5 s (video %d, audio %d): closing anyway", (int)video_eos_,
 			     (int)audio_eos_);
@@ -868,16 +1118,13 @@ VideoRecorder::finish()
 	if (audio_thread_.joinable()) {
 		audio_thread_.join();
 	}
-	if (astream_ != nullptr) {
-		AAudioStream_requestStop(astream_);
-		AAudioStream_close(astream_);
-		astream_ = nullptr;
-	}
 	// 2. The muxer closes the MP4.
 	bool started;
+	uint64_t written;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		started = mux_started_;
+		written = samples_written_;
 	}
 	media_status_t ms = AMEDIA_OK;
 	if (started) {
@@ -885,26 +1132,20 @@ VideoRecorder::finish()
 	}
 	AMediaMuxer_delete(mux_);
 	mux_ = nullptr;
-	// The swapchain (render thread) lets go of the encoder's surface first.
-	{
-		std::unique_lock<std::mutex> lk(mutex_);
-		cv_.wait_for(lk, std::chrono::seconds(3), [this] { return swapchain_gone_; });
-	}
-	AMediaCodec_stop(venc_);
-	AMediaCodec_delete(venc_);
-	venc_ = nullptr;
-	if (aenc_ != nullptr) {
-		AMediaCodec_stop(aenc_);
-		AMediaCodec_delete(aenc_);
-		aenc_ = nullptr;
-	}
-	const double secs = timeline_.elapsed_s(t0);
+	release_codecs(); // the swapchain is released by the render thread (tick)
 	if (!started || ms != AMEDIA_OK || frames_out_ == 0) {
-		LOGW("video: NOT saved: the muxer %s (%llu frames encoded)", started ? "failed to stop" : "never started",
-		     (unsigned long long)frames_out_);
 		close(fd_);
 		fd_ = -1;
-		unlink(path_.c_str());
+		if (!started || written == 0) {
+			LOGW("video: NOT saved: nothing was recorded (muxer %s, %llu frames encoded)",
+			     started ? "stopped" : "never started", (unsigned long long)frames_out_);
+			unlink(path_.c_str());
+			unlink(sidecar_path(path_).c_str());
+		} else {
+			// Review #6: never delete what was recorded; the start-up sweep finalises it if it can.
+			LOGW("video: the muxer failed to stop (%d) after %llu samples: %s is kept for the start-up sweep",
+			     (int)ms, (unsigned long long)written, path_.c_str());
+		}
 		if (host_->feedback) {
 			host_->feedback(CaptureFeedback::Failed);
 		}
@@ -915,37 +1156,8 @@ VideoRecorder::finish()
 	const int64_t t_mux = now_ns();
 
 	// 3. Finalise in place (st3d + XMP), on the descriptor we own, before publishing.
-	CaptureFacts f;
-	f.make = host_->make;
-	f.model = host_->model;
-	f.software = host_->software;
-	f.time = ctx0_.time;
-	f.front = ctx0_.frame && ctx0_.frame->id.facing == Facing::Front;
-	f.camera_name = ctx0_.cs_matches ? ctx0_.cs.camera.name : std::string();
-	f.eye_w = layout_.eye_w;
-	f.eye_h = layout_.eye_h;
-	f.stored = stored_pinhole(rect0_, layout_.eye_w, layout_.eye_h, turn180_);
-	f.baseline_mm = rect0_app_ ? rect0_.baseline_mm : (ctx0_.frame ? ctx0_.frame->calib.baseline_mm : 0);
-	f.turn180 = turn180_;
-	const Rectification rect_file = turn180_ ? rectification_turned_180(rect0_) : rect0_;
-	RawCalibration raw_file;
-	if (rect0_app_ && ctx0_.cs_matches && ctx0_.cs.raw_calib.valid) {
-		raw_file = turn180_ ? raw_calibration_turned_180(ctx0_.cs.raw_calib) : ctx0_.cs.raw_calib;
-		f.raw = &raw_file;
-		f.rect = &rect_file;
-	}
-	f.calibration_generation = ctx0_.frame ? ctx0_.frame->calib_generation : 0;
-	{
-		std::lock_guard<std::mutex> lk(mutex_);
-		float med = 0;
-		if (clip_median(conv_values_, &med)) {
-			f.conv.valid = true;
-			f.conv.c = med; // FORMAT.md 3.2: the median of the clip
-			f.conv.source = ctx0_.conv.source;
-		}
-	}
-	f.pixel_source = "stream";
-	const dxrmedia::StereoMeta xmp = stereo_meta_of(f);
+	const dxrmedia::StereoMeta xmp = clip_xmp(true);
+	write_sidecar(xmp); // a crash during the finalisation: the sweep re-runs it with this
 	dxrmedia::Mp4FinalizeOptions opt;
 	opt.addSt3d = true;
 	opt.xmp = &xmp;
@@ -960,6 +1172,9 @@ VideoRecorder::finish()
 	fsync(fd_);
 	close(fd_);
 	fd_ = -1;
+	if (fin) {
+		unlink(sidecar_path(path_).c_str());
+	}
 	const int64_t t_fin = now_ns();
 	std::string boxes, tracks;
 	for (const std::string &b : info.topLevel) {
@@ -982,16 +1197,9 @@ VideoRecorder::finish()
 	     (unsigned long long)audio_frames_, encode_cpu_n_ ? encode_cpu_ns_ / 1e6 / encode_cpu_n_ : 0.0,
 	     (t_mux - t0) / 1e6, (t_fin - t_mux) / 1e6);
 
-	// 4. Thumbnail (the clip's first stored eye, from the frame at the start) and publish.
-	if (host_->thumbnail && ctx0_.frame) {
-		const CpuStereoFrame &fr = *ctx0_.frame;
-		Nv12Image img{fr.data.data(), fr.data.data() + fr.uv_offset, fr.y_pitch, fr.uv_pitch, fr.width / 2, fr.height};
-		std::vector<uint8_t> px;
-		uint32_t th = 0;
-		const Rectification *r = fr.rect.get();
-		if (make_thumbnail(img, r, turn180_, 256, &px, &th)) {
-			host_->thumbnail(std::move(px), 256, th);
-		}
+	// 4. Thumbnail and publish.
+	if (host_->thumbnail && !thumb_.empty()) {
+		host_->thumbnail(std::move(thumb_), 256, thumb_h_);
 	}
 	if (fin && host_->publish) {
 		PublishRequest pr;
@@ -1002,7 +1210,8 @@ VideoRecorder::finish()
 		pr.date_taken_ms = ctx0_.time.unix_s * 1000;
 		host_->publish(pr);
 	} else if (!fin) {
-		LOGW("video: %s stays in app-private storage (not published): finalisation failed", path_.c_str());
+		LOGW("video: %s stays in app-private storage (not published): finalisation failed; the start-up sweep retries",
+		     path_.c_str());
 	}
 	reset_session();
 	state_ = State::Idle;

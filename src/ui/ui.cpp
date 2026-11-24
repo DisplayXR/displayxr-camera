@@ -573,9 +573,9 @@ void Ui::Impl::animate(const State &st, double t)
 	}
 	card_on.set(vf && !live ? 1.0f : 0.0f, t);
 
-	bool hint = vf && live &&
-	            (!st.viewer_tracked || (st.hint_visible && st.rec == RecState::Idle && !st.pro.open &&
-	                                    st.warning.kind == Warning::None));
+	bool hint = vf && (!st.notice.empty() ||
+	                   (live && (!st.viewer_tracked || (st.hint_visible && st.rec == RecState::Idle && !st.pro.open &&
+	                                                    st.warning.kind == Warning::None))));
 	hint_on.set(hint ? 1.0f : 0.0f, t);
 	review_hint_on.set(st.screen == Screen::Review && st.review.hint_visible ? 1.0f : 0.0f, t);
 
@@ -1513,7 +1513,10 @@ void Ui::Impl::paint_viewfinder(Painter &p, const State &st, double t)
 		limit = std::min(limit, pic.x + pic.w - lay::kPanelGap - std::min(lay::kPanelW, pic.w - 32) - 12);
 	chips(p, st, lay::kEdge, pic.y + lay::kChipTop, limit);
 
-	std::string hint = !st.viewer_tracked ? str::kHintViewerLost : st.can_focus ? str::kHintFocus : str::kHintDepth;
+	std::string hint = !st.notice.empty()    ? st.notice
+	                   : !st.viewer_tracked ? str::kHintViewerLost
+	                   : st.can_focus       ? str::kHintFocus
+	                                        : str::kHintDepth;
 	if (hint_on.to > 0) last_hint = hint;
 	float hint_w = pic.w - 32 - (L.thumb_in_rail ? 0 : 2 * (L.thumb + 24));
 	pill(p, pic.x + pic.w * 0.5f, pic.y + pic.h - 26, last_hint, hint_on.value(t), hint_w);

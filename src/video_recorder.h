@@ -13,25 +13,42 @@
  *         hand-over to the host for MediaStore.
  *
  * Threads.
- *  - Render thread: start / stop / pause_resume, and per frame `frame()` (one
- *    encoder image per NEW camera frame, drawn into the frame's own command
- *    buffer; the frame's single submission waits on the image's acquire and
- *    signals its present, PreviewRenderer::add_submit_sync) and `present()`
- *    right after that submission. The swapchain is created and destroyed here.
- *    Never blocks: an encoder image that is not free now drops that frame.
+ *  - Render thread: start / stop / pause_resume / tick, and per frame
+ *    `frame()` (one encoder image per NEW camera frame of the clip's stream,
+ *    drawn into the frame's own command buffer; the frame's single submission
+ *    waits on the image's acquire and signals its present) and `present()`
+ *    right after that submission. Never blocks: an encoder image that is not
+ *    free now drops that frame (EncoderBudget + a zero-timeout acquire).
+ *  - Setup thread (at the Record tap): file, encoders, the Surface's
+ *    swapchain, microphone, muxer. The clip's timer starts at its first
+ *    recorded frame.
  *  - Drain thread: the video encoder's output -> muxer (+ the metadata sample).
  *  - Audio thread: AAudio input -> AAC encoder -> muxer.
  *  - Finish thread: end of stream, muxer stop, finalisation, publish.
+ *  The swapchain is destroyed on the render thread (tick) a few frames after
+ *  the last present, whatever state the recorder is in by then.
+ *
+ * A clip follows ONE camera stream with ONE rectification (the one in force
+ * at its first frame; FORMAT.md §3.2): another stream, or no frames while the
+ * camera stops, ends it at its last good frame (ClipGuard), and the reason is
+ * shown to the user. An encoder error ends it and keeps what was recorded; a
+ * microphone error stops the sound and keeps the picture.
  *
  * Timestamps: with VK_GOOGLE_display_timing the encoder frame's time is the
- * camera frame's capture time minus the paused time (recording.h), which is
- * also how the audio is stamped: picture and sound line up. Without it Android
- * stamps a frame when it is queued (~ capture + the camera's latency); the
- * metadata is matched to it the same way; pause is then not offered.
+ * camera frame's capture time minus the paused time (recording.h); the audio
+ * is stamped from one anchor by its sample count (AudioClock): picture and
+ * sound line up, and nothing goes backwards. Without display timing Android
+ * stamps a frame when it is queued; pause is then not offered.
+ *
+ * Crash safety: from the setup on, the clip has a sidecar `<clip>.xmp` (its
+ * static XMP) so that the start-up sweep (capture_sweep.h) can complete a
+ * finalisation a crash interrupted; a muxer that fails to stop leaves the file
+ * for the sweep unless nothing was recorded.
  */
 
 #pragma once
 
+#include "capture_geometry.h"
 #include "capture_host.h"
 #include "capture_pass.h"
 #include "recording.h"
@@ -70,6 +87,7 @@ public:
 	enum class State
 	{
 		Idle,
+		Starting,  //!< the setup thread prepares the encoders (the UI shows recording, 00:00)
 		Recording,
 		Paused,
 		Finishing, //!< stopped: the file is being completed (the UI is back to idle)
@@ -99,20 +117,32 @@ public:
 	double
 	elapsed_s(int64_t now_ns) const;
 
-	//! Render thread. @p eye_w / eye_h: the rectified pair's eye (the stream's
-	//! mode); @p with_audio: RECORD_AUDIO is granted. False (logged) when it cannot start.
+	//! Render thread: begin (the setup runs on its own thread). @p eye_w / eye_h:
+	//! the rectified pair's eye. False (with @p why) when it cannot even begin.
 	bool
 	start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, bool with_audio, std::string *why);
 	void
-	stop();
+	stop(const char *reason);
 	void
 	pause_resume(int64_t now_ns);
 
 	/*!
+	 * Render thread, every frame, after the device's frame fence (begin_frame):
+	 * the clip's guard (stream changed, camera stopped, encoder error: stop) and
+	 * the swapchain's release after a clip. @p streaming: the camera delivers frames.
+	 */
+	void
+	tick(bool streaming, int64_t now_ns);
+
+	//! Why the last clip stopped by itself (empty: the user stopped it), once.
+	std::string
+	take_stop_notice();
+
+	/*!
 	 * Render thread, every frame, after the pair was prepared into @p cmd and
 	 * before the frame is submitted. Records an encoder frame when @p pair is a
-	 * new camera frame of the recorded stream; then calls
-	 * renderer.add_submit_sync() through @p add_sync.
+	 * new camera frame of the recorded stream; then the caller hands *wait /
+	 * *signal to PreviewRenderer::add_submit_sync.
 	 */
 	void
 	frame(VkCommandBuffer cmd,
@@ -126,15 +156,14 @@ public:
 	//! out with the semaphores from frame()).
 	void
 	present(bool submitted);
-	//! Render thread: frame slot @p slot finished (begin_frame); counts frames for the tear-down.
-	void
-	slot_done(uint32_t slot);
 
 private:
 	bool
 	create_swapchain(ANativeWindow *win, uint32_t w, uint32_t h, std::string *why);
 	void
 	destroy_swapchain();
+	void
+	setup();
 	void
 	drain_video();
 	void
@@ -147,29 +176,54 @@ private:
 	maybe_start_muxer_locked();
 	void
 	reset_session();
+	void
+	release_codecs();
+	bool
+	write_sidecar(const dxrmedia::StereoMeta &m);
+	dxrmedia::StereoMeta
+	clip_xmp(bool with_median);
 
 	VkCtx ctx_;
 	VideoVulkanCaps caps_;
 	const CaptureHost *host_ = nullptr;
 	CapturePass pass_;
 	bool pass_ok_ = false;
+	VkFormat pass_format_ = VK_FORMAT_UNDEFINED;
 	bool ok_ = false;
 	uint32_t slots_ = 0;
 	std::atomic<State> state_{State::Idle};
+	std::atomic<bool> cancel_start_{false};
+	std::atomic<bool> codec_error_{false};
 
-	// Session (render thread unless noted).
-	ShotContext ctx0_;
+	// The clip (fixed at start; render thread reads them once Recording).
+	ShotContext ctx0_;               //!< its frame is released after the setup (no pool entry pinned)
+	bool with_audio_ = false;
+	uint32_t eye_w_ = 0, eye_h_ = 0; //!< the rectified pair's eye
 	SbsLayout layout_;
 	bool turn180_ = false;
-	uint64_t generation_ = 0;     //!< the recorded stream
-	Rectification rect0_;         //!< the rectification at the start (the XMP's calibration)
-	bool rect0_app_ = false;      //!< the app rectifies (RAW path)
+	uint64_t generation_ = 0;        //!< the recorded stream
+	bool app_rect_ = false;          //!< the app rectifies (RAW path)
+	Rectification rect0_;            //!< THE rectification of every frame of the clip
+	RectifyUniforms uniforms0_ = {};
+	RectifiedCalibration cal0_;      //!< the runtime's pinhole (rectified path)
+	RawCalibration raw0_;            //!< RAW extrinsics (when the camera's stats were the frame's stream's)
+	StoredGeometry geo_;             //!< the stored pixels' geometry
+	double disparity_k_ = 1.0;       //!< preview disparities -> stored ones (review #9)
+	bool front_ = false;
+	std::string camera_name_;
+	uint32_t focus_calibration_ = 0;
+	uint32_t calib_generation_ = 0;
+	std::vector<uint8_t> thumb_;     //!< the clip's thumbnail, made at the setup
+	uint32_t thumb_h_ = 0;
 	std::string path_, name_;
 	int fd_ = -1;
+	int32_t bitrate_ = 0;
 	AMediaCodec *venc_ = nullptr, *aenc_ = nullptr;
 	AMediaMuxer *mux_ = nullptr;
 	ANativeWindow *window_ = nullptr;
 	AAudioStreamStruct *astream_ = nullptr;
+
+	// Swapchain (render thread after the setup; destroyed by tick()).
 	VkSurfaceKHR surface_ = VK_NULL_HANDLE;
 	VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
 	std::vector<VkImage> images_;
@@ -180,18 +234,21 @@ private:
 	uint32_t pending_index_ = 0;
 	VkSemaphore pending_acquire_ = VK_NULL_HANDLE;
 	int64_t pending_pts_ns_ = 0;
-	dxrmedia::FrameMeta pending_meta_; //!< no display timing: queued at present time
+	dxrmedia::FrameMeta pending_meta_;    //!< no display timing: queued at present time
 	uint64_t last_frame_index_ = 0;
-	uint32_t frames_since_stop_ = 0;
-	bool swapchain_gone_ = true;  //!< (mutex_)
+	uint32_t ticks_since_present_ = 0;
+	bool first_frame_ = true;
+	ClipGuard guard_;
+	SceneCutLatch cut_latch_;
+	std::string stop_notice_;             //!< (mutex_)
 
-	RecordingTimeline timeline_; //!< (mutex_)
-	FrameMetaQueue meta_;        //!< (mutex_)
-	std::vector<float> conv_values_; //!< (mutex_) for the clip median
-
-	// Muxer (mutex_).
+	// Shared (mutex_).
 	mutable std::mutex mutex_;
 	std::condition_variable cv_;
+	RecordingTimeline timeline_;
+	FrameMetaQueue meta_;
+	EncoderBudget budget_;
+	std::vector<float> conv_values_;
 	AMediaFormat *vfmt_ = nullptr, *afmt_ = nullptr;
 	bool want_audio_ = false;
 	bool audio_failed_ = false;
@@ -200,7 +257,7 @@ private:
 	int64_t vfmt_t_ = 0;
 	struct Pending
 	{
-		int track; //!< 0 video, 1 audio
+		int track; //!< 0 video, 1 audio, 2 metadata
 		std::vector<uint8_t> data;
 		int64_t pts_us;
 		uint32_t flags;
@@ -209,11 +266,12 @@ private:
 	bool video_eos_ = false, audio_eos_ = false;
 	bool stop_requested_ = false;
 	uint64_t frames_in_ = 0, frames_out_ = 0, frames_dropped_busy_ = 0, meta_unmatched_ = 0;
+	uint64_t samples_written_ = 0;
 	uint64_t audio_frames_ = 0;
 	int64_t encode_cpu_ns_ = 0;
 	uint32_t encode_cpu_n_ = 0;
 
-	std::thread drain_thread_, audio_thread_, finish_thread_;
+	std::thread setup_thread_, drain_thread_, audio_thread_, finish_thread_;
 	std::atomic<bool> quit_{false};
 };
 

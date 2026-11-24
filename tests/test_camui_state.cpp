@@ -49,6 +49,8 @@ main()
 		const camui::State r = to_camui_state(in, h2, pic);
 		CHECK(r.rec == camui::RecState::Recording && r.rec_elapsed_s == 4.25 && r.clip_target_s == 10.5);
 		CHECK(r.thumbnail_available && std::fabs(r.thumbnail_aspect - 4.0f / 3.0f) < 1e-6);
+		h2.notice = "Recording stopped: the camera restarted";
+		CHECK(to_camui_state(in, h2, pic).notice == h2.notice);
 		h2.rec = camui::RecState::Idle; // no progress line when not recording
 		CHECK(to_camui_state(in, h2, pic).clip_target_s == 0);
 	}

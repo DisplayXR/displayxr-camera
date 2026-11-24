@@ -35,6 +35,7 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.clip_target_s = host.rec == camui::RecState::Idle ? 0.0 : host.clip_target_s;
 	s.thumbnail_available = host.thumbnail;
 	s.thumbnail_aspect = host.thumbnail_aspect > 0 ? host.thumbnail_aspect : 1.0f;
+	s.notice = host.notice;
 
 	// Reticle: canvas -> the UI's picture rect; hidden when it falls outside.
 	if (in.reticle.visible && pic.w > 0 && pic.h > 0) {

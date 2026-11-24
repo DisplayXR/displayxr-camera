@@ -36,6 +36,7 @@
 #include "camera_controller.h"
 #include "connection_gate.h"
 #include "stereo_source.h"
+#include "still_logic.h"
 #include "view_math.h"
 
 #include <openxr/openxr.h>
@@ -249,7 +250,7 @@ private:
 	void
 	service_still();
 	void
-	still_ready(uint64_t request_id);
+	still_ready(uint64_t request_id, XrStereoCameraStreamDXR stream);
 	void
 	still_done(StillResult r);
 
@@ -345,11 +346,10 @@ private:
 	uint64_t still_next_ticket_ = 1;
 	uint64_t still_ticket_ = 0;        //!< the ticket being served (0 = none)
 	bool still_asked_ = false;         //!< the worker made the request
-	uint64_t still_request_id_ = 0;    //!< the runtime's id
-	XrStereoCameraStreamDXR still_stream_ = XR_NULL_HANDLE;
+	StillRequests still_req_;          //!< the runtime's request: id + the stream handle it was made on
+	std::vector<std::pair<uint64_t, uint64_t>> still_releases_; //!< (id, stream) released by the worker, once each
 	int64_t still_t0_ = 0;
 	uint64_t still_gen_ = 0;           //!< the stream generation at the request
-	uint64_t still_cancel_id_ = 0;     //!< a request id to release (cancelled)
 	StillResult still_result_;
 	bool still_have_result_ = false;
 };
