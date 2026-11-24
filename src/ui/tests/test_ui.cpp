@@ -781,6 +781,37 @@ static void test_ellipsis_and_fonts()
 		if (x.rect.y < 72) EXPECT(x.owner == kCtlToggle2D || x.rect.x + x.rect.w <= b2d.x + 0.5f);
 }
 
+// Host-supplied camera card text, the WaitingForPermission card, and a card
+// with no button (nothing the user can do).
+static void test_camera_card_overrides()
+{
+	State s = scene("CameraPaused");
+	s.camera_status = CameraStatus::WaitingForPermission;
+	Driver a(s);
+	EXPECT(has(a.tap_ctl(kCtlCameraCardAction), IntentKind::CameraCardAction));
+	Rect def = rect_of(a.ui, kCtlCameraCardAction);
+
+	s.camera_status = CameraStatus::Unavailable;
+	s.camera_message = "Camera sharing was stopped.";
+	s.camera_action = "Start camera and keep it running";  // longer label: wider button
+	Driver b(s);
+	Rect wide = rect_of(b.ui, kCtlCameraCardAction);
+	EXPECT(wide.w > def.w);
+	EXPECT(wide.w >= 44 && wide.h >= 44);
+	EXPECT(has(b.tap_ctl(kCtlCameraCardAction), IntentKind::CameraCardAction));
+
+	s.camera_message = "This device has no 3D camera source.";
+	s.camera_action.clear();
+	s.camera_action_hidden = true;
+	Driver c(s);
+	Rect none;
+	EXPECT(!c.ui.control_rect(kCtlCameraCardAction, &none));
+	// The card still swallows taps on its body; the picture behind gets none.
+	const Rect pic = c.ui.picture_rect();
+	auto i = c.tap(pic.x + pic.w * 0.5f, pic.y + pic.h * 0.5f);
+	EXPECT(i.empty());
+}
+
 int main()
 {
 	test_layout_matches_mockups();
@@ -799,6 +830,7 @@ int main()
 	test_portrait();
 	test_warning_placement();
 	test_ellipsis_and_fonts();
+	test_camera_card_overrides();
 	std::printf("%d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }

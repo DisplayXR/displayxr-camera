@@ -92,6 +92,12 @@ struct State {
 	std::string capture_text = "4096 \xC3\x97 3072 per eye";  // third chip; empty hides it
 	bool can_focus = true;               // false on fixed-focus (front) cameras
 	CameraStatus camera_status = CameraStatus::Live;
+	// The card shown while the camera is not Live: the host may replace its
+	// sentence and its button label (empty = the status's own), or hide the
+	// button when there is nothing the user can do (no CameraCardAction then).
+	std::string camera_message;
+	std::string camera_action;
+	bool camera_action_hidden = false;
 
 	// Capture
 	Mode mode = Mode::Photo;

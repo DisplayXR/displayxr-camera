@@ -233,6 +233,8 @@ struct Ui::Impl {
 	double reticle_t0 = -1e9;
 	Warning last_warning = Warning::TooNear;
 	CameraStatus last_status = CameraStatus::Paused;
+	std::string last_card_message, last_card_action;  // host overrides, latched with last_status
+	bool last_card_action_hidden = false;
 	std::string last_hint;
 	float last_rx = 0.5f, last_ry = 0.5f;
 
@@ -551,7 +553,12 @@ void Ui::Impl::animate(const State &st, double t)
 	video.set(st.mode == Mode::Video ? 1.0f : 0.0f, t);
 	if (st.warning.kind != Warning::None) last_warning = st.warning.kind;
 	warn_on.set(vf && live && st.warning.kind != Warning::None ? 1.0f : 0.0f, t);
-	if (!live) last_status = st.camera_status;
+	if (!live) {
+		last_status = st.camera_status;
+		last_card_message = st.camera_message;
+		last_card_action = st.camera_action;
+		last_card_action_hidden = st.camera_action_hidden;
+	}
 	card_on.set(vf && !live ? 1.0f : 0.0f, t);
 
 	bool hint = vf && live &&
@@ -1170,25 +1177,32 @@ void Ui::Impl::camera_card(Painter &p, const State &st, Rect pic)
 	float a = card_on.value(now);
 	if (a <= 0) return;
 	(void)st;
-	const char *msg = last_status == CameraStatus::Paused                 ? str::kPaused
+	std::string msg = last_status == CameraStatus::Paused                 ? str::kPaused
 	                  : last_status == CameraStatus::WaitingForPermission ? str::kWaitingPermission
 	                                                                      : str::kUnavailable;
-	const char *act = last_status == CameraStatus::Paused                 ? str::kResume
+	std::string act = last_status == CameraStatus::Paused                 ? str::kResume
 	                  : last_status == CameraStatus::WaitingForPermission ? str::kAllow
 	                                                                      : str::kTryAgain;
+	if (!last_card_message.empty()) msg = last_card_message;
+	if (!last_card_action.empty()) act = last_card_action;
+	const bool button = !last_card_action_hidden;
 	// Panel style (UI.md "States not drawn"): .92 panel, 1 px border, r20;
 	// one sentence (15/500) and one white action (44 tall, r12, 15/600).
 	std::string m = fit(msg, ts::row_label, pic.w - 32 - 48);
 	float tw = text.measure(m, ts::row_label);
-	float bw = text.measure(act, ts::card_action) + 36;
+	float bw = button ? text.measure(act, ts::card_action) + 36 : 0.0f;
 	float cw = std::max(tw, bw) + 48;
-	float ch = 24 + lh(15) + 16 + 44 + 24;
+	float ch = button ? 24 + lh(15) + 16 + 44 + 24 : 24 + lh(15) + 24;
 	Rect r{pic.x + (pic.w - cw) * 0.5f, pic.y + (pic.h - ch) * 0.5f + (1 - a) * 8, cw, ch};
 	float pa = p.alpha;
 	p.alpha *= a;
 	p.rrect(r, 20, tok::panel, tok::panel_border, 1);
 	if (a >= 1) p.absorb(r);
 	p.text(r.x + (cw - tw) * 0.5f, r.y + 24, m, ts::row_label);
+	if (!button) {
+		p.alpha = pa;
+		return;
+	}
 	Rect b{r.x + (cw - bw) * 0.5f, r.y + 24 + lh(15) + 16, bw, 44};
 	p.rrect(b, 12, tok::ink);
 	float pr = press_anim(kCtlCameraCardAction).value(now);
