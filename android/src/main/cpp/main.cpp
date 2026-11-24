@@ -1393,10 +1393,45 @@ struct Run
 		}
 	}
 
+	//! Debug (no person at the device): `echo photo|video|pause > files/capture_trigger`
+	//! presses the shutter in that mode (video toggles start / stop), as a tap would.
+	uint32_t capture_trigger_frame = 0;
+	void
+	poll_capture_trigger()
+	{
+		if (++capture_trigger_frame % 15 != 0 || g_files_dir.empty()) {
+			return;
+		}
+		const std::string trig = g_files_dir + "/capture_trigger";
+		FILE *f = std::fopen(trig.c_str(), "rb");
+		if (f == nullptr) {
+			return;
+		}
+		char buf[32] = {0};
+		const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+		std::fclose(f);
+		unlink(trig.c_str());
+		std::string cmd(buf, n);
+		while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == ' ')) {
+			cmd.pop_back();
+		}
+		LOGW("debug: capture trigger \"%s\"", cmd.c_str());
+		const bool recording = g_video.state() != VideoRecorder::State::Idle;
+		if (cmd == "pause") {
+			g_video.pause_resume(mono_ns());
+			return;
+		}
+		if ((cmd == "photo" || cmd == "video") && !recording) {
+			g_host_ui.mode = cmd == "video" ? camui::Mode::Video : camui::Mode::Photo;
+		}
+		on_shutter();
+	}
+
 	//! The capture stage's state as the UI shows it (render thread, every frame).
 	void
 	update_capture_ui()
 	{
+		poll_capture_trigger();
 		if (g_record_after_audio_answer && g_audio_decided.load()) {
 			g_record_after_audio_answer = false;
 			start_recording();
