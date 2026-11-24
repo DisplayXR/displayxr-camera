@@ -51,10 +51,12 @@ struct CaptureHost
 //! The moment of a capture, taken on the render thread at the shutter.
 struct ShotContext
 {
-	std::shared_ptr<const CpuStereoFrame> frame; //!< the stream frame on screen
-	CameraStats cs;
-	ConvergenceSnapshot conv;
-	uint32_t rotation_cw = 0; //!< view_math.h upright_rotation of that frame
+	std::shared_ptr<const CpuStereoFrame> frame; //!< the stream frame on screen: facing, orientation,
+	                                             //!< calibration and rectification come from IT (frame->id, ->calib, ->rect)
+	CameraStats cs;   //!< the camera's stats; only used when cs.stream_generation == frame->id.generation
+	bool cs_matches = false; //!< cs describes the frame's own stream (else: no name, caps, RAW extrinsics)
+	ConvergenceSnapshot conv; //!< Convergence::value_for_stream(frame's generation)
+	uint32_t rotation_cw = 0; //!< view_math.h upright_rotation of that frame (its own stream's orientation)
 	WallTime time;
 	int64_t t_ns = 0;         //!< CLOCK_MONOTONIC at the shutter
 };

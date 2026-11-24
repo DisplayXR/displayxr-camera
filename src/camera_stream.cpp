@@ -1295,6 +1295,7 @@ CameraStream::request_still(std::string *why)
 		return 0;
 	}
 	still_ticket_ = still_next_ticket_++;
+	still_gen_ = ctl_.stream_generation();
 	still_asked_ = false;
 	still_have_result_ = false;
 	still_result_ = StillResult();
@@ -1342,6 +1343,7 @@ CameraStream::still_done(StillResult r)
 		return; // cancelled meanwhile
 	}
 	r.latency_ms = (float)((mono_ns() - still_t0_) / 1e6);
+	r.stream_generation = still_gen_;
 	if (!r.ok) {
 		LOGW("camera: still: %s", r.error.c_str());
 	}

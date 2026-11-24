@@ -102,6 +102,7 @@ struct StillResult
 	uint32_t source_flags = 0;            //!< XR_STEREO_CAMERA_STILL_SOURCE_*_BIT_DXR
 	CaptureResult result;
 	float latency_ms = 0;                 //!< request -> acquired and copied
+	uint64_t stream_generation = 0;       //!< the stream it was asked of (CameraStats::stream_generation)
 };
 
 class CameraStream
@@ -347,6 +348,7 @@ private:
 	uint64_t still_request_id_ = 0;    //!< the runtime's id
 	XrStereoCameraStreamDXR still_stream_ = XR_NULL_HANDLE;
 	int64_t still_t0_ = 0;
+	uint64_t still_gen_ = 0;           //!< the stream generation at the request
 	uint64_t still_cancel_id_ = 0;     //!< a request id to release (cancelled)
 	StillResult still_result_;
 	bool still_have_result_ = false;

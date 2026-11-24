@@ -336,6 +336,10 @@ StillCapture::take(const ShotContext &ctx)
 	if (quit_) {
 		return;
 	}
+	if (ticket != 0 && still.ok && ctx.frame && still.stream_generation != ctx.frame->id.generation) {
+		still.ok = false; // the camera changed between the shutter and the still
+		why = "the still came from another stream than the frame on screen";
+	}
 	const bool use_still = ticket != 0 && still.ok && still.frame != nullptr;
 	const int64_t t_still = now_ns();
 	if (host_->feedback) {
@@ -383,14 +387,14 @@ StillCapture::take(const ShotContext &ctx)
 		const uint32_t W = frame->width / 2, H = frame->height;
 		if (frame->rect) {
 			rect = *frame->rect;
-			raw_store = ctx.cs.raw_calib;
-			raw = raw_store.valid ? &raw_store : nullptr;
+			raw_store = ctx.cs_matches ? ctx.cs.raw_calib : RawCalibration();
+			raw = raw_store.valid ? &raw_store : nullptr; // extrinsics only from the frame's own stream
 			how = "the viewfinder's rectification";
 		} else {
-			rect = identity_rectification(ctx.cs.calib, W, H);
+			rect = identity_rectification(frame->calib, W, H);
 			how = "the runtime's rectified frame";
 		}
-		baseline = frame->rect ? rect.baseline_mm : ctx.cs.calib.baseline_mm;
+		baseline = frame->rect ? rect.baseline_mm : frame->calib.baseline_mm;
 	}
 	const uint32_t W = frame->width / 2, H = frame->height;
 
@@ -448,8 +452,8 @@ StillCapture::take(const ShotContext &ctx)
 	f.model = host_->model;
 	f.software = host_->software;
 	f.time = ctx.time;
-	f.front = ctx.cs.streaming_facing == Facing::Front;
-	f.camera_name = ctx.cs.camera.name;
+	f.front = ctx.frame && ctx.frame->id.facing == Facing::Front; // the frame on screen's own stream
+	f.camera_name = ctx.cs_matches ? ctx.cs.camera.name : std::string();
 	f.eye_w = W;
 	f.eye_h = H;
 	f.stored = stored_pinhole(rect, W, H, turn180);
@@ -461,7 +465,7 @@ StillCapture::take(const ShotContext &ctx)
 	f.calibration_generation = generation;
 	f.conv = ctx.conv;
 	f.result = turn180 ? result_turned_180(result) : result;
-	f.focus_calibration = ctx.cs.caps.focus_calibration;
+	f.focus_calibration = ctx.cs_matches ? ctx.cs.caps.focus_calibration : 0; // unknown lens units: no distance
 	f.pixel_source = use_still ? "still" : "stream";
 	f.lossy = use_still ? ((still.source_flags & XR_STEREO_CAMERA_STILL_SOURCE_LOSSY_BIT_DXR) ? 1 : 0) : -1;
 	const dxrmedia::StillMeta meta = still_meta_of(f);
