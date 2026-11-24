@@ -30,6 +30,7 @@ struct VkBufferMem
 	VkDeviceMemory memory = VK_NULL_HANDLE;
 	VkDeviceSize size = 0;
 	void *mapped = nullptr;
+	bool coherent = true; //!< false: vkInvalidateMappedMemoryRanges before reading GPU writes
 };
 
 //! A host-visible, coherent, persistently mapped buffer.
@@ -37,6 +38,14 @@ bool
 vk_create_host_buffer(const VkCtx &c, VkDeviceSize size, VkBufferUsageFlags usage, VkBufferMem *out);
 void
 vk_destroy_buffer(const VkCtx &c, VkBufferMem *b);
+
+//! A host-visible buffer the GPU writes and the CPU reads: HOST_CACHED memory
+//! where the device has it (uncached memory reads at a few tens of MB/s on
+//! mobile GPUs), coherent if possible. Call vk_invalidate() before reading.
+bool
+vk_create_readback_buffer(const VkCtx &c, VkDeviceSize size, VkBufferUsageFlags usage, VkBufferMem *out);
+void
+vk_invalidate(const VkCtx &c, const VkBufferMem &b);
 
 struct VkImageMem
 {

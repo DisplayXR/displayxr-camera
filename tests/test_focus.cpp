@@ -343,7 +343,26 @@ test_resend_and_fixed_focus()
 	});
 	CHECK(s.sends == n + 1);
 	CHECK_NEAR(s.lens.cmd, 2.0f, 1e-4);
-	// A fixed-focus camera: never a request.
+	// A new stream: Linked starts from the default (no request without a
+	// subject); Manual re-requests its distance; Lock its held distance.
+	s.fc.reset(s.t);
+	const uint32_t n2 = s.sends;
+	s.run(1.0, [](double, float *) { return false; });
+	CHECK(s.sends == n2);
+	s.fc.set_mode(FocusMode::Manual, s.t);
+	s.fc.set_manual(3.0f, s.t, true);
+	s.run(1.0, [](double, float *) { return false; });
+	CHECK_NEAR(s.lens.cmd, 3.0f, 1e-4);
+	s.fc.reset(s.t);
+	s.lens.request(s.t, 0.5f); // the camera's default on the new stream
+	s.run(1.0, [](double, float *) { return false; });
+	CHECK_NEAR(s.lens.cmd, 3.0f, 1e-4);
+	s.fc.set_mode(FocusMode::Lock, s.t);
+	s.fc.reset(s.t);
+	s.lens.request(s.t, 0.5f);
+	s.run(1.0, [](double, float *) { return false; });
+	CHECK_NEAR(s.lens.cmd, 3.0f, 1e-4);
+		// A fixed-focus camera: never a request.
 	FocusController f;
 	FocusInput in;
 	in.have_subject = true;
@@ -378,13 +397,18 @@ test_depth_math()
 	RectifiedCalibration none;
 	CHECK(dioptres_from_disparity(0.02f, none) == 0);
 
-	// Step back: far end at infinity (0), behind bound 0.02, front 0.01: the
-	// nearest content is comfortable at d = 0.03, i.e. Z = 1 / (0.03 / d1) m.
-	const float z = step_back_distance_m(0.08f, 0.0f, 0.0f, 0.01f, 0.02f, k);
+	// Step back: far end at infinity (0), behind bound 0.02, front 0.01, near
+	// content at 0.08: the plane can reach 0.02, the nearest content is
+	// comfortable at d = 0.03, i.e. Z = 1 / (0.03 / d1) m.
+	const float z = step_back_distance_m(0.08f, 0.0f, 0.0f, 0.01f, 0.02f, 0.0f, k);
 	CHECK_NEAR(z, d1 / 0.03f, 1e-4);
-	// Unlimited behind: the current convergence is kept.
-	CHECK_NEAR(step_back_distance_m(0.08f, 0.0f, 0.02f, 0.01f, 1e6f, k), d1 / 0.03f, 1e-4);
-	CHECK(step_back_distance_m(0.08f, 0, 0, 0.01f, 0.02f, none) == 0);
+	// A cap below the reach limits the plane: 0.015 + 0.01.
+	CHECK_NEAR(step_back_distance_m(0.08f, 0.0f, 0.0f, 0.01f, 0.02f, 0.015f, k), d1 / 0.025f, 1e-4);
+	// Unlimited behind: the current plane is kept.
+	CHECK_NEAR(step_back_distance_m(0.08f, 0.0f, 0.02f, 0.01f, 1e6f, 0.0f, k), d1 / 0.03f, 1e-4);
+	// The plane could already fit it (still on its way): from the current plane.
+	CHECK_NEAR(step_back_distance_m(0.025f, 0.0f, 0.005f, 0.01f, 0.02f, 0.0f, k), d1 / 0.015f, 1e-4);
+	CHECK(step_back_distance_m(0.08f, 0, 0, 0.01f, 0.02f, 0, none) == 0);
 
 	const FormatCalibration f = format_calibration(k);
 	CHECK_NEAR(f.focal_frac, 1480.0 / 1920.0, 1e-6);

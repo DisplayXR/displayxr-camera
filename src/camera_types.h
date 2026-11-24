@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include "camera_modes.h"
+#include "stereo_rectify.h"
 #include "view_math.h"
 
 #include <cstdint>
@@ -25,6 +27,58 @@ struct RectifiedCalibration
 	float cx_left = 0, cx_right = 0, cy = 0;
 	float baseline_mm = 0;
 	uint32_t generation = 0; //!< bumps when the runtime's rectification changed
+};
+
+//! The capture state of one frame (XrStereoCameraCaptureResultDXR, spec v8).
+//! Fields without their flag are unknown (a v7 runtime reports none).
+struct CaptureResult
+{
+	bool has_focus_distance = false;
+	float focus_d = 0;            //!< dioptres (in the unit the camera's focus calibration says)
+	bool has_focus_state = false;
+	uint32_t focus_state = 0;     //!< XrStereoCameraFocusStateDXR
+	bool has_exposure = false;
+	int64_t exposure_ns = 0;
+	bool has_iso = false;
+	uint32_t iso = 0;
+	bool has_eye_times = false;   //!< only when the source stamps each lens itself
+	int64_t eye_ns[2] = {0, 0};   //!< CLOCK_MONOTONIC, start of exposure per eye
+};
+
+//! What the camera's controls can do (XrStereoCameraControlCapabilitiesDXR).
+struct ControlCaps
+{
+	uint64_t controls = 0;    //!< XrStereoCameraControlFlagsDXR
+	uint64_t focus_modes = 0; //!< bit (1 << XrStereoCameraFocusModeDXR)
+	float nearest_d = 0;      //!< 0 = fixed focus
+	uint32_t focus_calibration = 0; //!< 0 uncalibrated, 1 approximate, 2 calibrated
+	float ev_min = 0, ev_max = 0, ev_step = 0;
+	float default_d = -1;     //!< < 0 = the source focuses itself / unknown
+	bool
+	can_focus() const //!< MANUAL focus at a distance, on a lens that focuses
+	{
+		return (controls & 0x3u) == 0x3u && (focus_modes & (1u << 3)) != 0 && nearest_d > 0;
+	}
+	bool
+	has_ev() const
+	{
+		return (controls & 0x8u) != 0 && ev_step > 0 && ev_max > ev_min;
+	}
+	bool
+	has_metering() const
+	{
+		return (controls & 0x4u) != 0;
+	}
+};
+
+//! Where the app's controls stand with the runtime.
+enum class ControlState : uint32_t
+{
+	None,        //!< nothing set (or no controls on this camera)
+	Applied,     //!< the last set succeeded: this app holds the camera's controls
+	Held,        //!< XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR: another app in front holds them
+	Withheld,    //!< frames withheld (background / locked): re-applied when they resume
+	Unsupported, //!< the runtime refused a field (logged once)
 };
 
 struct StereoTimestamps
@@ -84,8 +138,22 @@ struct CameraStats
 	float mean_latency_ms = 0; //!< capture time -> acquire, last second
 	uint64_t frames = 0;
 	uint64_t index_gaps = 0;
-	RectifiedCalibration calib;
+	RectifiedCalibration calib; //!< what the frames the app shows are (the app's rectification on the RAW path)
 	uint32_t extent_w = 0, extent_h = 0;
+
+	// Spec v8.
+	bool v8 = false;             //!< the runtime offers modes / controls / stills
+	bool raw_path = false;       //!< RAW frames rectified by the app (else the runtime's RECTIFIED stream)
+	std::string path_why;        //!< why this path (one line)
+	ModeDesc mode;               //!< the stream's mode (the default on v7)
+	bool mode_chained = false;   //!< asked for explicitly
+	RawCalibration raw_calib;    //!< RAW path: the runtime's RAW calibration of the stream's mode
+	Rectification rect;          //!< RAW path: the rectification the GPU pass applies
+	ControlCaps caps;
+	ControlState controls = ControlState::None;
+	CaptureResult result;        //!< the newest frame's
+	float first_frame_ms = 0;    //!< start -> first frame of the current stream
+	float ring_copy_ms = 0;      //!< ring -> app copy per frame, mean of the last second
 };
 
 } // namespace dxrcam

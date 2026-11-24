@@ -1,0 +1,162 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+/*!
+ * @file
+ * @brief  StereoPairSource over RAW frames (spec v8): the newest CPU frame from
+ *         CameraStream is uploaded (Y + CbCr textures, the whole side-by-side
+ *         pair) and rectified on the GPU in ONE pass into an RGBA intermediate
+ *         pair at stream resolution (shaders/rectify.frag, the frame's own
+ *         Rectification). Everything downstream (preview, later the encoder)
+ *         samples the intermediate pair, exactly like the runtime's rectified
+ *         stream before.
+ *
+ * Per new frame, recorded into the frame's command buffer before the picture
+ * pass: staging copy (CPU) -> buffer-to-image copies -> rectify pass.
+ *
+ * The convergence measurement's luma does NOT come back from the GPU: reading
+ * device-written memory on the tablet ran at ~50 MB/s (a 1.5 MB read-back cost
+ * 29 ms of the render thread per camera frame and held the viewfinder at
+ * 9 fps). It is computed on the convergence worker from the RAW Y plane through
+ * a LUT of the same Rectification (stereo_rectify.h LumaRemap, 640 per eye).
+ *
+ * Costs are measured: the CPU staging copy per frame, and GPU timestamps
+ * around the upload and the rectify pass (INFO every 2 s; one WARN summary
+ * after 300 rectified frames).
+ */
+
+#pragma once
+
+#include "camera_stream.h"
+#include "stereo_source.h"
+#include "vk_util.h"
+
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace dxrcam {
+
+class RawPairSource : public StereoPairSource
+{
+public:
+	bool
+	init(const VkCtx &ctx, CameraStream *camera, uint32_t slots);
+	void
+	destroy();
+
+	bool
+	prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *out) override;
+
+	//! The newest RAW frame's rectified luma (640 per eye), computed on the
+	//! calling thread (the convergence worker) and cached per frame.
+	LumaPair
+	latest_luma() override;
+
+	//! Write the next rectified pair (RGBA PNG, 2W x H) and its RAW luma to
+	//! @p dir: rectified_pair.png, raw_pair_luma.png (encoded off the render thread).
+	void
+	request_dump(const std::string &dir);
+
+private:
+	static constexpr uint32_t kMaxSlots = 4;
+	static constexpr uint32_t kLumaEyeW = 640; //!< convergence luma width per eye
+
+	bool
+	create_pipeline();
+	bool
+	ensure_images(uint32_t w, uint32_t h);
+	void
+	harvest(uint32_t slot);
+
+	VkCtx ctx_;
+	CameraStream *camera_ = nullptr;
+	uint32_t slots_ = 0;
+	VkBufferMem staging_[kMaxSlots];
+	VkBufferMem ubo_[kMaxSlots];
+	VkImageMem y_, uv_;
+	VkImageMem out_; //!< RGBA8, 2W x H, the rectified pair
+	VkFramebuffer fb_ = VK_NULL_HANDLE;
+	VkRenderPass pass_ = VK_NULL_HANDLE;
+	VkSampler sampler_ = VK_NULL_HANDLE;
+	VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
+	VkPipelineLayout pl_ = VK_NULL_HANDLE;
+	VkPipeline pipe_ = VK_NULL_HANDLE;
+	VkDescriptorPool pool_ = VK_NULL_HANDLE;
+	VkDescriptorSet sets_[kMaxSlots] = {};
+	VkQueryPool queries_ = VK_NULL_HANDLE;
+	float ts_period_ns_ = 0; //!< 0 = no timestamps on this queue
+	bool timed_[kMaxSlots] = {};
+
+	uint64_t uploaded_index_ = 0;
+	bool have_ = false;
+	RectifiedStereoPair pair_;
+
+	// Convergence luma (latest_luma; the worker thread).
+	std::mutex luma_mutex_;
+	std::shared_ptr<const Rectification> remap_rect_; //!< what remap_ was built from
+	LumaRemap remap_;
+	std::shared_ptr<const std::vector<uint8_t>> luma_;
+	uint64_t luma_index_ = 0, luma_generation_ = 0;
+	double remap_ms_sum_ = 0;
+	uint32_t remap_n_ = 0;
+
+	// Costs (render thread).
+	double cpu_copy_ms_ = 0, gpu_upload_ms_ = 0, gpu_rect_ms_ = 0;
+	uint32_t cost_n_ = 0, gpu_n_ = 0;
+	uint64_t rectified_ = 0;
+	int64_t cost_t0_ = 0;
+	bool summary_logged_ = false;
+	uint32_t logged_w_ = 0, logged_h_ = 0;
+
+	// Debug dump (request_dump).
+	std::mutex dump_mutex_;
+	std::string dump_request_; //!< dump_mutex_
+	VkBufferMem dump_buf_;
+	int dump_slot_ = -1;
+	uint32_t dump_w_ = 0, dump_h_ = 0;
+	std::string dump_dir_;
+	std::shared_ptr<const CpuStereoFrame> dump_raw_;
+	std::atomic<int> dump_workers_{0};
+};
+
+//! Picks the source for the newest frame: RAW frames (they carry a
+//! Rectification) go through RawPairSource, rectified ones through
+//! Nv12PairSource. Downstream sees one StereoPairSource.
+class AutoPairSource : public StereoPairSource
+{
+public:
+	void
+	init(CameraStream *camera, StereoPairSource *rectified, StereoPairSource *raw)
+	{
+		camera_ = camera;
+		rectified_ = rectified;
+		raw_ = raw;
+	}
+	bool
+	prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *out) override
+	{
+		auto f = camera_->latest();
+		using_raw_ = f && f->rect != nullptr;
+		return (using_raw_ ? raw_ : rectified_)->prepare(cmd, slot, out);
+	}
+	LumaPair
+	latest_luma() override
+	{
+		auto f = camera_->latest();
+		return (f && f->rect != nullptr ? raw_ : rectified_)->latest_luma();
+	}
+	bool
+	using_raw() const
+	{
+		return using_raw_;
+	}
+
+private:
+	CameraStream *camera_ = nullptr;
+	StereoPairSource *rectified_ = nullptr, *raw_ = nullptr;
+	std::atomic<bool> using_raw_{false};
+};
+
+} // namespace dxrcam

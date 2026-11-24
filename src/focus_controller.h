@@ -150,6 +150,8 @@ public:
 	tap(double t);
 
 	//! A new stream / camera: the lens is at the camera's default again.
+	//! Linked starts from the default; Manual re-requests the slider's
+	//! distance and Lock the distance it held.
 	void
 	reset(double t);
 

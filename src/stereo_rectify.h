@@ -38,6 +38,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace dxrcam {
 
@@ -170,6 +171,34 @@ rectify_uniforms(const Rectification &r, RectifyUniforms *u);
 //! through @p u (what rectify.frag does per fragment). For the host tests.
 bool
 shader_reference_map(const RectifyUniforms &u, uint32_t eye, float rect_u, float rect_v, float *raw_x, float *raw_y);
+
+/*!
+ * A small rectified LUMA pair computed on the CPU from the RAW Y plane, for the
+ * convergence measurement (the 256 x 24 grid needs no more): one bilinear tap
+ * per output sample, at the full-resolution rectified pixel centre the sample
+ * stands for, through the same rect_to_raw as the GPU pass. Built once per
+ * Rectification (a few MB); applying it is ~0.6 M taps for 640 per eye.
+ */
+struct LumaRemap
+{
+	uint32_t eye_w = 0, eye_h = 0;   //!< output, per eye
+	uint32_t raw_w = 0, raw_h = 0;   //!< the RAW frame's eye size it reads
+	uint32_t generation = 0;
+	struct Tap
+	{
+		int16_t x, y;   //!< top-left raw pixel of the 2x2 (x within the SBS row); x < 0 = black
+		uint8_t fx, fy; //!< fractions * 256
+	};
+	std::vector<Tap> taps; //!< 2 * eye_w * eye_h, left eye first in each row
+};
+
+bool
+build_luma_remap(const Rectification &r, uint32_t out_eye_w, LumaRemap *out);
+
+//! @p raw_y: the RAW side-by-side Y plane (2 * raw_w x raw_h, @p pitch);
+//! @p out: 2 * eye_w x eye_h, pitch 2 * eye_w.
+void
+apply_luma_remap(const LumaRemap &m, const uint8_t *raw_y, uint32_t pitch, uint8_t *out);
 
 //! One line for the log.
 std::string

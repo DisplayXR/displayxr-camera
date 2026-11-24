@@ -53,12 +53,27 @@ dioptres_from_metres(float m)
 }
 
 float
-step_back_distance_m(float near_d, float far_d, float c, float front, float behind, const RectifiedCalibration &k)
+step_back_distance_m(float near_d,
+                     float far_d,
+                     float c,
+                     float front,
+                     float behind,
+                     float cap,
+                     const RectifiedCalibration &k)
 {
-	const float c_max = (behind > 0 && behind < 1.0f) ? std::max(c, far_d + behind) : c;
-	const float d_ok = c_max + front;
+	float best = c;
+	if (behind > 0 && behind < 1.0f) {
+		float reach = far_d + behind;
+		if (cap > 0) {
+			reach = std::min(reach, cap);
+		}
+		best = std::max(c, reach);
+	}
+	float d_ok = best + front;
+	if (d_ok >= near_d) {
+		d_ok = c + front;
+	}
 	const float dio = dioptres_from_disparity(d_ok, k);
-	(void)near_d;
 	return dio > 0 ? 1.0f / dio : 0.0f;
 }
 
@@ -75,6 +90,38 @@ format_calibration(const RectifiedCalibration &c)
 	f.cy_frac = (c.cy + 0.5f) / (float)c.eye_h;
 	f.baseline_mm = c.baseline_mm;
 	return f;
+}
+
+SubjectPoints
+subject_points(float u, float v, uint32_t rot, float d, uint32_t W, uint32_t H, const Rectification *rect)
+{
+	SubjectPoints p;
+	if (W == 0 || H == 0 || (rot != 0 && rot != 180)) {
+		return p;
+	}
+	// Rectified pixel centres of the subject in each source eye.
+	double xl, xr, y;
+	if (rot == 0) {
+		xl = u * (double)W - 0.5;
+		y = v * (double)H - 0.5;
+		xr = xl - d * (double)W; // d = x_left - x_right
+	} else {
+		// Turned half a turn: the upright left eye is the source's right half, turned.
+		xr = (1.0 - u) * (double)W - 0.5;
+		y = (1.0 - v) * (double)H - 0.5;
+		xl = xr + d * (double)W;
+	}
+	const double xs[2] = {xl, xr};
+	for (uint32_t e = 0; e < 2; e++) {
+		double x = xs[e], yy = y;
+		if (rect != nullptr && rect->valid && !rect_to_raw(*rect, e, xs[e], y, &x, &yy)) {
+			return SubjectPoints();
+		}
+		p.x[e] = (float)x;
+		p.y[e] = (float)yy;
+	}
+	p.valid = true;
+	return p;
 }
 
 std::string

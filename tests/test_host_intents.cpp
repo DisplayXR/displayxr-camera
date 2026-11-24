@@ -80,5 +80,27 @@ main()
 		CHECK(c.card_action);
 		CHECK(c.log.size() == 6);
 	}
+	std::printf("focus mode, manual distance (phases), exposure, a tap focuses too\n");
+	{
+		HostUiState h;
+		camui::Intent i = intent(camui::IntentKind::SetFocusMode, (float)(int)camui::FocusMode::Lock);
+		HostCommands c = apply_intents({i}, vp, pic, &h);
+		CHECK(c.focus_mode == (int)FocusMode::Lock);
+		i = intent(camui::IntentKind::SetFocusDistance, 0.7f);
+		i.phase = camui::Phase::Change;
+		c = apply_intents({i}, vp, pic, &h);
+		CHECK(c.focus_distance && !c.focus_final && c.focus_m == 0.7f);
+		CHECK(h.focus_dragging && h.focus_drag_m == 0.7f);
+		i.phase = camui::Phase::End;
+		c = apply_intents({i}, vp, pic, &h);
+		CHECK(c.focus_final && !h.focus_dragging);
+		i = intent(camui::IntentKind::SetExposure, -0.7f);
+		i.phase = camui::Phase::Change;
+		c = apply_intents({i}, vp, pic, &h);
+		CHECK(c.exposure && c.ev == -0.7f && h.ev == -0.7f);
+		vp.mirror = false;
+		c = apply_intents({intent(camui::IntentKind::TapPicture, 0, 0.5f, 0.5f)}, vp, pic, &h);
+		CHECK(c.converge_on_tap && c.focus_on_tap);
+	}
 	return CHECK_DONE();
 }

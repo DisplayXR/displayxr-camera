@@ -39,14 +39,22 @@ dioptres_from_metres(float m);
 
 /*!
  * The depth guide's "Step back to about X m": the distance from the camera at
- * which the scene's nearest content stops being too near. With the far end at
- * @p far_d and the comfort bounds @p front / @p behind (eye widths), the
- * convergence can go at most to far_d + behind (finite behind) or stays at
- * @p c; the nearest content is comfortable at a disparity of that plus front,
- * i.e. at Z = f B / ((c_max + front) W). 0 when unknown.
+ * which the scene's nearest content stops being too near. The screen plane
+ * can go at most to the far end plus the behind bound (finite behind), and
+ * not past @p cap (eye widths, <= 0 = none), nor stay nearer than @p c (where
+ * it is now); the nearest content is comfortable at that plane plus @p front,
+ * i.e. at Z = f B / (d_ok W). When that plane would already fit the nearest
+ * content (the convergence is still on its way), the current plane is used:
+ * d_ok = c + front. 0 when unknown.
  */
 float
-step_back_distance_m(float near_d, float far_d, float c, float front, float behind, const RectifiedCalibration &k);
+step_back_distance_m(float near_d,
+                     float far_d,
+                     float c,
+                     float front,
+                     float behind,
+                     float cap,
+                     const RectifiedCalibration &k);
 
 //! The rectified calibration as docs/FORMAT.md §1.3 writes it.
 struct FormatCalibration
@@ -59,6 +67,21 @@ struct FormatCalibration
 };
 FormatCalibration
 format_calibration(const RectifiedCalibration &c);
+
+/*!
+ * Where a subject seen at (@p u, @p v) of the UPRIGHT left eye (view_math.h,
+ * content UV) with disparity @p d lies in each SOURCE eye of the stream
+ * (eye 0 = the left half), in that eye's pixels: through @p rect for RAW
+ * frames (the raw lens pixel), or as is for frames already rectified (rect
+ * null). Upright turns 0 and 180 only (a quarter turn has no stereo pair).
+ */
+struct SubjectPoints
+{
+	bool valid = false;
+	float x[2] = {0, 0}, y[2] = {0, 0};
+};
+SubjectPoints
+subject_points(float u, float v, uint32_t rotation_cw, float d, uint32_t eye_w, uint32_t eye_h, const Rectification *rect);
 
 //! "1/30 s · ISO 725" (either half alone when the other is unknown; "" when neither).
 std::string

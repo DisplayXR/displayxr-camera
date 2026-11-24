@@ -51,5 +51,27 @@ main()
 	host.depth_guide = false; // depth guide off: no meter, no warning
 	s = to_camui_state(in, host, pic);
 	CHECK(!s.meter.visible && s.warning.kind == camui::Warning::None);
+
+	// v8: focus mode / distance, exposure compensation, the exposure chip.
+	host.depth_guide = true;
+	in.can_focus = true;
+	in.focus_mode = FocusMode::Manual;
+	in.has_focus_distance = true;
+	in.focus_m = 0.8f;
+	in.exposure_text = "1/30 s \xC2\xB7 ISO 725";
+	in.has_ev = true;
+	in.ev_min = -2;
+	in.ev_max = 2;
+	host.ev = 3; // clamped to the camera's range
+	s = to_camui_state(in, host, pic);
+	CHECK(s.can_focus && s.pro.focus_mode == camui::FocusMode::Manual && s.pro.focus_m == 0.8f);
+	CHECK(s.pro.ev == 2 && s.pro.ev_min == -2);
+	CHECK(s.capture_text == "1280 \xC3\x97 720 per eye"); // panel closed: the size chip
+	host.pro_open = true;
+	s = to_camui_state(in, host, pic);
+	CHECK(s.capture_text == "1/30 s \xC2\xB7 ISO 725"); // the Pro mock-up's chip
+	host.focus_dragging = true; // a drag shows the slider's value before the lens reports
+	host.focus_drag_m = 2.5f;
+	CHECK(to_camui_state(in, host, pic).pro.focus_m == 2.5f);
 	return CHECK_DONE();
 }

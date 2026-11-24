@@ -6,6 +6,7 @@
 // = the double reference, the extension's pose convention, mode rescaling.
 
 #include "check.h"
+#include "depth_math.h"
 #include "rectify_synth.h"
 #include "stereo_rectify.h"
 
@@ -329,11 +330,99 @@ test_mode_rescale()
 	CHECK_NEAR(a.cx, b.cx, 1e-6);
 }
 
+void
+test_subject_points()
+{
+	// A point at 1 m in front of the rig: where it lands in each RAW lens
+	// (ground truth, projected forward) vs subject_points from the rectified
+	// view (the tap's upright UV and its disparity).
+	const RawCalibration cal = synth::make_rig(LensModel::Radtan5);
+	Rectification r;
+	std::string why;
+	CHECK(compute_rectification(cal, 1920, 1440, RectifyOptions(), &r, &why));
+	const double p[3] = {120, -80, 1000};
+	double pr[3], ul, vl, ur, vr;
+	synth::to_right(cal, p, pr);
+	CHECK(synth::project(r.raw[0], p, &ul, &vl));
+	CHECK(synth::project(r.raw[1], pr, &ur, &vr));
+	double xl, yl, xr, yr;
+	raw_to_rect(r, 0, ul, vl, &xl, &yl);
+	raw_to_rect(r, 1, ur, vr, &xr, &yr);
+	const float d = (float)((xl - xr) / 1920.0);
+	// Upright, not turned: U0 = the source's left eye.
+	SubjectPoints sp = subject_points((float)((xl + 0.5) / 1920), (float)((yl + 0.5) / 1440), 0, d, 1920, 1440, &r);
+	CHECK(sp.valid);
+	CHECK_NEAR(sp.x[0], ul, 0.01);
+	CHECK_NEAR(sp.y[0], vl, 0.01);
+	CHECK_NEAR(sp.x[1], ur, 0.01);
+	CHECK_NEAR(sp.y[1], vr, 0.01);
+	// Half a turn: U0 is the source's right eye, turned.
+	sp = subject_points((float)(1.0 - (xr + 0.5) / 1920), (float)(1.0 - (yr + 0.5) / 1440), 180, d, 1920, 1440, &r);
+	CHECK(sp.valid);
+	CHECK_NEAR(sp.x[0], ul, 0.01);
+	CHECK_NEAR(sp.x[1], ur, 0.01);
+	CHECK_NEAR(sp.y[1], vr, 0.01);
+	// Already rectified frames: rectified pixels; a quarter turn: none.
+	sp = subject_points(0.5f, 0.5f, 0, 0.01f, 1920, 1440, nullptr);
+	CHECK(sp.valid);
+	CHECK_NEAR(sp.x[0], 959.5, 1e-3);
+	CHECK_NEAR(sp.x[1], 959.5 - 19.2, 1e-3);
+	CHECK(!subject_points(0.5f, 0.5f, 90, 0, 1920, 1440, nullptr).valid);
+}
+
+void
+test_luma_remap()
+{
+	// A smooth RAW image f(x, y) per eye; the remap's output must equal f at
+	// rect_to_raw of each sample's full-resolution centre (bilinear of a smooth
+	// field: within a grey level).
+	const RawCalibration cal = synth::make_rig(LensModel::Radtan8);
+	Rectification r;
+	std::string why;
+	CHECK(compute_rectification(cal, 1920, 1440, RectifyOptions(), &r, &why));
+	const uint32_t W = 1920, H = 1440, pitch = 2 * W + 64;
+	std::vector<uint8_t> raw((size_t)pitch * H);
+	auto f = [](uint32_t e, double x, double y) {
+		return 128.0 + 60.0 * std::sin(x * 0.004 + e) * std::cos(y * 0.003);
+	};
+	for (uint32_t y = 0; y < H; y++) {
+		for (uint32_t x = 0; x < 2 * W; x++) {
+			const uint32_t e = x >= W ? 1 : 0;
+			raw[(size_t)y * pitch + x] = (uint8_t)std::lround(f(e, x - e * W, y));
+		}
+	}
+	LumaRemap m;
+	CHECK(build_luma_remap(r, 640, &m));
+	CHECK(m.eye_w == 640 && m.eye_h == 480);
+	std::vector<uint8_t> out((size_t)2 * m.eye_w * m.eye_h);
+	apply_luma_remap(m, raw.data(), pitch, out.data());
+	double worst = 0;
+	uint32_t black = 0;
+	for (uint32_t j = 0; j < m.eye_h; j++) {
+		for (uint32_t e = 0; e < 2; e++) {
+			for (uint32_t i = 0; i < m.eye_w; i++) {
+				const double u = (i + 0.5) * 3.0 - 0.5, v = (j + 0.5) * 3.0 - 0.5;
+				double x, y;
+				CHECK(rect_to_raw(r, e, u, v, &x, &y));
+				const double want = f(e, x, y);
+				const uint8_t got = out[(size_t)j * 2 * m.eye_w + e * m.eye_w + i];
+				black += got == 0 ? 1 : 0;
+				worst = std::max(worst, std::fabs(got - want));
+			}
+		}
+	}
+	std::printf("  luma remap 640x480 per eye: max |error| %.2f grey levels, %u black samples\n", worst, black);
+	CHECK(worst < 1.6);
+	CHECK(black == 0); // no black border (the rectification keeps none)
+}
+
 } // namespace
 
 int
 main()
 {
+	test_luma_remap();
+	test_subject_points();
 	test_models();
 	test_centred_principal_point();
 	test_degenerate();

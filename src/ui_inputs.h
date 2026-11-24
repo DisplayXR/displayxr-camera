@@ -32,6 +32,7 @@
 
 #include "camera_types.h"
 #include "convergence.h"
+#include "focus_controller.h"
 #include "view_math.h"
 
 #include <cstdint>
@@ -78,12 +79,29 @@ struct UiWarningState
 	bool offer_front_camera = false;
 };
 
+//! The focus as the UI shows it (pro panel, reticle label).
+struct UiFocus
+{
+	bool camera_focuses = false;  //!< the camera offers MANUAL focus (ControlCaps::can_focus)
+	bool held_elsewhere = false;  //!< another app in front holds the camera's controls
+	FocusMode mode = FocusMode::Linked;
+	bool has_distance = false;
+	float distance_m = 0;         //!< where the lens is (reported, else commanded); INFINITY allowed
+};
+
 struct UiInputs
 {
 	std::string camera_name;  //!< "Rear camera" / "Front camera" (the UI's words; no device names)
-	std::string capture_text; //!< "1280 × 720 per eye"
+	std::string capture_text; //!< "1920 × 1440 per eye": the STREAM's size (its mode)
+	std::string exposure_text; //!< "1/30 s · ISO 725" (the pro panel's chip); empty = unknown
 	bool viewer_tracked = false;
-	bool can_focus = false; //!< no focus control in XR_DXR_stereo_camera v7
+	bool can_focus = false; //!< the camera focuses AND this app may drive it (not held elsewhere)
+	bool focus_held_elsewhere = false;
+	FocusMode focus_mode = FocusMode::Linked;
+	bool has_focus_distance = false;
+	float focus_m = 0;
+	bool has_ev = false; //!< the camera takes exposure compensation
+	float ev_min = 0, ev_max = 0;
 	UiCameraStatus camera_status = UiCameraStatus::Unavailable;
 	std::string camera_message; //!< the camera card's sentence (camera_controller.h)
 	std::string camera_action;  //!< its button label
@@ -106,6 +124,7 @@ struct UiSources
 	bool viewer_tracked = false;
 	ViewParams view;           //!< the frame's view parameters (reticle mapping)
 	uint32_t reticle_serial = 0;
+	UiFocus focus;
 };
 
 UiInputs

@@ -3,12 +3,23 @@
 /*!
  * @file
  * @brief  The camera, through the runtime: XR_DXR_stereo_camera enumerate ->
- *         calibration -> RECTIFIED NV12 stream over the sealed shared-memory
- *         ring -> per-stream wake pipe -> latest-wins acquire.
+ *         mode -> calibration -> NV12 stream over the sealed shared-memory
+ *         ring -> per-stream wake pipe -> latest-wins acquire, plus the
+ *         camera's controls and per-frame capture results.
  *
  * The app never opens a camera (CLAUDE.md rule 2). Everything here is the
- * extension's public API; frames arrive already rectified by the runtime, as a
- * side-by-side NV12 image (left lens left), BT.601 full range.
+ * extension's public API. Frames are a side-by-side NV12 image (left lens
+ * left), BT.601 full range, on one of two paths:
+ *
+ *  - RAW (spec v8 runtime, calibrated camera): the stream's mode is chosen
+ *    (camera_modes.h, 1920x1440 per eye on the tablet's rear pair), frames
+ *    come untouched from the plug-in with the RAW calibration of that mode,
+ *    and the app rectifies them on the GPU (stereo_rectify.h,
+ *    raw_pair_source.h). Each frame carries the rectification it needs.
+ *  - RECTIFIED (a v7 runtime, an uncalibrated / natively rectified camera, a
+ *    RAW calibration the app's rectifier rejects, or `debug.dxrcam.path
+ *    rectified`): the runtime's own rectified stream at its default size,
+ *    exactly as before v8 (nv12_pair_source.h).
  *
  * Threading: one worker thread owns the stream (every stream handle, the
  * mapping, the wake pipe): it opens, acquires, and handles the stream's events.
@@ -54,6 +65,22 @@ struct CpuStereoFrame
 	uint32_t calib_generation = 0;
 	uint64_t stream_generation = 0; //!< the stream it came from (CameraStats::stream_generation)
 	StereoTimestamps time;
+	CaptureResult result;   //!< spec v8; empty on v7
+	//! RAW frames: the rectification the app applies to exactly these pixels
+	//! (null for a frame that is already rectified).
+	std::shared_ptr<const Rectification> rect;
+};
+
+//! What the app wants the camera's controls to be (spec v8 §5.6). Fields
+//! without their flag are left as they are.
+struct ControlWish
+{
+	bool focus = false;
+	float focus_d = 0;   //!< MANUAL distance, dioptres (0 = infinity)
+	bool ev = false;
+	float ev_value = 0;
+	bool metering = false;
+	float mx = 0.5f, my = 0.5f; //!< normalised in the stream's LEFT eye
 };
 
 class CameraStream
@@ -122,6 +149,20 @@ public:
 	CameraStats
 	stats() const;
 
+	/*!
+	 * Update what the app wants of the camera's controls (any thread). The
+	 * worker sends the fields that changed, re-applies them after the camera
+	 * comes back from SUSPENDED (the runtime drops a client's controls while its
+	 * frames are withheld, spec §5.6), and stops sending while another app holds
+	 * them (XR_ERROR_STEREO_CAMERA_CONTROL_HELD_DXR) until @ref retry_controls,
+	 * a state change of the camera or a new stream.
+	 */
+	void
+	set_controls(const ControlWish &w);
+	//! The user acted (a tap, a mode change): try again even if they were held.
+	void
+	retry_controls();
+
 private:
 	struct PendingEvent
 	{
@@ -160,6 +201,10 @@ private:
 	query_calibration(uint64_t camera_id, RectifiedCalibration *out);
 	void
 	publish_card_locked();
+	bool
+	query_raw_calibration(uint64_t camera_id, const ModeDesc *mode, RawCalibration *out);
+	void
+	apply_controls(bool reapply_all);
 
 	XrInstance instance_ = XR_NULL_HANDLE;
 	XrSystemId system_ = XR_NULL_SYSTEM_ID;
@@ -174,6 +219,11 @@ private:
 	PFN_xrAcquireStereoCameraFrameDXR acquire_ = nullptr;
 	PFN_xrGetStereoCameraStreamStatsDXR stream_stats_ = nullptr;
 	PFN_xrVoidFunction time_to_timespec_ = nullptr; //!< xrConvertTimeToTimespecTimeKHR, optional
+	// Spec v8 (all or none).
+	bool v8_ = false;
+	PFN_xrEnumerateStereoCameraModesDXR modes_ = nullptr;
+	PFN_xrSetStereoCameraControlsDXR set_controls_ = nullptr;
+	PFN_xrReleaseStereoCameraControlsDXR release_controls_ = nullptr;
 
 	std::thread thread_;
 	std::atomic<bool> quit_{false};
@@ -194,6 +244,22 @@ private:
 	int section_fd_ = -1;
 	int wake_fd_ = -1;
 	uint32_t calib_generation_ = 0;
+	bool raw_ = false;          //!< this stream is RAW (the app rectifies)
+	ModeDesc mode_;
+	bool mode_chained_ = false;
+	std::shared_ptr<const Rectification> rect_;
+	int64_t start_ns_ = 0;      //!< the start call returned (first-frame latency)
+	int32_t cam_state_ = 0;     //!< last XrStereoCameraStateDXR seen
+	ControlWish sent_;          //!< what the camera has (valid per field)
+	bool sent_any_ = false;
+	bool controls_blocked_ = false; //!< held by another app: no retry until a reason
+	bool reapply_controls_ = false; //!< the camera came back AVAILABLE: send everything again
+	std::string last_control_log_;
+	XrResult last_calib_result_ = XR_SUCCESS;
+	std::string last_mode_list_;
+	double ring_copy_sum_ms_ = 0;
+	uint32_t ring_copy_n_ = 0;
+	bool summary_logged_ = false;
 	std::vector<std::unique_ptr<PoolEntry>> pool_;
 	std::string last_camera_list_;
 	std::string last_start_failure_;
@@ -206,6 +272,9 @@ private:
 	std::shared_ptr<const CpuStereoFrame> latest_;
 	CameraStats stats_;
 	std::string last_logged_;
+	ControlWish wish_;          //!< what the app wants (set_controls)
+	uint64_t wish_seq_ = 0, wish_applied_seq_ = 0;
+	bool retry_controls_ = false;
 };
 
 } // namespace dxrcam

@@ -24,6 +24,9 @@ struct HostUiState
 	float depth_plane_m = 0; //!< the held plane's distance (0 = unknown)
 	bool depth_guide = true;
 	bool keep_originals = false;
+	float ev = 0;            //!< exposure compensation the user set
+	bool focus_dragging = false;
+	float focus_drag_m = 0;  //!< the slider's value while dragging (before the lens reports it)
 };
 
 //! The UI's picture rect as fractions of the canvas (x, y, w, h).

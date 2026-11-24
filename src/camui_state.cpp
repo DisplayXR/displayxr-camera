@@ -7,6 +7,8 @@
 
 #include "camui_state.h"
 
+#include <algorithm>
+
 namespace dxrcam {
 
 camui::State
@@ -60,10 +62,28 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.hint_visible = false;
 
 	s.pro.open = host.pro_open;
-	s.pro.focus_mode = camui::FocusMode::Linked;
+	switch (in.focus_mode) {
+	case FocusMode::Linked: s.pro.focus_mode = camui::FocusMode::Linked; break;
+	case FocusMode::Lock: s.pro.focus_mode = camui::FocusMode::Lock; break;
+	case FocusMode::Manual: s.pro.focus_mode = camui::FocusMode::Manual; break;
+	}
+	if (host.focus_dragging) {
+		s.pro.focus_m = host.focus_drag_m;
+	} else if (in.has_focus_distance) {
+		s.pro.focus_m = in.focus_m;
+	}
 	s.pro.depth_plane = host.depth_plane;
 	s.pro.depth_plane_m = host.depth_plane_m;
-	s.pro.ev = 0;
+	if (in.has_ev) {
+		s.pro.ev_min = in.ev_min;
+		s.pro.ev_max = in.ev_max;
+	}
+	s.pro.ev = std::min(s.pro.ev_max, std::max(s.pro.ev_min, host.ev));
+	// The approved Pro mock-up puts the camera's exposure in the third chip
+	// ("1/120 s · ISO 160") while the panel is open.
+	if (host.pro_open && !in.exposure_text.empty()) {
+		s.capture_text = in.exposure_text;
+	}
 	s.pro.grid = host.grid;
 	s.pro.keep_originals = host.keep_originals;
 	s.pro.depth_guide = host.depth_guide;

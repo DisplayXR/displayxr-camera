@@ -10,12 +10,15 @@
 //   - XR_DXR_stereo_camera on the same instance delivers the rectified pair
 //     (src/camera_stream.*). The app never opens a camera.
 //
-// Per frame: the newest pair is uploaded (src/nv12_pair_source.*), both eyes are
-// drawn into their tiles of the swapchain with the frame turned upright, filled
-// and centre-cropped, mirrored for a selfie, and shifted by the filtered
-// convergence (src/view_math.*, src/preview_renderer.*). A worker thread
-// measures convergence ten times a second (src/convergence.*, around the
-// runtime's own rule in third_party/dxr_autoconv).
+// Per frame: the newest pair is made sampleable — on a spec v8 runtime the RAW
+// pair is uploaded and rectified on the GPU by the app (src/raw_pair_source.*,
+// src/stereo_rectify.*), else the runtime's rectified pair is uploaded
+// (src/nv12_pair_source.*) — and both eyes are drawn into their tiles of the
+// swapchain with the frame turned upright, filled and centre-cropped, mirrored
+// for a selfie, and shifted by the filtered convergence (src/view_math.*,
+// src/preview_renderer.*). A worker thread measures convergence ten times a
+// second (src/convergence.*, around the runtime's own rule in
+// third_party/dxr_autoconv) and drives the lens from it (src/focus_controller.*).
 //
 // Skeleton adapted from displayxr-runtime test_apps/handle/cube_handle_vk_android
 // and displayxr-demo-mediaplayer/android (read, re-typed).
@@ -43,10 +46,13 @@
 #include "camui_overlay.h"
 #include "camui_state.h"
 #include "debug_hud.h"
+#include "depth_math.h"
+#include "focus_controller.h"
 #include "host_intents.h"
 #include "log.h"
 #include "nv12_pair_source.h"
 #include "preview_renderer.h"
+#include "raw_pair_source.h"
 #include "ui_inputs.h"
 #include "view_math.h"
 
@@ -175,8 +181,20 @@ struct Run
 
 	PreviewRenderer g_renderer;
 	CameraStream *g_camera = new CameraStream(); //!< heap: leaked on purpose if its worker must be detached (tear_down)
-	Nv12PairSource g_source;
+	Nv12PairSource g_source;     //!< the runtime's rectified frames (v7 runtime, fallback)
+	RawPairSource g_raw_source;  //!< RAW frames, rectified by the app on the GPU (spec v8)
+	AutoPairSource g_pairs;      //!< whichever the newest frame needs
 	Convergence g_conv;
+	// Focus (src/focus_controller.h): stepped by the convergence worker, set by
+	// the UI's intents on the render thread.
+	std::mutex g_focus_mutex;
+	FocusController g_focus;     //!< g_focus_mutex
+	ControlWish g_wish;          //!< g_focus_mutex: what the camera's controls should be
+	uint64_t focus_generation = 0;
+	uint64_t focus_sharp_index = 0;
+	int64_t focus_log_t = 0;
+	std::string focus_prop_seen;
+	int64_t ev_sent_t = 0;
 	CamuiOverlay g_cam_ui; //!< the camera UI (src/ui), drawn into both eyes at zero disparity
 	HostUiState g_host_ui; //!< render thread: the UI choices the host keeps (pro panel, grid, depth plane)
 	#ifdef DXRCAM_DEBUG_HUD
@@ -224,6 +242,7 @@ struct Run
 	bool comfort_logged = false;
 	uint64_t dump_frame = 0;
 	int64_t fps_t0 = 0;
+	int64_t prof_wait = 0, prof_fence = 0, prof_prepare = 0, prof_submit = 0, prof_end = 0; //!< ns, per 2 s
 	uint32_t fps_frames = 0;
 	int64_t facing_prop_checked = 0;
 	std::string facing_prop_seen;
@@ -627,7 +646,7 @@ struct Run
 		uint32_t cost_n = 0;
 		while (!g_conv_quit) {
 			const int64_t t0 = mono_ns();
-			LumaPair l = g_source.latest_luma();
+			LumaPair l = g_pairs.latest_luma();
 			if (l.left != nullptr && l.stream_generation != gen) {
 				// The first frame of a new stream (another camera, a reopen): the
 				// rule starts over on THIS camera's pictures, never the last one's.
@@ -647,12 +666,158 @@ struct Run
 					cost_n = 0;
 				}
 			}
+			focus_step();
 			const int64_t spent = mono_ns() - t0;
 			const int64_t period = 100000000LL;
 			if (spent < period) {
 				usleep((useconds_t)((period - spent) / 1000));
 			}
 		}
+	}
+
+	// ============================================================================
+	// Focus: the stereo autofocus, ten steps a second on the convergence worker.
+	// ============================================================================
+
+	static LensState
+	lens_state_of(uint32_t s)
+	{
+		switch (s) {
+		case 1: return LensState::Searching;
+		case 2: return LensState::Locked;
+		case 3: return LensState::Fixed;
+		case 4: return LensState::Failed;
+		default: return LensState::Unknown;
+		}
+	}
+
+	void
+	focus_step()
+	{
+		const CameraStats cs = g_camera->stats();
+		const double t = (double)mono_ns() / 1e9;
+		std::lock_guard<std::mutex> lk(g_focus_mutex);
+		if (cs.stream_generation != focus_generation) {
+			// A new stream: the lens is at the camera's default; caps may differ.
+			focus_generation = cs.stream_generation;
+			FocusCaps fc;
+			fc.can_focus = cs.caps.can_focus();
+			fc.nearest_d = cs.caps.nearest_d;
+			fc.default_d = cs.caps.default_d;
+			g_focus.set_caps(fc);
+			g_focus.reset(t);
+			g_wish.focus = false; // the lens starts at the camera's default
+			g_wish.metering = false;
+			g_camera->set_controls(g_wish); // exposure compensation carries over
+			focus_sharp_index = 0;
+			LOGW("focus: %s camera: %s (nearest %.2f D, default %.3f D, calibration %u, controls 0x%llx, EV %s)",
+			     cs.streaming_facing == Facing::Front ? "front" : "rear",
+			     fc.can_focus ? "the app drives the lens (Linked / Lock / Manual)" : "fixed focus or no controls",
+			     fc.nearest_d, fc.default_d, cs.caps.focus_calibration, (unsigned long long)cs.caps.controls,
+			     cs.caps.has_ev() ? "yes" : "no");
+		}
+		if (!cs.caps.can_focus() || !cs.streaming) {
+			if (g_conv.manual()) {
+				g_conv.set_manual(false);
+			}
+			return;
+		}
+		FocusParams fp = g_focus.params();
+		const bool refine = sysprop("debug.dxrcam.focus_refine") != "0"; // the switch, if it misbehaves
+		if (fp.refine != refine) {
+			fp.refine = refine;
+			g_focus.set_params(fp);
+			LOGW("focus: contrast refinement %s", refine ? "on" : "OFF (debug.dxrcam.focus_refine=0)");
+		}
+
+		FocusInput in;
+		in.t = t;
+		const ConvStatus st = g_conv.status();
+		const bool conv_valid = g_conv_valid.load();
+		const float c = g_applied_conv.load();
+		// The subject: the tracked tap block's own disparity, else the filtered
+		// convergence (the screen plane) while the rule has a confident estimate.
+		float subject_disp = 0;
+		if (st.mode == ConvMode::Tap) {
+			subject_disp = st.screen_d;
+			in.have_subject = true;
+		} else if (st.mode == ConvMode::Auto && st.measured && conv_valid && !g_conv.manual()) {
+			subject_disp = c;
+			in.have_subject = true;
+		}
+		in.subject_d = dioptres_from_disparity(std::max(0.0f, subject_disp), cs.calib);
+		in.have_lens = cs.result.has_focus_distance;
+		in.lens_d = cs.result.focus_d;
+		in.lens_state = cs.result.has_focus_state ? lens_state_of(cs.result.focus_state) : LensState::Unknown;
+
+		// Sharpness: gradient energy on the frame's luma (RAW on the RAW path) of
+		// both eyes, a window around the subject (eye width / 8 square), once per frame.
+		auto f = g_camera->latest();
+		if (f && f->time.frame_index != focus_sharp_index && f->width >= 32) {
+			focus_sharp_index = f->time.frame_index;
+			const uint32_t ew = f->width / 2, eh = f->height;
+			const float u = st.mode != ConvMode::Auto ? st.tap_u : 0.5f;
+			const float v = st.mode != ConvMode::Auto ? st.tap_v : 0.5f;
+			const SubjectPoints sp =
+			    subject_points(u, v, g_upright_rot.load(), std::max(0.0f, subject_disp), ew, eh, f->rect.get());
+			if (sp.valid) {
+				const int half = (int)(ew / 16);
+				float e = 0;
+				for (uint32_t k = 0; k < 2; k++) {
+					const int x0 = (int)sp.x[k] - half + (int)(k * ew), y0 = (int)sp.y[k] - half;
+					// Clip to the eye's own half.
+					const int xa = std::max(x0, (int)(k * ew));
+					const int xb = std::min(x0 + 2 * half, (int)((k + 1) * ew) - 1);
+					e += gradient_energy(f->data.data(), f->y_pitch, f->width, f->height, xa, y0, xb - xa, 2 * half);
+				}
+				in.have_sharp = true;
+				in.sharp = e;
+				in.sharp_capture_t = f->time.left_ns > 0 ? (double)f->time.left_ns / 1e9 : t;
+			}
+		}
+		const FocusRequest r = g_focus.step(in);
+		if (r.send) {
+			g_wish.focus = true;
+			g_wish.focus_d = r.dioptres;
+			g_camera->set_controls(g_wish);
+		}
+		// Manual: the screen plane follows the focus distance.
+		if (g_focus.mode() == FocusMode::Manual) {
+			g_conv.set_manual(true, disparity_from_dioptres(g_focus.manual_d(), cs.calib));
+		} else if (g_conv.manual()) {
+			g_conv.set_manual(false);
+		}
+		const int64_t now = mono_ns();
+		if (now - focus_log_t > 2000000000LL) {
+			focus_log_t = now;
+			const FocusStatus fs = g_focus.status();
+			LOGI("focus: mode %u %s, subject %s%.3f D, commanded %.3f D, lens %.3f D (state %u), offset %+.3f D, "
+			     "requests %u, sweeps %u kept %u aborted %u, sharp %.1f, controls %u; exposure %.2f ms ISO %u",
+			     (unsigned)fs.mode, focus_phase_name(fs.phase), in.have_subject ? "" : "none ", in.subject_d,
+			     fs.commanded_d, in.lens_d, (unsigned)in.lens_state, fs.offset_d, fs.requests, fs.sweeps,
+			     fs.sweeps_kept, fs.sweeps_aborted, in.sharp, (unsigned)cs.controls, cs.result.exposure_ns / 1e6,
+			     cs.result.iso);
+		}
+	}
+
+	//! The UI's focus state (render thread).
+	UiFocus
+	ui_focus(const CameraStats &cs)
+	{
+		UiFocus u;
+		u.camera_focuses = cs.caps.can_focus();
+		u.held_elsewhere = cs.controls == ControlState::Held;
+		std::lock_guard<std::mutex> lk(g_focus_mutex);
+		u.mode = g_focus.mode();
+		const FocusStatus fs = g_focus.status();
+		if (cs.result.has_focus_distance) {
+			u.has_distance = true;
+			u.distance_m = metres_from_dioptres(cs.result.focus_d);
+		} else if (fs.have_commanded || cs.caps.default_d >= 0) {
+			u.has_distance = true;
+			u.distance_m = metres_from_dioptres(g_focus.target_d());
+		}
+		return u;
 	}
 
 	// ============================================================================
@@ -798,8 +963,13 @@ struct Run
 		unlink(trig.c_str());
 		*dump_now = true;
 		*path = g_files_dir + "/viewfinder_dump.png";
-		// The source pair as delivered (luma), for comparison with the composed tiles.
-		LumaPair l = g_source.latest_luma();
+		// RAW path: the whole rectified pair + the raw luma it came from.
+		if (g_pairs.using_raw()) {
+			g_raw_source.request_dump(g_files_dir);
+		}
+		// The source pair's luma (the runtime's rectified frame, or the RAW
+		// path's small read-back), for comparison with the composed tiles.
+		LumaPair l = g_pairs.latest_luma();
 		if (l.left != nullptr) {
 			std::vector<uint8_t> y((size_t)l.eye_w * 2 * l.eye_h);
 			for (uint32_t row = 0; row < l.eye_h; row++) {
@@ -885,6 +1055,7 @@ struct Run
 			g_conv.tap(c.tap_u, c.tap_v);
 			g_reticle_serial++;
 		}
+		apply_focus_commands(c);
 		if (c.automatic) {
 			g_conv.automatic();
 		}
@@ -902,6 +1073,54 @@ struct Run
 		}
 	}
 
+	//! The UI's focus / exposure commands -> the focus controller and the camera.
+	void
+	apply_focus_commands(const HostCommands &c)
+	{
+		const double t = (double)mono_ns() / 1e9;
+		const CameraStats cs = g_camera->stats();
+		std::lock_guard<std::mutex> lk(g_focus_mutex);
+		bool push = false;
+		if (c.focus_mode >= 0) {
+			g_focus.set_mode((FocusMode)c.focus_mode, t);
+			g_camera->retry_controls(); // the user acted: try again if they were held
+		}
+		if (c.focus_distance) {
+			g_focus.set_manual(dioptres_from_metres(c.focus_m), t, c.focus_final);
+		}
+		if (c.exposure && cs.caps.has_ev()) {
+			// A drag sends at most four values a second (the worker coalesces too).
+			const int64_t now = mono_ns();
+			g_wish.ev = true;
+			g_wish.ev_value = c.ev;
+			if (now - ev_sent_t > 250000000LL) {
+				ev_sent_t = now;
+				push = true;
+			}
+		}
+		if (c.focus_on_tap) {
+			g_focus.tap(t);
+			g_camera->retry_controls();
+			if (cs.caps.has_metering()) {
+				// The metering point: the tapped subject in the stream's LEFT eye.
+				auto f = g_camera->latest();
+				const uint32_t ew = f ? f->width / 2 : 0, eh = f ? f->height : 0;
+				const SubjectPoints sp = subject_points(c.tap_u, c.tap_v, g_upright_rot.load(),
+				                                        std::max(0.0f, g_applied_conv.load()), ew, eh,
+				                                        f ? f->rect.get() : nullptr);
+				if (sp.valid && ew > 0) {
+					g_wish.metering = true;
+					g_wish.mx = std::min(1.0f, std::max(0.0f, (sp.x[0] + 0.5f) / (float)ew));
+					g_wish.my = std::min(1.0f, std::max(0.0f, (sp.y[0] + 0.5f) / (float)eh));
+					push = true;
+				}
+			}
+		}
+		if (push) {
+			g_camera->set_controls(g_wish);
+		}
+	}
+
 	void
 	render_frame()
 	{
@@ -909,7 +1128,9 @@ struct Run
 
 		XrFrameState fs = {XR_TYPE_FRAME_STATE};
 		XrFrameWaitInfo wi = {XR_TYPE_FRAME_WAIT_INFO};
+		const int64_t tw0 = mono_ns();
 		XrResult fr = xrWaitFrame(g_session, &wi, &fs);
+		prof_wait += mono_ns() - tw0;
 		if (XR_SUCCEEDED(fr)) {
 			XrFrameBeginInfo bi = {XR_TYPE_FRAME_BEGIN_INFO};
 			fr = xrBeginFrame(g_session, &bi);
@@ -992,11 +1213,15 @@ struct Run
 				uint32_t slot = 0;
 				bool have_pair = false;
 				if (XR_SUCCEEDED(r)) {
+					const int64_t tb0 = mono_ns();
 					slot = g_renderer.begin_frame(&cmd);
-					have_pair = g_source.prepare(cmd, slot, &pair);
+					const int64_t tb1 = mono_ns();
+					have_pair = g_pairs.prepare(cmd, slot, &pair);
+					prof_fence += tb1 - tb0;
+					prof_prepare += mono_ns() - tb1;
 				}
-				vp.eye_w = have_pair ? pair.eye_w : cs.camera.eye_w;
-				vp.eye_h = have_pair ? pair.eye_h : cs.camera.eye_h;
+				vp.eye_w = have_pair ? pair.eye_w : (cs.mode.w ? cs.mode.w : cs.camera.eye_w);
+				vp.eye_h = have_pair ? pair.eye_h : (cs.mode.w ? cs.mode.h : cs.camera.eye_h);
 				vp.rotation_cw = upright_rotation(cs.camera.orientation_deg, (uint32_t)g_rotation.load(), facing,
 				                                  g_natural_portrait.load());
 				vp.canvas_aspect = (wr.w > 0 && wr.h > 0) ? (float)wr.w / (float)wr.h
@@ -1032,6 +1257,7 @@ struct Run
 					src.viewer_tracked = g_viewer_tracked.load();
 					src.view = vp;
 					src.reticle_serial = g_reticle_serial.load();
+					src.focus = ui_focus(cs);
 					UiInputs ui = build_ui_inputs(src);
 					run_ui(ui, tl, wr);
 					std::lock_guard<std::mutex> lk(g_ui_mutex);
@@ -1049,8 +1275,10 @@ struct Run
 				maybe_dump(&dump, &dump_path);
 
 				if (XR_SUCCEEDED(r)) {
+					const int64_t ts0 = mono_ns();
 					g_renderer.render_and_submit(cmd, slot, g_atlas.images[idx].image, g_atlas.w, g_atlas.h, tl,
 					                             have_pair ? &pair : nullptr, mapping, dump ? dump_path.c_str() : nullptr);
+					prof_submit += mono_ns() - ts0;
 					XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
 					r = xrReleaseSwapchainImage(g_atlas.sc, &ri);
 				}
@@ -1081,9 +1309,11 @@ struct Run
 		ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
 		ei.layerCount = rendered ? 1 : 0;
 		ei.layers = rendered ? layers : nullptr;
+		const int64_t te0 = mono_ns();
 		if (XR_SUCCEEDED(xrEndFrame(g_session, &ei))) {
 			g_frames_presented++;
 		}
+		prof_end += mono_ns() - te0;
 
 		// Render rate, and one INFO line every two seconds for measurements.
 		int64_t &t0 = fps_t0;
@@ -1097,10 +1327,14 @@ struct Run
 			g_render_fps = frames / ((now - t0) / 1e9f);
 			const CameraStats cs = g_camera->stats();
 			const ConvStatus s = g_conv.status();
+			const double fn = frames > 0 ? frames * 1e6 : 1;
 			LOGI("viewfinder: render %.1f fps, camera %.1f fps (%s), conv %.4f (target %.4f, mode %u), near %.4f far "
-			     "%.4f, rot %u",
+			     "%.4f, rot %u; per frame ms: xrWaitFrame %.2f, fence %.2f, source %.2f, record+submit %.2f, "
+			     "xrEndFrame %.2f",
 			     g_render_fps.load(), cs.fps, cs.status.c_str(), g_applied_conv.load(), s.target, (unsigned)s.mode,
-			     s.near_d, s.far_d, g_upright_rot.load());
+			     s.near_d, s.far_d, g_upright_rot.load(), prof_wait / fn, prof_fence / fn, prof_prepare / fn,
+			     prof_submit / fn, prof_end / fn);
+			prof_wait = prof_fence = prof_prepare = prof_submit = prof_end = 0;
 			t0 = now;
 			frames = 0;
 		}
@@ -1116,6 +1350,27 @@ struct Run
 				if (f == "front" || f == "rear") {
 					g_conv.hold(false);
 					g_camera->set_wanted(f == "front" ? Facing::Front : Facing::Rear);
+				}
+			}
+			// Debug: `setprop debug.dxrcam.focus manual:2.0|linked|lock` sets the
+			// focus mode ONCE per change (device checks without a lit scene).
+			const std::string fo = sysprop("debug.dxrcam.focus");
+			if (fo != focus_prop_seen) {
+				focus_prop_seen = fo;
+				HostCommands hc;
+				if (fo.compare(0, 7, "manual:") == 0) {
+					hc.focus_mode = (int)FocusMode::Manual;
+					hc.focus_distance = true;
+					hc.focus_m = metres_from_dioptres((float)std::atof(fo.c_str() + 7));
+					hc.focus_final = true;
+				} else if (fo == "linked") {
+					hc.focus_mode = (int)FocusMode::Linked;
+				} else if (fo == "lock") {
+					hc.focus_mode = (int)FocusMode::Lock;
+				}
+				if (hc.focus_mode >= 0) {
+					LOGW("debug: focus %s", fo.c_str());
+					apply_focus_commands(hc);
 				}
 			}
 		}
@@ -1158,6 +1413,10 @@ struct Run
 			camera_detached = false;
 		}
 		g_source.init(g_vk, g_camera, kFramesInFlight);
+		if (!g_raw_source.init(g_vk, g_camera, kFramesInFlight)) {
+			LOGW("source: the RAW path's GPU pass could not be created: frames needing it are not shown");
+		}
+		g_pairs.init(g_camera, &g_source, &g_raw_source);
 		g_camera->set_connection_gate(&g_gate);
 		g_camera->set_frame_counter(&g_frames_presented);
 		// Without the extension the camera reports "no 3D camera source" (a card
@@ -1197,6 +1456,7 @@ struct Run
 		g_hud.destroy();
 	#endif
 		g_source.destroy();
+		g_raw_source.destroy();
 		g_renderer.destroy();
 		if (g_atlas.sc != XR_NULL_HANDLE) {
 			xrDestroySwapchain(g_atlas.sc);

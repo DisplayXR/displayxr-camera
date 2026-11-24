@@ -649,6 +649,72 @@ shader_reference_map(const RectifyUniforms &u, uint32_t eye, float ru, float rv,
 	return true;
 }
 
+bool
+build_luma_remap(const Rectification &r, uint32_t out_eye_w, LumaRemap *out)
+{
+	*out = LumaRemap();
+	if (!r.valid || out_eye_w < 2 || r.width < 2 || 2 * r.width > 32767 || r.height > 32767) {
+		return false;
+	}
+	const uint32_t w = std::min(out_eye_w, r.width);
+	const uint32_t h = std::max(2u, (uint32_t)((uint64_t)r.height * w / r.width));
+	out->eye_w = w;
+	out->eye_h = h;
+	out->raw_w = r.width;
+	out->raw_h = r.height;
+	out->generation = r.generation;
+	out->taps.resize((size_t)2 * w * h);
+	const double sx = (double)r.width / w, sy = (double)r.height / h;
+	for (uint32_t j = 0; j < h; j++) {
+		for (uint32_t e = 0; e < 2; e++) {
+			for (uint32_t i = 0; i < w; i++) {
+				LumaRemap::Tap &t = out->taps[(size_t)j * 2 * w + e * w + i];
+				double x, y;
+				// The full-resolution rectified pixel centre this sample stands for.
+				const double u = (i + 0.5) * sx - 0.5, v = (j + 0.5) * sy - 0.5;
+				if (!rect_to_raw(r, e, u, v, &x, &y) || !(x >= 0 && y >= 0 && x <= r.width - 1.0 && y <= r.height - 1.0)) {
+					t.x = -1;
+					t.y = 0;
+					t.fx = t.fy = 0;
+					continue;
+				}
+				int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
+				int fx = (int)std::lround((x - x0) * 256.0), fy = (int)std::lround((y - y0) * 256.0);
+				if (fx == 256) {
+					x0++, fx = 0;
+				}
+				if (fy == 256) {
+					y0++, fy = 0;
+				}
+				x0 = std::min(x0, (int)r.width - 2);
+				y0 = std::min(y0, (int)r.height - 2);
+				t.x = (int16_t)(x0 + (int)(e * r.width));
+				t.y = (int16_t)y0;
+				t.fx = (uint8_t)fx;
+				t.fy = (uint8_t)fy;
+			}
+		}
+	}
+	return true;
+}
+
+void
+apply_luma_remap(const LumaRemap &m, const uint8_t *raw, uint32_t pitch, uint8_t *out)
+{
+	const size_t n = m.taps.size();
+	for (size_t k = 0; k < n; k++) {
+		const LumaRemap::Tap &t = m.taps[k];
+		if (t.x < 0) {
+			out[k] = 0;
+			continue;
+		}
+		const uint8_t *p = raw + (size_t)t.y * pitch + t.x;
+		const uint32_t a = p[0] * (256 - t.fx) + p[1] * t.fx;
+		const uint32_t b = p[pitch] * (256 - t.fx) + p[pitch + 1] * t.fx;
+		out[k] = (uint8_t)((a * (256 - t.fy) + b * t.fy + 32768) >> 16);
+	}
+}
+
 std::string
 describe(const Rectification &r)
 {

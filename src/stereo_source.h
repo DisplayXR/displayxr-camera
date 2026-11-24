@@ -6,17 +6,23 @@
  *         uses it (preview, convergence, later capture).
  *
  * What crosses it: "a rectified, unconverged stereo pair as two sampled images
- * + its rectified calibration + timestamps". Today the only source is the
- * runtime's RECTIFIED NV12 shared-memory stream (camera_stream.h +
- * nv12_pair_source.h). The planned replacement — RAW frames + calibration over
- * AHardwareBuffer with an in-app GPU rectification pass — implements the same
- * two calls and nothing downstream changes:
+ * + its rectified calibration + timestamps". Two sources implement it:
  *
- *  - prepare(): record whatever makes the newest pair sampleable (an upload
- *    today; an import + a rectify pass later) and describe it as two sampled
+ *  - Nv12PairSource (nv12_pair_source.h): the runtime's RECTIFIED NV12 stream
+ *    (a v7 runtime, or the fallback), uploaded as is;
+ *  - RawPairSource (raw_pair_source.h, spec v8): RAW frames + the RAW
+ *    calibration, rectified by the app in one GPU pass (stereo_rectify.h,
+ *    shaders/rectify.frag) into an RGBA intermediate pair at stream size.
+ *
+ * AutoPairSource picks per frame. The two calls:
+ *
+ *  - prepare(): record whatever makes the newest pair sampleable (an upload,
+ *    plus the rectify pass on the RAW path) and describe it as two sampled
  *    images;
- *  - latest_luma(): the newest pair's luma for the convergence measurement
- *    (the CPU plane today; a small GPU-downsampled readback later).
+ *  - latest_luma(): the newest pair's rectified luma for the convergence
+ *    measurement (the CPU plane of a rectified frame; on the RAW path a small
+ *    pair remapped on the CPU from the RAW Y plane through the same
+ *    rectification: a GPU read-back measured far too slow on the tablet).
  *
  * Geometry of the pair: rows aligned, parallel (a point at infinity has the
  * same x in both eyes), left lens = eye 0 as the camera reports it, NOT yet

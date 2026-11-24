@@ -146,6 +146,8 @@ FocusController::reset(double t)
 {
 	(void)t;
 	const FocusMode m = st_.mode;
+	const bool had = st_.have_commanded;
+	const float held_d = st_.commanded_d;
 	st_ = FocusStatus();
 	st_.mode = m;
 	have_wish_ = false;
@@ -158,6 +160,13 @@ FocusController::reset(double t)
 	tap_pending_ = false;
 	npts_ = 0;
 	changed_while_rec_ = false;
+	// The user's own distance survives a new stream (a flip back, a resume):
+	// Manual goes back to the slider's value, Lock to the distance it held.
+	if (m == FocusMode::Manual) {
+		want(manual_d_, true);
+	} else if (m == FocusMode::Lock && had) {
+		want(held_d, true);
+	}
 }
 
 void

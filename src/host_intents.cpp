@@ -7,6 +7,9 @@
 
 #include "host_intents.h"
 
+#include "focus_controller.h"
+
+#include <cmath>
 #include <cstdio>
 
 namespace dxrcam {
@@ -38,6 +41,7 @@ apply_intents(const std::vector<camui::Intent> &intents,
 			}
 			canvas_to_upright_left(view, cx, cy, &c.tap_u, &c.tap_v);
 			c.converge_on_tap = true;
+			c.focus_on_tap = true; // a tap sets both: the plane and the focus on the subject
 			c.automatic = false;
 			std::snprintf(b, sizeof(b), "ui: tap picture %.3f,%.3f (canvas %.3f,%.3f) -> left eye %.3f,%.3f", it.x,
 			              it.y, cx, cy, c.tap_u, c.tap_v);
@@ -90,6 +94,40 @@ apply_intents(const std::vector<camui::Intent> &intents,
 			c.log.push_back(hold ? "ui: depth plane HOLD" : "ui: depth plane follow subject");
 			break;
 		}
+		case camui::IntentKind::SetFocusMode: {
+			const int m = (int)it.value;
+			const FocusMode fm = m == (int)camui::FocusMode::Lock     ? FocusMode::Lock
+			                     : m == (int)camui::FocusMode::Manual ? FocusMode::Manual
+			                                                          : FocusMode::Linked;
+			c.focus_mode = (int)fm;
+			host->focus_dragging = false;
+			c.log.push_back(fm == FocusMode::Linked ? "ui: focus linked to the depth plane"
+			                : fm == FocusMode::Lock ? "ui: focus lock"
+			                                        : "ui: focus manual");
+			break;
+		}
+		case camui::IntentKind::SetFocusDistance:
+			c.focus_distance = true;
+			c.focus_m = it.value;
+			c.focus_final = it.phase == camui::Phase::End || it.phase == camui::Phase::Cancel ||
+			                it.phase == camui::Phase::None;
+			host->focus_dragging = !c.focus_final;
+			host->focus_drag_m = it.value;
+			if (c.focus_final) {
+				std::snprintf(b, sizeof(b), "ui: manual focus %.3f m%s", it.value,
+				              it.phase == camui::Phase::Cancel ? " (drag cancelled)" : "");
+				c.log.push_back(b);
+			}
+			break;
+		case camui::IntentKind::SetExposure:
+			c.exposure = true;
+			c.ev = it.value;
+			host->ev = it.value;
+			if (it.phase == camui::Phase::End || it.phase == camui::Phase::Cancel || it.phase == camui::Phase::None) {
+				std::snprintf(b, sizeof(b), "ui: exposure %+.2f EV", it.value);
+				c.log.push_back(b);
+			}
+			break;
 		case camui::IntentKind::SetMode:
 			host->mode = it.value > 0.5f ? camui::Mode::Video : camui::Mode::Photo;
 			c.log.push_back(host->mode == camui::Mode::Video ? "ui: mode video (capture is the next stage)"

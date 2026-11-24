@@ -29,6 +29,13 @@ struct HostCommands
 	bool card_action = false;    //!< the camera card's button (CameraStream::card_action decides what)
 	int hold = -1;               //!< 1 = hold the depth plane, 0 = follow, -1 = unchanged
 	bool clear_hold = false;     //!< the camera changes: a held plane is in the other camera's units
+	int focus_mode = -1;         //!< (int)FocusMode to switch to, -1 = unchanged
+	bool focus_distance = false; //!< the manual focus slider moved
+	float focus_m = 0;           //!< ... to this (metres, INFINITY at the end)
+	bool focus_final = false;    //!< ... and the drag ended (or was cancelled back to focus_m)
+	bool exposure = false;       //!< the EV slider moved
+	float ev = 0;
+	bool focus_on_tap = false;   //!< a picture tap also focuses (and meters) there: tap_u, tap_v
 	std::vector<std::string> log; //!< one line per intent (WARN: user actions are rare)
 };
 
