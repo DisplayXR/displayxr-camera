@@ -120,6 +120,11 @@ public:
 	on_camera_state(int32_t state);
 	void
 	on_stream_ended(EndReason r, double now);
+	//! The stream ended (acquire said STREAM_ENDED) but its ENDED event, which
+	//! carries the reason, has not arrived yet: hold off reopening for a while
+	//! (the user's Stop must not be undone by a fast retry).
+	void
+	on_stream_ended_reason_pending(double now);
 	//! The stream was closed (for any reason).
 	void
 	on_closed(double now);
@@ -147,6 +152,13 @@ public:
 	}
 	CameraPhase
 	phase() const;
+	//! A start succeeded in this run: the runtime has this app's consent, so a
+	//! start will not raise the dialog (until a refusal says otherwise).
+	bool
+	consent_known() const
+	{
+		return consent_known_;
+	}
 	CameraCard
 	card() const;
 	//! Seconds until the next automatic retry (< 0: none scheduled).
@@ -188,6 +200,7 @@ private:
 	double last_close_ = -1e9;
 	uint32_t failures_ = 0;
 	uint64_t generation_ = 0;
+	bool consent_known_ = false;
 };
 
 } // namespace dxrcam

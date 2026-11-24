@@ -153,7 +153,7 @@ private:
 	void
 	handle_events(double now);
 	bool
-	blocking_call_begin();
+	blocking_call_begin(bool show_card_first);
 	void
 	blocking_call_end();
 	bool
@@ -185,6 +185,7 @@ private:
 
 	// Stream state: the worker thread only.
 	XrStereoCameraStreamDXR stream_ = XR_NULL_HANDLE;
+	XrStereoCameraStreamDXR ended_stream_ = XR_NULL_HANDLE; //!< closed on STREAM_ENDED, its reason not yet known
 	uint64_t camera_id_ = 0;
 	void *map_ = nullptr;
 	uint64_t map_size_ = 0;

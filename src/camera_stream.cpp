@@ -311,14 +311,17 @@ CameraStream::wait_ms(int ms)
 }
 
 bool
-CameraStream::blocking_call_begin()
+CameraStream::blocking_call_begin(bool show_card_first)
 {
-	// Let the render loop present the "Waiting for camera permission" card
-	// first (two frames, at most 150 ms): nothing can be drawn once the gate
-	// is taken (connection_gate.h).
-	if (frame_counter_ != nullptr) {
+	// Before the call that may raise the consent dialog, let the render loop
+	// present the "Waiting for camera permission" card: nothing can be drawn
+	// once the gate is taken (connection_gate.h). Measured on the tablet: 2
+	// frames (~100 ms) left the screen black under the dialog; the card fades
+	// in over 160 ms and the compositor adds its own latency, so wait for 24
+	// presented frames (~0.4 s at 60 Hz), at most 0.6 s.
+	if (show_card_first && frame_counter_ != nullptr) {
 		const uint64_t f0 = frame_counter_->load();
-		for (int i = 0; i < 15 && frame_counter_->load() < f0 + 2 && !quit_; i++) {
+		for (int i = 0; i < 60 && frame_counter_->load() < f0 + 24 && !quit_; i++) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
 	}
@@ -341,7 +344,7 @@ CameraStream::query_calibration(uint64_t camera_id, RectifiedCalibration *rc)
 {
 	XrStereoCameraCalibrationDXR cal = {XR_TYPE_STEREO_CAMERA_CALIBRATION_DXR};
 	cal.output = XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
-	blocking_call_begin(); // a consent point too (§7.1)
+	blocking_call_begin(false); // a consent point too (§7.1), decided by the start before it
 	const XrResult r = calib_(instance_, camera_id, &cal);
 	blocking_call_end();
 	if (XR_FAILED(r)) {
@@ -455,7 +458,12 @@ CameraStream::open_stream(Facing want, double now)
 	const int64_t t0 = mono_ns();
 	// May block for the consent dialog: the render thread stays off the shared
 	// connection meanwhile (connection_gate.h).
-	blocking_call_begin();
+	bool consent_known;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		consent_known = ctl_.consent_known();
+	}
+	blocking_call_begin(!consent_known); // show the waiting card first only when a dialog may come
 	r = start_(stream);
 	blocking_call_end();
 	if (quit_) {
@@ -508,6 +516,7 @@ CameraStream::open_stream(Facing want, double now)
 		return OpenResult::Error;
 	}
 	stream_ = stream;
+	ended_stream_ = XR_NULL_HANDLE;
 	camera_id_ = cam.cameraId;
 	map_ = map;
 	map_size_ = tr.sectionSize;
@@ -551,6 +560,8 @@ CameraStream::close_stream(double now)
 	}
 	camera_id_ = 0;
 	std::lock_guard<std::mutex> lk(mutex_);
+	stats_.fps = 0;
+	stats_.source_fps = stats_.service_delivered_fps = 0;
 	ctl_.on_closed(now);
 	latest_.reset();
 	publish_card_locked();
@@ -566,15 +577,24 @@ CameraStream::handle_events(double now)
 	}
 	for (const PendingEvent &e : evs) {
 		if (e.kind == PendingEvent::Ended) {
-			if (stream_ == XR_NULL_HANDLE || e.stream != stream_) {
-				continue; // a late event for a stream already gone: not this one's
+			const bool current = stream_ != XR_NULL_HANDLE && e.stream == stream_;
+			const bool just_ended = stream_ == XR_NULL_HANDLE && ended_stream_ != XR_NULL_HANDLE &&
+			                        e.stream == ended_stream_;
+			if (!current && !just_ended) {
+				continue; // a late event for an older stream: not this one's
 			}
 			LOGW("camera: the runtime ended the stream (reason %d)", (int)e.value);
+			ended_stream_ = XR_NULL_HANDLE;
 			{
 				std::lock_guard<std::mutex> lk(mutex_);
 				ctl_.on_stream_ended(end_reason_of(e.value), now);
 			}
-			close_stream(now);
+			if (current) {
+				close_stream(now);
+			} else {
+				std::lock_guard<std::mutex> lk(mutex_);
+				publish_card_locked();
+			}
 		} else if (e.kind == PendingEvent::State) {
 			if (stream_ == XR_NULL_HANDLE || e.camera_id != camera_id_) {
 				continue;
@@ -645,10 +665,13 @@ CameraStream::run()
 		XrStereoCameraFrameDXR fr = {XR_TYPE_STEREO_CAMERA_FRAME_DXR};
 		const XrResult r = acquire_(stream_, &fr);
 		if (r == XR_ERROR_STEREO_CAMERA_STREAM_ENDED_DXR) {
-			// The ENDED event (with its reason) normally comes first; without it, back off.
+			// The ENDED event carrying the reason (the user's Stop, ...) reaches us
+			// through xrPollEvent on the render thread, often AFTER this. Do not
+			// decide here: remember the handle and wait for its reason.
+			ended_stream_ = stream_;
 			{
 				std::lock_guard<std::mutex> lk(mutex_);
-				ctl_.on_stream_ended(EndReason::Other, mono_s());
+				ctl_.on_stream_ended_reason_pending(mono_s());
 			}
 			close_stream(mono_s());
 			continue;

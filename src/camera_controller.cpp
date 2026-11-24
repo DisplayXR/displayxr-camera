@@ -17,6 +17,7 @@ constexpr double kMinReopen = 0.5;  //!< never reopen sooner than this after a c
 constexpr double kBackoff0 = 0.5;
 constexpr double kBackoffMax = 30.0;
 constexpr double kSlowRecheck = 5.0; //!< a missing camera: the runtime's list is live
+constexpr double kReasonGrace = 2.0; //!< how long an ended stream waits for its ENDED event
 
 const char *
 facing_word(Facing f)
@@ -122,6 +123,7 @@ CameraController::on_open_result(OpenResult r, Facing facing, double now)
 	opening_ = false;
 	switch (r) {
 	case OpenResult::Ok:
+		consent_known_ = true;
 		open_ = true;
 		open_facing_ = facing;
 		have_frames_ = false;
@@ -137,8 +139,14 @@ CameraController::on_open_result(OpenResult r, Facing facing, double now)
 		failed_facing_ = facing;
 		schedule_retry(now, true);
 		return;
-	case OpenResult::ConsentRefused: block_ = Block::ConsentRefused; return;
-	case OpenResult::PermissionInsufficient: block_ = Block::PermissionInsufficient; return;
+	case OpenResult::ConsentRefused:
+		consent_known_ = false;
+		block_ = Block::ConsentRefused;
+		return;
+	case OpenResult::PermissionInsufficient:
+		consent_known_ = false;
+		block_ = Block::PermissionInsufficient;
+		return;
 	case OpenResult::Disabled: block_ = Block::Disabled; return;
 	case OpenResult::Busy:
 		wait_ = Wait::Busy;
@@ -185,6 +193,15 @@ CameraController::on_stream_ended(EndReason r, double now)
 		schedule_retry(now, false);
 		break;
 	}
+}
+
+void
+CameraController::on_stream_ended_reason_pending(double now)
+{
+	// Treated as a transient loss unless the reason (on_stream_ended) says otherwise.
+	wait_ = Wait::Busy;
+	failed_facing_ = open_facing_;
+	next_open_ = std::max(next_open_, now + kReasonGrace);
 }
 
 void
@@ -257,8 +274,10 @@ CameraController::card() const
 		c.on_action = permission_denied_ ? CardAction::OpenSettings : CardAction::RequestPermission;
 		break;
 	case CameraPhase::WaitingForRuntime:
-		c.message = "Waiting for camera permission.";
-		break; // the runtime's own dialog is on top
+		// The runtime's dialog may be on top (first start, or after a refusal);
+		// once a start succeeded it will not ask again in this run.
+		c.message = consent_known_ ? "Starting the camera\xE2\x80\xA6" : "Waiting for camera permission.";
+		break;
 	case CameraPhase::Stopped:
 		c.message = "Camera sharing was stopped.";
 		c.action = "Start camera";

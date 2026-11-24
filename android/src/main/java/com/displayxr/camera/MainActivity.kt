@@ -289,6 +289,16 @@ class MainActivity : NativeActivity() {
         watchForRuntimeUnavailable()
     }
 
+    // Debug: `am start -n com.displayxr.camera/.MainActivity --ez debug_finish true` finishes
+    // the activity while the process stays (the next start is a new run in the same process).
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra("debug_finish", false)) {
+            Log.w(TAG, "debug_finish: finishing the activity (the process stays)")
+            finish()
+        }
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) try { nativeResetInput() } catch (_: Throwable) {}

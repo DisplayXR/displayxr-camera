@@ -103,6 +103,38 @@ main()
 		CHECK(c.card_action(111) == CardAction::Retry);
 		CHECK(c.should_open(111));
 	}
+	std::printf("acquire saw the end before the reason: no reopen until the reason arrives (or 2 s)\n");
+	{
+		CameraController c = ready();
+		c.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		c.on_first_frame();
+		c.on_stream_ended_reason_pending(10);
+		c.on_closed(10);
+		CHECK(!c.should_open(10.6)); // past the 0.5 s reopen guard, still waiting for the reason
+		c.on_stream_ended(EndReason::UserStopped, 10.7);
+		CHECK(!c.should_open(100));
+		CHECK(c.phase() == CameraPhase::Stopped);
+		CameraController d = ready();
+		d.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		d.on_stream_ended_reason_pending(10);
+		d.on_closed(10);
+		CHECK(d.should_open(12.0)); // no reason came: a transient loss
+	}
+
+	std::printf("consent: the waiting card says permission until a start succeeded\n");
+	{
+		CameraController c = ready();
+		c.on_opening(0);
+		CHECK(c.card().message == "Waiting for camera permission." && !c.consent_known());
+		c.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		CHECK(c.consent_known());
+		c.on_closed(1);
+		c.on_opening(2);
+		CHECK(c.card().message != "Waiting for camera permission.");
+		c.on_open_result(OpenResult::ConsentRefused, Facing::Rear, 2);
+		CHECK(!c.consent_known());
+	}
+
 	std::printf("refusals wait for the user's tap; no automatic retry\n");
 	{
 		for (OpenResult r : {OpenResult::ConsentRefused, OpenResult::Disabled}) {

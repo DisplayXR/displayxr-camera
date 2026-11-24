@@ -15,8 +15,8 @@
  *
  * What that means on screen: NOTHING can be drawn by this session meanwhile
  * (every frame needs xrWaitFrame / xrEndFrame on the gated connection). The
- * camera worker therefore lets the render thread present a frame showing the
- * "Waiting for camera permission" card before it takes the gate
+ * camera worker therefore lets the render thread present ~0.4 s of frames
+ * showing the "Waiting for camera permission" card before it takes the gate
  * (CameraStream::set_frame_counter); the runtime's consent dialog then covers
  * the app, and the last presented frame stays under it.
  *
