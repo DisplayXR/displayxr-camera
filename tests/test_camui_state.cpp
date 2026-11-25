@@ -38,6 +38,22 @@ main()
 	CHECK(s.warning.kind == camui::Warning::TooNear && s.warning.offer_front_camera);
 	CHECK(s.pro.grid && !s.pro.open);
 	CHECK(!s.thumbnail_available);
+	CHECK(s.rec == camui::RecState::Idle && s.clip_target_s == 0);
+	{
+		HostUiState h2 = host;
+		h2.rec = camui::RecState::Recording;
+		h2.rec_elapsed_s = 4.25;
+		h2.clip_target_s = kGalleryClipSeconds;
+		h2.thumbnail = true;
+		h2.thumbnail_aspect = 4.0f / 3.0f;
+		const camui::State r = to_camui_state(in, h2, pic);
+		CHECK(r.rec == camui::RecState::Recording && r.rec_elapsed_s == 4.25 && r.clip_target_s == 10.5);
+		CHECK(r.thumbnail_available && std::fabs(r.thumbnail_aspect - 4.0f / 3.0f) < 1e-6);
+		h2.notice = "Recording stopped: the camera restarted";
+		CHECK(to_camui_state(in, h2, pic).notice == h2.notice);
+		h2.rec = camui::RecState::Idle; // no progress line when not recording
+		CHECK(to_camui_state(in, h2, pic).clip_target_s == 0);
+	}
 
 	in.reticle.x = 0.9f; // under the rail: not drawn
 	CHECK(!to_camui_state(in, host, pic).reticle.visible);

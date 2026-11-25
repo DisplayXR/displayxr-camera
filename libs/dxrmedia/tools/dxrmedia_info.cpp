@@ -52,6 +52,9 @@ void printStereo(const StereoMeta& m) {
 	if (m.captureTimeLeftNs && m.captureTimeRightNs)
 		line("  (right - left)", std::to_string((*m.captureTimeRightNs - *m.captureTimeLeftNs) / 1000) + " us");
 	line("CalibrationSource", m.calibrationSource);
+	line("CameraName", m.cameraName);
+	line("PixelSource", m.pixelSource);
+	if (m.sourceLossy) line("SourceLossy", *m.sourceLossy ? "true" : "false");
 	if (!m.calibrationJson.empty())
 		line("Calibration", m.calibration ? m.calibrationJson : m.calibrationJson + "  (UNPARSEABLE)");
 	lineI("DisparityMapIndex", m.disparityMapIndex);

@@ -2,7 +2,10 @@
 
 What DisplayXR Camera writes, and what the media player and the gallery read.
 This file is the contract. `libs/dxrmedia` is its reference writer and reader;
-a change here needs a version bump and a round-trip test.
+a change here needs a round-trip test. Optional fields that a v1 reader may ignore
+(a new attribute, a new JSON member, a new value of a string field that readers
+treat as unknown) do not bump `dxr:Version`; anything that changes the meaning of an
+existing field does.
 
 ## 0. Rules that hold for stills and video
 
@@ -69,8 +72,10 @@ encoder output (its own MPF index plus a gain-map JPEG after EOI) is stored as
 its SDR primary only; the reference writer reports this rather than dropping it
 silently.
 
-File name: `DXR_YYYYMMDD_HHMMSS.jpg` (videos: `.mp4`), saved under
-`DCIM/DisplayXR/`.
+File name: `DXR_YYYYMMDD_HHMMSS.jpg` (videos: `_sbs.mp4`, section 3.1), saved under
+`DCIM/DisplayXR/`. A second file of the same second, or a name already taken in
+that folder, gets `_<n>` (n = 1, 2, ...) before the suffix, which stays last:
+`DXR_20261124_101112_2.jpg`, `DXR_20261124_101112_2_sbs.mp4`.
 
 ### 1.2 EXIF (image 0)
 
@@ -120,7 +125,10 @@ case-insensitively.
 | `dxr:Facing` | string | `front`, `rear`, `external` |
 | `dxr:FocusDistanceMm` | float | lens-reported focus distance; absent on fixed-focus lenses |
 | `dxr:CaptureTimeLeftNs`, `dxr:CaptureTimeRightNs` | int | per-lens start-of-exposure, same clock (an arbitrary monotonic epoch: only the difference is meaningful); lets a reader measure sync |
-| `dxr:CalibrationSource` | string | `measured`, `factory`, `none` |
+| `dxr:CalibrationSource` | string | `measured`, `factory`, `unknown` (calibrated, origin not known), `none` |
+| `dxr:CameraName` | string | the camera's own label as the runtime reports it (e.g. "Built-in 3D camera"); never a device id |
+| `dxr:PixelSource` | string | `still` (a full-resolution still from the camera) or `stream` (a frame of the preview stream: every video, and a still whose full-resolution capture was unavailable) |
+| `dxr:SourceLossy` | `true` / `false` | the pixels went through lossy compression (e.g. a per-lens JPEG) before they were rectified; absent = not known |
 | `dxr:Calibration` | string | JSON, section 1.5 |
 | `dxr:DisparityMapIndex` | int | MPF index of the disparity map, when present |
 | `dxr:DisparityMapNear`, `dxr:DisparityMapFar` | float | disparity `d` that pixel value 255 / 0 encodes |
@@ -161,9 +169,10 @@ Everything needed to redo the rectification from the raw lens images.
     "size": [W, H],
     "K": {"fx":0,"fy":0,"cx_left":0,"cx_right":0,"cy":0},
     "R_left": [9 numbers],
-    "R_right": [9 numbers]
+    "R_right": [9 numbers],
+    "vertical_offset": 0, "vertical_slope": 0
   },
-  "source": "measured | factory",
+  "source": "measured | factory | unknown",
   "source_id": "free text: record timestamp or factory block hash"
 }
 ```
@@ -172,7 +181,13 @@ Everything needed to redo the rectification from the raw lens images.
 images (when present) or of the lens streams the capture used. `model` is one
 of `none`, `radtan5`, `radtan8`, `kb4` (OpenXR `XR_DXR_stereo_camera` names),
 with `coeffs` of length 0, 5 (`k1,k2,p1,p2,k3`), 8 (`k1,k2,p1,p2,k3,k4,k5,k6`)
-and 4 (`k1..k4`). `x_right = R * x_left + T`. Either `raw` or `rectified` may
+and 4 (`k1..k4`). `x_right = R * x_left + T`. `vertical_offset` / `vertical_slope` (optional,
+absent = none) are a row refinement applied after `R_left` / `R_right`, in
+normalised rectified coordinates (x, y) = (X/Z, Y/Z): the uncorrected right rows
+sit at `y + D(y)`, `D(y) = vertical_offset + vertical_slope * y` (+y down), and the
+correction is split symmetrically: output row y of eye e samples the rotated row
+`y * (1 + s * vertical_slope / 2) + s * vertical_offset / 2`, s = -1 left, +1 right
+(`XR_DXR_stereo_camera` spec v8 section 5.9). Either `raw` or `rectified` may
 be absent (e.g. a factory block that has no raw model); readers ignore members
 they do not know. The whole JSON is absent when `dxr:CalibrationSource` is
 `none`.
@@ -200,7 +215,11 @@ File name ends `_sbs.mp4` so name-based detectors recognise the layout.
 A top-level `uuid` box with the XMP UUID
 (`BE7ACFCB-97A9-42E8-9C71-999491E3AFAC`) holding the same XMP packet as a
 still (section 1.3), `dxr:Layout="sbs-lr"`, with `dxr:Convergence` = the
-median of the clip. The packet is at most 1 MiB (1048576 bytes). Written after
+median of the clip. The geometry attributes and `dxr:Calibration` hold for
+EVERY frame of the clip: a writer rectifies all of a clip's frames with one
+rectification (the one in force at its first frame), so a calibration update
+during the recording (e.g. an online vertical refinement) does not change the
+clip's pixels; it applies from the next clip on. The packet is at most 1 MiB (1048576 bytes). Written after
 `moov`; the writer may patch it in after the muxer closes the file. The reference
 post-pass appends it as the last top-level box; re-running it replaces the
 previous packet (the older XMP box becomes a `free` box only once the new one is

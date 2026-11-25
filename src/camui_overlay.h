@@ -19,6 +19,7 @@
 #include "camui/camui.h"
 #include "camui/vk_renderer.h"
 
+#include <mutex>
 #include <vector>
 
 namespace dxrcam {
@@ -66,6 +67,14 @@ public:
 		return ready_;
 	}
 
+	//! The last capture's thumbnail (RGBA8, sRGB-encoded; any thread). Uploaded
+	//! and bound to camui's kSlotThumbnail at the next prepare().
+	void
+	set_thumbnail(std::vector<uint8_t> rgba, uint32_t w, uint32_t h);
+	//! A thumbnail is bound; its width / height.
+	bool
+	thumbnail(float *aspect) const;
+
 private:
 	camui::Ui ui_;
 	camui::VkRenderer vk_;
@@ -75,6 +84,27 @@ private:
 	uint32_t tile_w_ = 0, tile_h_ = 0, surface_w_ = 0, surface_h_ = 0;
 	bool settled_ = false;
 	bool warned_ = false;
+	uint32_t frames_in_flight_ = 2;
+	VkCtx ctx_;
+	// Thumbnail: pending (any thread), bound, and replaced ones kept alive until
+	// every frame slot was prepared again (camui's contract).
+	mutable std::mutex thumb_mutex_;
+	std::vector<uint8_t> thumb_px_;
+	std::vector<uint8_t> thumb_last_; //!< kept: a rebuilt pipeline shows it again
+	uint32_t last_w_ = 0, last_h_ = 0;
+	uint32_t thumb_w_ = 0, thumb_h_ = 0;
+	bool thumb_pending_ = false;
+	bool thumb_bound_ = false;
+	float thumb_aspect_ = 1.0f;
+	VkImageMem thumb_;
+	VkBufferMem thumb_staging_;
+	struct Retired
+	{
+		VkImageMem img;
+		VkBufferMem buf;
+		uint32_t frames_left;
+	};
+	std::vector<Retired> retired_;
 };
 
 } // namespace dxrcam

@@ -9,6 +9,8 @@
 
 #include "log.h"
 
+#include <cstring>
+
 namespace dxrcam {
 
 bool
@@ -25,6 +27,8 @@ CamuiOverlay::init(const VkCtx &ctx, const OverlayTarget &target)
 	// blending); on the fallback it is the picture pass's _SRGB view.
 	cfg.target_srgb = target.pass_encodes_srgb();
 	cfg.frames_in_flight = target.frames_in_flight;
+	frames_in_flight_ = target.frames_in_flight;
+	ctx_ = ctx;
 	ready_ = vk_.init(cfg);
 	if (!ready_) {
 		LOGW("camui: VkRenderer init failed: running without the UI");
@@ -40,6 +44,46 @@ CamuiOverlay::destroy()
 {
 	vk_.destroy();
 	ready_ = false;
+	if (ctx_.device != VK_NULL_HANDLE) {
+		for (Retired &r : retired_) {
+			vk_destroy_image(ctx_, &r.img);
+			vk_destroy_buffer(ctx_, &r.buf);
+		}
+		retired_.clear();
+		vk_destroy_image(ctx_, &thumb_);
+		vk_destroy_buffer(ctx_, &thumb_staging_);
+	}
+	std::lock_guard<std::mutex> lk(thumb_mutex_);
+	thumb_bound_ = false;
+	// A rebuilt pipeline (session loss) shows the same last capture again.
+	thumb_px_ = thumb_last_;
+	thumb_w_ = last_w_;
+	thumb_h_ = last_h_;
+	thumb_pending_ = !thumb_px_.empty();
+}
+
+void
+CamuiOverlay::set_thumbnail(std::vector<uint8_t> rgba, uint32_t w, uint32_t h)
+{
+	if (w == 0 || h == 0 || rgba.size() < (size_t)w * h * 4) {
+		return;
+	}
+	std::lock_guard<std::mutex> lk(thumb_mutex_);
+	thumb_last_ = rgba;
+	last_w_ = w;
+	last_h_ = h;
+	thumb_px_ = std::move(rgba);
+	thumb_w_ = w;
+	thumb_h_ = h;
+	thumb_pending_ = true;
+}
+
+bool
+CamuiOverlay::thumbnail(float *aspect) const
+{
+	std::lock_guard<std::mutex> lk(thumb_mutex_);
+	*aspect = thumb_aspect_;
+	return thumb_bound_;
 }
 
 void
@@ -100,6 +144,42 @@ CamuiOverlay::prepare(VkCommandBuffer cmd, uint32_t slot)
 	}
 	if (!ready_ || dl_ == nullptr || slot >= 8) {
 		return;
+	}
+	// Replaced thumbnails: freed once every slot was prepared again.
+	for (size_t i = 0; i < retired_.size();) {
+		if (retired_[i].frames_left-- == 0) {
+			vk_destroy_image(ctx_, &retired_[i].img);
+			vk_destroy_buffer(ctx_, &retired_[i].buf);
+			retired_.erase(retired_.begin() + (long)i);
+		} else {
+			i++;
+		}
+	}
+	{
+		std::lock_guard<std::mutex> lk(thumb_mutex_);
+		if (thumb_pending_) {
+			thumb_pending_ = false;
+			if (thumb_.image != VK_NULL_HANDLE) {
+				retired_.push_back({thumb_, thumb_staging_, frames_in_flight_ + 1});
+				thumb_ = VkImageMem();
+				thumb_staging_ = VkBufferMem();
+			}
+			const VkDeviceSize n = (VkDeviceSize)thumb_w_ * thumb_h_ * 4;
+			if (vk_create_host_buffer(ctx_, n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &thumb_staging_) &&
+			    vk_create_sampled_image(ctx_, thumb_w_, thumb_h_, VK_FORMAT_R8G8B8A8_SRGB, &thumb_)) {
+				std::memcpy(thumb_staging_.mapped, thumb_px_.data(), (size_t)n);
+				vk_record_upload(cmd, thumb_staging_.buffer, 0, thumb_w_, &thumb_);
+				// sRGB-encoded pixels through an _SRGB view: camui re-encodes as needed.
+				vk_.set_image(camui::kSlotThumbnail, thumb_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true);
+				thumb_bound_ = true;
+				thumb_aspect_ = (float)thumb_w_ / (float)thumb_h_;
+			} else {
+				LOGW("camui: thumbnail upload failed");
+				vk_destroy_image(ctx_, &thumb_);
+				vk_destroy_buffer(ctx_, &thumb_staging_);
+			}
+			thumb_px_.clear();
+		}
 	}
 	prepared_[slot] = vk_.prepare(cmd, slot, *dl_, ui_);
 	if (!prepared_[slot] && !warned_) {

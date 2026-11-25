@@ -489,6 +489,9 @@ static void test_formatting()
 	EXPECT(format_ev(0.02f) == "0.0 EV");
 	EXPECT(format_ev(1.0f) == "+1.0 EV");
 	EXPECT(format_clock(12) == "00:12");
+	EXPECT(format_clip_target(10.5) == "10.5 s");
+	EXPECT(format_clip_target(10) == "10 s");
+	EXPECT(format_clip_target(9.96) == "10 s");
 	EXPECT(format_clock(3723) == "1:02:03");
 	NEAR(focus_to_slider(1.4f), 0.46, 0.005);  // the mock-up's knob
 	NEAR(focus_to_slider(slider_to_focus(0.3f)), 0.3, 1e-4);
@@ -708,6 +711,25 @@ static void test_portrait()
 	if (!i.empty()) NEAR(i[0].y, 0.5, 0.01);
 }
 
+static void test_notice()
+{
+	// The host's notice ("Recording stopped: ...") shows in the hint pill, over any other hint.
+	State s = scene("Main");
+	s.notice = "Recording stopped: the camera restarted";
+	Driver d(s);
+	bool found = false;
+	for (auto &t : d.ui.layout_texts())
+		if (t.text == s.notice) found = true;
+	EXPECT(found);
+	d.st.notice.clear();
+	d.ui.settle();
+	d.ui.update(d.st, d.t += 1.0);
+	found = false;
+	for (auto &t : d.ui.layout_texts())
+		if (t.text.rfind("Recording stopped", 0) == 0) found = true;
+	EXPECT(!found);
+}
+
 static void test_warning_placement()
 {
 	// The card never covers the chips, the meter or the reticle when a free
@@ -857,6 +879,7 @@ int main()
 	test_warning_placement();
 	test_ellipsis_and_fonts();
 	test_camera_card_overrides();
+	test_notice();
 	std::printf("%d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }

@@ -26,6 +26,8 @@ inline dxrmedia::Calibration full_calibration() {
 	q.cy = 1080.5;
 	q.rLeft = {{1, 0.001, 0, -0.001, 1, 0, 0, 0, 1}};
 	q.rRight = {{1, 0, 0.002, 0, 1, 0, -0.002, 0, 1}};
+	q.verticalOffset = -0.000375;
+	q.verticalSlope = 0.0012;
 	c.rectified = q;
 	c.source = "measured";
 	c.sourceId = "rec 2026-11-24T10:00:00Z \"quoted\" & <tagged>";
@@ -66,6 +68,9 @@ inline dxrmedia::StillMeta full_meta() {
 	s.captureTimeLeftNs = 1234567890123456789LL;
 	s.captureTimeRightNs = 1234567890123498765LL;
 	s.calibrationSource = "measured";
+	s.cameraName = "Built-in 3D camera";
+	s.pixelSource = "still";
+	s.sourceLossy = true;
 	s.calibration = full_calibration();
 	s.disparityMapNear = 0.035;
 	s.disparityMapFar = 0.0;
@@ -94,6 +99,7 @@ inline void check_calibration_equal(const dxrmedia::Calibration& a, const dxrmed
 		CHECK(x.fx == y.fx && x.fy == y.fy && x.cxLeft == y.cxLeft && x.cxRight == y.cxRight && x.cy == y.cy);
 		CHECK(x.rLeft == y.rLeft);
 		CHECK(x.rRight == y.rRight);
+		CHECK(x.verticalOffset == y.verticalOffset && x.verticalSlope == y.verticalSlope);
 	}
 	CHECK(a.source == b.source);
 	CHECK(a.sourceId == b.sourceId);
@@ -120,6 +126,9 @@ inline void check_stereo_equal(const dxrmedia::StereoMeta& a, const dxrmedia::St
 	CHECK(a.captureTimeLeftNs == b.captureTimeLeftNs);
 	CHECK(a.captureTimeRightNs == b.captureTimeRightNs);
 	CHECK(a.calibrationSource == b.calibrationSource);
+	CHECK(a.cameraName == b.cameraName);
+	CHECK(a.pixelSource == b.pixelSource);
+	CHECK(a.sourceLossy == b.sourceLossy);
 	CHECK(a.calibration.has_value() == b.calibration.has_value());
 	if (a.calibration && b.calibration) check_calibration_equal(*a.calibration, *b.calibration);
 	CHECK(a.disparityMapNear == b.disparityMapNear);

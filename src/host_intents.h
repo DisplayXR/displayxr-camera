@@ -37,6 +37,9 @@ struct HostCommands
 	float ev = 0;
 	bool exposure_final = false; //!< ... and the drag ended (send now, whatever the rate limit)
 	bool focus_on_tap = false;   //!< a picture tap also focuses (and meters) there: tap_u, tap_v
+	bool shutter = false;        //!< take a still (Photo) / start or stop recording (Video): the mode is host->mode
+	bool pause_resume = false;   //!< recording: pause or resume
+	bool open_review = false;    //!< the thumbnail was tapped (the Review screen is the next stage)
 	std::vector<std::string> log; //!< one line per intent (WARN: user actions are rare)
 };
 

@@ -12,6 +12,8 @@
 
 #include "camui/camui.h"
 
+#include <string>
+
 namespace dxrcam {
 
 //! What the host keeps for the UI between frames (set by intents).
@@ -27,7 +29,18 @@ struct HostUiState
 	float ev = 0;            //!< exposure compensation the user set
 	bool focus_dragging = false;
 	float focus_drag_m = 0;  //!< the slider's value while dragging (before the lens reports it)
+	// Capture (the capture stage sets these every frame from its own state).
+	camui::RecState rec = camui::RecState::Idle;
+	double rec_elapsed_s = 0;
+	double clip_target_s = 0;     //!< the gallery clip length mark (0 = none)
+	bool thumbnail = false;       //!< a last-capture image is bound to kSlotThumbnail
+	float thumbnail_aspect = 1.0f;
+	std::string notice;           //!< a one-line notice in the hint pill (empty = none)
 };
+
+//! FORMAT/DESIGN: the DisplayXR Gallery takes clips up to this long; the
+//! recording progress line marks it.
+constexpr double kGalleryClipSeconds = 10.5;
 
 //! The UI's picture rect as fractions of the canvas (x, y, w, h).
 struct PictureRect

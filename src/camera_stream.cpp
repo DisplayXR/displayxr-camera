@@ -173,6 +173,10 @@ CameraStream::init(XrInstance instance, XrSystemId system, uint32_t spec_version
 		v8_ = spec_version >= 8 && get_fn(instance, "xrEnumerateStereoCameraModesDXR", &modes_) &&
 		      get_fn(instance, "xrSetStereoCameraControlsDXR", &set_controls_) &&
 		      get_fn(instance, "xrReleaseStereoCameraControlsDXR", &release_controls_);
+		stills_ = v8_ && get_fn(instance, "xrRequestStereoCameraStillDXR", &request_still_) &&
+		          get_fn(instance, "xrAcquireStereoCameraStillDXR", &acquire_still_) &&
+		          get_fn(instance, "xrReleaseStereoCameraStillDXR", &release_still_);
+		LOGW("camera: stills %s", stills_ ? "offered (spec v8 still request)" : "not offered: a still is a stream frame");
 		LOGW("camera: XR_DXR_stereo_camera spec %u: %s", spec_version,
 		     v8_ ? "v8 (modes, controls, capture results): RAW frames rectified by the app"
 		         : "before v8: the runtime's rectified stream");
@@ -278,6 +282,17 @@ CameraStream::on_event(const XrEventDataBuffer &ev)
 		pe.kind = PendingEvent::State;
 		pe.camera_id = e->cameraId;
 		pe.value = (int32_t)e->state;
+	} else if (ev.type == XR_TYPE_EVENT_DATA_STEREO_CAMERA_STILL_READY_DXR) {
+		const auto *e = reinterpret_cast<const XrEventDataStereoCameraStillReadyDXR *>(&ev);
+		pe.kind = PendingEvent::StillReady;
+		pe.stream = e->stream;
+		pe.camera_id = e->requestId;
+	} else if (ev.type == XR_TYPE_EVENT_DATA_STEREO_CAMERA_STILL_FAILED_DXR) {
+		const auto *e = reinterpret_cast<const XrEventDataStereoCameraStillFailedDXR *>(&ev);
+		pe.kind = PendingEvent::StillFailed;
+		pe.stream = e->stream;
+		pe.camera_id = e->requestId;
+		pe.value = (int32_t)e->result;
 	} else {
 		return;
 	}
@@ -1040,6 +1055,21 @@ CameraStream::close_stream(double now)
 		wake_fd_ = -1;
 	}
 	if (stream_ != XR_NULL_HANDLE) {
+		// A still outstanding on this stream dies with it (and is never released again).
+		bool lost = false;
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			if (still_req_.outstanding() && still_req_.stream() == (uint64_t)stream_) {
+				still_req_.done();
+				lost = true;
+			}
+			still_releases_.clear();
+		}
+		if (lost) {
+			StillResult r;
+			r.error = "the stream closed while the still was being taken";
+			still_done(std::move(r));
+		}
 		stop_(stream_);
 		destroy_(stream_);
 		stream_ = XR_NULL_HANDLE;
@@ -1065,6 +1095,39 @@ CameraStream::handle_events(double now)
 		evs.swap(events_);
 	}
 	for (const PendingEvent &e : evs) {
+		if (e.kind == PendingEvent::StillReady || e.kind == PendingEvent::StillFailed) {
+			// Review #13: only the outstanding request, on the stream it was made
+			// on; a cancelled one was released at the cancel and is ignored here.
+			bool ours;
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				ours = e.kind == PendingEvent::StillReady
+				           ? still_req_.on_ready(e.camera_id, (uint64_t)e.stream) == StillRequests::OnReady::Acquire
+				           : still_req_.on_failed(e.camera_id, (uint64_t)e.stream);
+			}
+			if (!ours) {
+				continue;
+			}
+			if (e.kind == PendingEvent::StillReady) {
+				if (e.stream != stream_) {
+					// The stream it was made on is gone (closed): its copy went with it.
+					{
+						std::lock_guard<std::mutex> lk(mutex_);
+						still_req_.done();
+					}
+					StillResult r;
+					r.error = "the stream closed before the still could be acquired";
+					still_done(std::move(r));
+					continue;
+				}
+				still_ready(e.camera_id, e.stream);
+			} else {
+				StillResult r;
+				r.error = std::string("the runtime could not take the still (") + result_name((XrResult)e.value) + ")";
+				still_done(std::move(r));
+			}
+			continue;
+		}
 		if (e.kind == PendingEvent::Ended) {
 			const bool current = stream_ != XR_NULL_HANDLE && e.stream == stream_;
 			const bool just_ended = stream_ == XR_NULL_HANDLE && ended_stream_ != XR_NULL_HANDLE &&
@@ -1223,6 +1286,317 @@ CameraStream::apply_controls(bool reapply_all)
 	stats_.controls = state;
 }
 
+namespace {
+
+void
+lens_from_xr(const XrStereoCameraIntrinsicsDXR &k, Lens *l)
+{
+	l->fx = k.fx;
+	l->fy = k.fy;
+	l->cx = k.cx;
+	l->cy = k.cy;
+	l->model = (LensModel)(uint32_t)k.model;
+	for (int i = 0; i < 8; i++) {
+		l->k[i] = k.coefficients[i];
+	}
+}
+
+} // namespace
+
+uint64_t
+CameraStream::request_still(std::string *why)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (!stills_) {
+		*why = "this runtime offers no still request (spec before v8)";
+		return 0;
+	}
+	if (!ctl_.streaming()) {
+		*why = "the camera is not streaming";
+		return 0;
+	}
+	if (still_ticket_ != 0) {
+		*why = "a still is already being taken";
+		return 0;
+	}
+	still_ticket_ = still_next_ticket_++;
+	still_gen_ = 0; // stamped at the runtime request (review 2 #4)
+	still_asked_ = false;
+	still_have_result_ = false;
+	still_result_ = StillResult();
+	still_t0_ = mono_ns();
+	wake_cv_.notify_all();
+	return still_ticket_;
+}
+
+bool
+CameraStream::take_still(uint64_t ticket, StillResult *out)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (ticket == 0 || ticket != still_ticket_ || !still_have_result_) {
+		return false;
+	}
+	*out = std::move(still_result_);
+	still_result_ = StillResult();
+	still_have_result_ = false;
+	still_ticket_ = 0;
+	still_asked_ = false;
+	return true;
+}
+
+void
+CameraStream::cancel_still(uint64_t ticket)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (ticket == 0 || ticket != still_ticket_) {
+		return;
+	}
+	uint64_t id = 0, st = 0;
+	if (still_req_.cancel(&id, &st)) {
+		still_releases_.push_back({id, st}); // released once by the worker, on that stream
+	}
+	still_ticket_ = 0;
+	still_asked_ = false;
+	still_have_result_ = false;
+	still_result_ = StillResult();
+}
+
+void
+CameraStream::still_done(StillResult r)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (still_ticket_ == 0) {
+		return; // cancelled meanwhile
+	}
+	r.latency_ms = (float)((mono_ns() - still_t0_) / 1e6);
+	r.stream_generation = still_gen_;
+	if (!r.ok) {
+		LOGW("camera: still: %s", r.error.c_str());
+	}
+	still_result_ = std::move(r);
+	still_have_result_ = true;
+}
+
+void
+CameraStream::service_still()
+{
+	std::vector<std::pair<uint64_t, uint64_t>> releases;
+	bool ask = false;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		releases.swap(still_releases_);
+		ask = still_ticket_ != 0 && !still_asked_ && !still_have_result_;
+	}
+	for (const auto &r : releases) {
+		// On the stream it was made on; a closed stream took its stills with it.
+		if (release_still_ != nullptr && stream_ != XR_NULL_HANDLE && (uint64_t)stream_ == r.second) {
+			release_still_(stream_, r.first);
+		}
+	}
+	if (!ask) {
+		return;
+	}
+	if (stream_ == XR_NULL_HANDLE) {
+		StillResult r;
+		r.error = "the stream closed before the still was asked for";
+		still_done(std::move(r));
+		return;
+	}
+	// Review 2 #4: the still comes from the stream open NOW, whose frames carry the
+	// generation stamped here; a flip since the shutter makes it another stream's
+	// (rejected by the capture as "another stream"). A stream with no frame yet has
+	// no generation of its own: no still from it.
+	uint64_t gen;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		gen = ctl_.streaming() ? ctl_.stream_generation() : 0;
+	}
+	if (gen == 0) {
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			still_asked_ = true;
+		}
+		StillResult res;
+		res.error = "the stream has not delivered a frame yet";
+		still_done(std::move(res));
+		return;
+	}
+	XrStereoCameraStillRequestDXR req = {XR_TYPE_STEREO_CAMERA_STILL_REQUEST_DXR};
+	req.eyeExtent = {0, 0}; // the largest STILL mode
+	req.output = raw_ ? XR_STEREO_CAMERA_OUTPUT_RAW_DXR : XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
+	req.format = XR_STEREO_CAMERA_FORMAT_NV12_DXR;
+	uint64_t id = 0;
+	const XrResult r = request_still_(stream_, &req, &id);
+	if (XR_FAILED(r)) {
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			still_asked_ = true;
+		}
+		StillResult res;
+		res.error = std::string("xrRequestStereoCameraStillDXR -> ") + result_name(r);
+		still_done(std::move(res));
+		return;
+	}
+	LOGW("camera: still requested (id %llu, %s, NV12, largest still mode)", (unsigned long long)id,
+	     raw_ ? "RAW" : "RECTIFIED");
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (still_ticket_ == 0) {
+		// Cancelled while the request was being made: release it right away, once.
+		release_still_(stream_, id);
+		return;
+	}
+	still_asked_ = true;
+	still_gen_ = gen;
+	still_req_.requested(id, (uint64_t)stream_, gen);
+}
+
+void
+CameraStream::still_ready(uint64_t request_id, XrStereoCameraStreamDXR stream)
+{
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		still_req_.done(); // acquired (or failed) below, then released exactly once
+	}
+	StillResult res;
+	XrStereoCameraStillDXR st = {XR_TYPE_STEREO_CAMERA_STILL_DXR};
+	XrStereoCameraCaptureResultDXR cres = {XR_TYPE_STEREO_CAMERA_CAPTURE_RESULT_DXR};
+	XrStereoCameraCalibrationDXR cal = {XR_TYPE_STEREO_CAMERA_CALIBRATION_DXR};
+	XrStereoCameraVerticalRefinementDXR ref = {XR_TYPE_STEREO_CAMERA_VERTICAL_REFINEMENT_DXR};
+	cal.output = raw_ ? XR_STEREO_CAMERA_OUTPUT_RAW_DXR : XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
+	st.next = &cres;
+	cres.next = &cal;
+	if (refinement_chain_ok_ && raw_) {
+		cal.next = &ref;
+	}
+	XrResult r = acquire_still_(stream, request_id, &st);
+	if (r == XR_ERROR_VALIDATION_FAILURE && cal.next != nullptr) {
+		cal.next = nullptr; // a runtime that refuses the chained refinement
+		r = acquire_still_(stream, request_id, &st);
+	}
+	if (XR_FAILED(r)) {
+		res.error = std::string("xrAcquireStereoCameraStillDXR -> ") + result_name(r);
+		release_still_(stream, request_id);
+		still_done(std::move(res));
+		return;
+	}
+	const int fd = (int)st.sectionHandle;
+	FrameLayout lay;
+	lay.section_size = st.sectionSize;
+	lay.slot_count = 1;
+	lay.slot_stride = st.sectionSize;
+	lay.width = (uint32_t)st.extent.width;
+	lay.height = (uint32_t)st.extent.height;
+	lay.pitch[0] = st.rowPitch[0];
+	lay.pitch[1] = st.rowPitch[1];
+	lay.offset[0] = st.planeOffset[0];
+	lay.offset[1] = st.planeOffset[1];
+	std::string why;
+	void *map = MAP_FAILED;
+	if (st.format != XR_STEREO_CAMERA_FORMAT_NV12_DXR) {
+		res.error = "the still is not NV12";
+	} else if (!validate_nv12_layout(lay, &why)) {
+		res.error = "the still's layout is invalid: " + why;
+	} else if (fd < 0 || (map = mmap(nullptr, st.sectionSize, PROT_READ, MAP_SHARED, fd, 0)) == MAP_FAILED) {
+		res.error = "the still's section cannot be mapped";
+	} else {
+		auto f = std::make_shared<CpuStereoFrame>();
+		const size_t ysz = (size_t)nv12_plane_bytes(lay, 0), uvsz = (size_t)nv12_plane_bytes(lay, 1);
+		f->data.resize(ysz + uvsz);
+		std::memcpy(f->data.data(), (const uint8_t *)map + st.planeOffset[0], ysz);
+		std::memcpy(f->data.data() + ysz, (const uint8_t *)map + st.planeOffset[1], uvsz);
+		munmap(map, st.sectionSize);
+		f->width = lay.width;
+		f->height = lay.height;
+		f->y_pitch = st.rowPitch[0];
+		f->uv_pitch = st.rowPitch[1];
+		f->uv_offset = ysz;
+		f->rectified = st.output == XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
+		f->time.exposure_time = st.captureTimeIsExposure == XR_TRUE;
+		if (time_to_timespec_ != nullptr) {
+			struct timespec ts = {};
+			auto fn = reinterpret_cast<PFN_xrConvertTimeToTimespecTimeKHR>(time_to_timespec_);
+			if (XR_SUCCEEDED(fn(instance_, st.captureTime, &ts))) {
+				f->time.left_ns = f->time.right_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+			}
+		}
+		res.frame = f;
+		res.raw = !f->rectified;
+		res.source_flags = st.sourceFlags;
+		const uint32_t ew = lay.width / 2, eh = lay.height;
+		if (res.raw) {
+			RawCalibration &c = res.raw_cal;
+			c.valid = cal.eye[0].fx > 0;
+			c.width = ew;
+			c.height = eh;
+			for (int e = 0; e < 2; e++) {
+				lens_from_xr(cal.eye[e], &c.eye[e]);
+				const uint32_t kw = (uint32_t)cal.eye[e].imageExtent.width, kh = (uint32_t)cal.eye[e].imageExtent.height;
+				if (kw != 0 && (kw != ew || kh != eh)) {
+					c.eye[e] = lens_rescaled(c.eye[e], kw, kh, ew, eh); // the contract says "these pixels"; be safe
+				}
+			}
+			const float q[4] = {cal.rightFromLeft.orientation.x, cal.rightFromLeft.orientation.y,
+			                    cal.rightFromLeft.orientation.z, cal.rightFromLeft.orientation.w};
+			const float p[3] = {cal.rightFromLeft.position.x, cal.rightFromLeft.position.y,
+			                    cal.rightFromLeft.position.z};
+			extrinsics_from_right_pose(q, p, c.R, c.T_mm);
+			RefinementReport &rr = res.refinement;
+			rr.present = cal.next != nullptr;
+			rr.valid = (ref.flags & XR_STEREO_CAMERA_VERTICAL_REFINEMENT_VALID_BIT_DXR) != 0;
+			rr.A = ref.verticalOffset;
+			rr.B = ref.verticalSlope;
+			rr.residual_px = ref.residualPx;
+			rr.matches = ref.matchCount;
+			rr.windows = ref.windowCount;
+			rr.updates = ref.updateCount;
+			if (!c.valid) {
+				res.error = "the still came without its RAW calibration";
+			}
+		} else {
+			RectifiedCalibration &rc = res.rect_cal;
+			rc.valid = cal.eye[0].fx > 0;
+			rc.eye_w = (uint32_t)cal.eye[0].imageExtent.width;
+			rc.eye_h = (uint32_t)cal.eye[0].imageExtent.height;
+			rc.fx = cal.eye[0].fx;
+			rc.fy = cal.eye[0].fy;
+			rc.cx_left = cal.eye[0].cx;
+			rc.cx_right = cal.eye[1].cx;
+			rc.cy = cal.eye[0].cy;
+			rc.baseline_mm = cal.baselineMm;
+		}
+		CaptureResult &cr = res.result;
+		cr.has_focus_distance = (cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_FOCUS_DISTANCE_BIT_DXR) != 0;
+		cr.focus_d = cres.focusDistanceDiopters;
+		cr.has_focus_state = (cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_FOCUS_STATE_BIT_DXR) != 0;
+		cr.focus_state = (uint32_t)cres.focusState;
+		cr.has_exposure = (cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_EXPOSURE_TIME_BIT_DXR) != 0;
+		cr.exposure_ns = cres.exposureTime;
+		cr.has_iso = (cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_SENSITIVITY_BIT_DXR) != 0;
+		cr.iso = cres.sensitivityIso;
+		if ((cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_EYE_CAPTURE_TIMES_BIT_DXR) != 0 &&
+		    time_to_timespec_ != nullptr) {
+			auto fn = reinterpret_cast<PFN_xrConvertTimeToTimespecTimeKHR>(time_to_timespec_);
+			struct timespec a = {}, b = {};
+			if (XR_SUCCEEDED(fn(instance_, cres.eyeCaptureTime[0], &a)) &&
+			    XR_SUCCEEDED(fn(instance_, cres.eyeCaptureTime[1], &b))) {
+				cr.has_eye_times = true;
+				cr.eye_ns[0] = (int64_t)a.tv_sec * 1000000000LL + a.tv_nsec;
+				cr.eye_ns[1] = (int64_t)b.tv_sec * 1000000000LL + b.tv_nsec;
+			}
+		}
+		res.ok = res.error.empty();
+		LOGW("camera: still %llu acquired: %ux%u %s, source flags 0x%x%s, capture result 0x%llx, refinement %s",
+		     (unsigned long long)request_id, lay.width, lay.height, res.raw ? "RAW" : "RECTIFIED", st.sourceFlags,
+		     (st.sourceFlags & XR_STEREO_CAMERA_STILL_SOURCE_LOSSY_BIT_DXR) ? " (LOSSY source)" : "",
+		     (unsigned long long)cres.validFields, describe(res.refinement).c_str());
+	}
+	if (fd >= 0) {
+		close(fd);
+	}
+	release_still_(stream, request_id);
+	still_done(std::move(res));
+}
+
 void
 CameraStream::run()
 {
@@ -1233,6 +1607,7 @@ CameraStream::run()
 	while (!quit_) {
 		const double now = mono_s();
 		handle_events(now);
+		service_still();
 
 		bool close_now = false, open_now = false;
 		Facing want;

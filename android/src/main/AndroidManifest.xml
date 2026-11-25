@@ -31,6 +31,11 @@
          (XR_DXR_stereo_camera §7.1.2 row 4), although the app opens nothing. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Video sound: asked on the first video start; a refusal records silent clips. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <!-- Captures are published to MediaStore (DCIM/DisplayXR) as the app's own
+         files: no storage permission on API 29+. -->
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <application

@@ -36,6 +36,7 @@
 #include "camera_controller.h"
 #include "connection_gate.h"
 #include "stereo_source.h"
+#include "still_logic.h"
 #include "view_math.h"
 
 #include <openxr/openxr.h>
@@ -83,6 +84,26 @@ struct ControlWish
 	float ev_value = 0;
 	bool metering = false;
 	float mx = 0.5f, my = 0.5f; //!< normalised in the stream's LEFT eye
+};
+
+/*!
+ * One full-resolution still (spec v8 §5.7), copied out of its section. The
+ * pixels are the source's (RAW on the RAW path: the capture stage rectifies
+ * them with the same rectification as the viewfinder, capture_geometry.h).
+ */
+struct StillResult
+{
+	bool ok = false;
+	std::string error;                    //!< why there is no still (the caller falls back)
+	std::shared_ptr<CpuStereoFrame> frame; //!< NV12, side by side; frame->rect is null
+	bool raw = false;                     //!< RAW pixels (else the runtime rectified them)
+	RawCalibration raw_cal;               //!< RAW: the calibration of exactly these pixels
+	RefinementReport refinement;          //!< the vertical refinement chained to it (for the record)
+	RectifiedCalibration rect_cal;        //!< RECTIFIED: the pinhole of these pixels
+	uint32_t source_flags = 0;            //!< XR_STEREO_CAMERA_STILL_SOURCE_*_BIT_DXR
+	CaptureResult result;
+	float latency_ms = 0;                 //!< request -> acquired and copied
+	uint64_t stream_generation = 0;       //!< the stream it was asked of (CameraStats::stream_generation)
 };
 
 class CameraStream
@@ -165,17 +186,34 @@ public:
 	void
 	retry_controls();
 
+	/*!
+	 * Ask the runtime for a full-resolution still of the open stream (any
+	 * thread; the worker makes the call). Returns a ticket, or 0 when a still
+	 * cannot be asked for now (@p why: a runtime before v8, no stream, another
+	 * still in flight).
+	 */
+	uint64_t
+	request_still(std::string *why);
+	//! The still of @p ticket once it is there (ok or failed); false meanwhile.
+	bool
+	take_still(uint64_t ticket, StillResult *out);
+	//! Give up on @p ticket (a timeout): the runtime's copy is released.
+	void
+	cancel_still(uint64_t ticket);
+
 private:
 	struct PendingEvent
 	{
 		enum Kind
 		{
 			Ended,
-			State
+			State,
+			StillReady,
+			StillFailed,
 		} kind;
 		XrStereoCameraStreamDXR stream;
-		uint64_t camera_id;
-		int32_t value; //!< end reason or state
+		uint64_t camera_id; //!< State: the camera; Still*: the runtime's request id
+		int32_t value; //!< end reason, state, or the still's failure XrResult
 	};
 	struct PoolEntry
 	{
@@ -209,6 +247,12 @@ private:
 	apply_new_calibration(const RawCalibration &rcal, uint32_t generation);
 	void
 	apply_controls(bool reapply_all);
+	void
+	service_still();
+	void
+	still_ready(uint64_t request_id, XrStereoCameraStreamDXR stream);
+	void
+	still_done(StillResult r);
 
 	XrInstance instance_ = XR_NULL_HANDLE;
 	XrSystemId system_ = XR_NULL_SYSTEM_ID;
@@ -228,6 +272,10 @@ private:
 	PFN_xrEnumerateStereoCameraModesDXR modes_ = nullptr;
 	PFN_xrSetStereoCameraControlsDXR set_controls_ = nullptr;
 	PFN_xrReleaseStereoCameraControlsDXR release_controls_ = nullptr;
+	PFN_xrRequestStereoCameraStillDXR request_still_ = nullptr;
+	PFN_xrAcquireStereoCameraStillDXR acquire_still_ = nullptr;
+	PFN_xrReleaseStereoCameraStillDXR release_still_ = nullptr;
+	bool stills_ = false; //!< the three still entry points exist
 
 	std::thread thread_;
 	std::atomic<bool> quit_{false};
@@ -294,6 +342,16 @@ private:
 	ControlWish wish_;          //!< what the app wants (set_controls)
 	uint64_t wish_seq_ = 0, wish_applied_seq_ = 0;
 	bool retry_controls_ = false;
+	// Stills (mutex_): one in flight at a time.
+	uint64_t still_next_ticket_ = 1;
+	uint64_t still_ticket_ = 0;        //!< the ticket being served (0 = none)
+	bool still_asked_ = false;         //!< the worker made the request
+	StillRequests still_req_;          //!< the runtime's request: id + the stream handle it was made on
+	std::vector<std::pair<uint64_t, uint64_t>> still_releases_; //!< (id, stream) released by the worker, once each
+	int64_t still_t0_ = 0;
+	uint64_t still_gen_ = 0;           //!< the stream generation at the request
+	StillResult still_result_;
+	bool still_have_result_ = false;
 };
 
 } // namespace dxrcam

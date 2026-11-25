@@ -86,6 +86,20 @@ public:
 	void
 	wait_idle();
 
+	/*!
+	 * For the NEXT render_and_submit only: also wait on @p wait (at @p stage) and
+	 * signal @p signal (VK_NULL_HANDLE = none). The capture stage records into the
+	 * frame's command buffer an image of the video encoder's surface: the one
+	 * submission waits for that image's acquire and signals its present.
+	 */
+	void
+	add_submit_sync(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore signal)
+	{
+		extra_wait_ = wait;
+		extra_stage_ = stage;
+		extra_signal_ = signal;
+	}
+
 private:
 	struct Target
 	{
@@ -135,6 +149,8 @@ private:
 	std::string dump_path_;
 	std::atomic<int> dump_workers_{0};
 	std::unordered_map<VkImage, Target> targets_;
+	VkSemaphore extra_wait_ = VK_NULL_HANDLE, extra_signal_ = VK_NULL_HANDLE;
+	VkPipelineStageFlags extra_stage_ = 0;
 };
 
 } // namespace dxrcam

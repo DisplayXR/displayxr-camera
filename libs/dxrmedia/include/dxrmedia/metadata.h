@@ -64,12 +64,16 @@ struct CalibrationRectified {
 	double fx = 0, fy = 0, cxLeft = 0, cxRight = 0, cy = 0;
 	std::array<double, 9> rLeft{{1, 0, 0, 0, 1, 0, 0, 0, 1}};
 	std::array<double, 9> rRight{{1, 0, 0, 0, 1, 0, 0, 0, 1}};
+	// FORMAT.md 1.5 (additive): the vertical row refinement applied after the
+	// rotations, in normalised rectified units: D(y) = verticalOffset + verticalSlope * y
+	// (right minus left, +y down), split symmetrically between the eyes. Absent = none.
+	std::optional<double> verticalOffset, verticalSlope;
 };
 
 struct Calibration {
 	std::optional<CalibrationRaw> raw;
 	std::optional<CalibrationRectified> rectified;
-	std::string source;                     // measured | factory
+	std::string source;                     // measured | factory | unknown
 	std::string sourceId;                   // free text
 };
 
@@ -89,7 +93,10 @@ struct StereoMeta {
 	std::string facing;                     // front | rear | external
 	std::optional<double> focusDistanceMm;
 	std::optional<int64_t> captureTimeLeftNs, captureTimeRightNs;
-	std::string calibrationSource;          // measured | factory | none
+	std::string calibrationSource;          // measured | factory | unknown | none
+	std::string cameraName;                 // dxr:CameraName: the source's own label (from the runtime)
+	std::string pixelSource;                // dxr:PixelSource: still | stream
+	std::optional<bool> sourceLossy;        // dxr:SourceLossy: the pixels went through lossy compression before rectification
 	// dxr:Calibration. On write: `calibration` is serialised if set, else
 	// `calibrationJson` is written verbatim if non-empty. On read: both are filled
 	// (`calibration` only when the JSON parses).

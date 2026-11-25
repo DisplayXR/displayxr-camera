@@ -410,6 +410,7 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 	const Target *t = target_for(image, image_w, image_h);
 	if (t == nullptr) {
 		vkEndCommandBuffer(cmd);
+		extra_wait_ = extra_signal_ = VK_NULL_HANDLE; // not submitted: the caller handles its own sync
 		return false;
 	}
 
@@ -552,9 +553,19 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 	VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &cmd;
+	if (extra_wait_ != VK_NULL_HANDLE) {
+		si.waitSemaphoreCount = 1;
+		si.pWaitSemaphores = &extra_wait_;
+		si.pWaitDstStageMask = &extra_stage_;
+	}
+	if (extra_signal_ != VK_NULL_HANDLE) {
+		si.signalSemaphoreCount = 1;
+		si.pSignalSemaphores = &extra_signal_;
+	}
 	const VkResult r = vkQueueSubmit(ctx_.queue, 1, &si, fences_[slot]);
+	extra_wait_ = extra_signal_ = VK_NULL_HANDLE;
 	if (r != VK_SUCCESS) {
-		LOGE("preview: vkQueueSubmit -> %d", (int)r);
+		LOGE("preview: vkQueueSubmit -> %d", (int)r); // (extra sync was cleared above: not signalled)
 		return false;
 	}
 	return true;
