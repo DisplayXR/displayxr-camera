@@ -239,6 +239,15 @@ in, then moved back before `mdat` when the old `moov` plus the `free` boxes afte
 it can hold it; otherwise `moov` stays at the end (the file is no longer "fast
 start"). Every step leaves a playable file.
 
+**Fast start.** A clip PUBLISHED to the gallery (`DCIM/DisplayXR/`) is fast start:
+its top-level boxes are `ftyp`, `moov`, the XMP `uuid` (and any other non-media box),
+then the media data (`mdat`), so a reader can start playing before it has the
+whole file (a clip whose `moov` was already in front is copied as it is, `free`
+boxes included). The writer makes this order in the copy that
+publishes the clip (`mp4_copy_faststart_fd`: chunk offsets moved, sample bytes
+unchanged). A clip in the camera's private storage, as the muxer and the post-pass
+left it, may have its `moov` at the end; a reader must accept both.
+
 ### 3.3 Timed metadata sample (version 1, 32 bytes, little-endian)
 
 | Offset | Type | Field |

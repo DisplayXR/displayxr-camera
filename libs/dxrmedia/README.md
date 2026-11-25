@@ -88,6 +88,14 @@ locale) shortest round-trip decimals, never in exponent form; magnitudes below
 - Low-level pieces, each safe alone: `mp4_add_st3d`, `mp4_write_xmp`,
   `mp4_write_xmp_packet`. Either order works; if you need both, call
   `mp4_finalize` instead.
+- **`mp4_copy_faststart(src, dst)` / `mp4_copy_faststart_fd(srcFd, dstFd)`** — a
+  fast-start COPY of a finished MP4 (FORMAT.md 3.2: what the gallery gets): `ftyp`,
+  `moov` with every `stco`/`co64` entry moved (an `stco` that would overflow becomes
+  `co64`), the boxes after the media (XMP `uuid`), then the `mdat`s (32- or 64-bit size,
+  size-0 last) streamed in 1 MiB chunks; `free`/`skip` dropped. Only `moov` is held in
+  memory, no temporary file, the source is never modified. A `moov` already in front: a
+  plain copy. False on any failure (the destination is then partial: fall back to a
+  plain copy). `dxrmedia-faststart in.mp4 out.mp4` is the same from a shell.
 - `mp4_probe(path | fd, Mp4Info&)` — top-level boxes, tracks (handler, sample
   entry, `mett` MIME, `st3d`), the XMP packet and which track is the DisplayXR
   metadata track. `mp4_read_samples(path | fd, trackId, max, samples)` — raw
