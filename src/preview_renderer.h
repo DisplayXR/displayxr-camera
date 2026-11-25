@@ -17,6 +17,7 @@
 #include "overlay.h"
 #include "stereo_source.h"
 #include "view_math.h"
+#include "deferred_release.h"
 #include "vk_util.h"
 
 #include <atomic>
@@ -138,6 +139,15 @@ private:
 	uint32_t prof_gpu_n_ = 0;
 
 public:
+	//! An External pair could not be drawn (no pipeline for its conversion): the
+	//! caller goes back to the CPU path. Reading clears it.
+	bool
+	take_external_failure()
+	{
+		const bool f = ext_failed_;
+		ext_failed_ = false;
+		return f;
+	}
 	//! Per frame means since the last call, ms: GPU, overlay prepare (CPU), vkQueueSubmit (CPU).
 	void
 	take_profile(float *gpu_ms, float *overlay_ms, float *queue_ms, uint32_t frames);
@@ -156,7 +166,9 @@ private:
 	VkDescriptorSet eye_sets_[kMaxFrames][2] = {};
 	// PixelKind::External (an imported hardware buffer): the same shader through
 	// a layout whose image bindings carry the Y'CbCr sampler, immutable.
-	VkSampler ext_sampler_ = VK_NULL_HANDLE;
+	uint64_t ext_gen_ = 0;
+	bool ext_failed_ = false;
+	DeferredRelease later_; //!< objects the frames in flight may still use
 	VkDescriptorSetLayout ext_layout_ = VK_NULL_HANDLE;
 	VkPipelineLayout ext_pl_ = VK_NULL_HANDLE;
 	VkPipeline ext_pipe_ = VK_NULL_HANDLE;
@@ -165,7 +177,7 @@ private:
 	VkPipeline
 	build_eye_pipeline(VkPipelineLayout layout);
 	bool
-	ensure_external(VkSampler ycbcr);
+	ensure_external(VkSampler ycbcr, uint64_t gen);
 	void
 	destroy_external();
 	VkBufferMem rect_ubo_[kMaxFrames]; //!< per slot: the RAW pair's rectification map

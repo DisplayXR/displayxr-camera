@@ -16,6 +16,7 @@
  */
 #pragma once
 
+#include "deferred_release.h"
 #include "stereo_source.h"
 #include "vk_util.h"
 #ifdef __ANDROID__
@@ -88,9 +89,13 @@ public:
 		hw_failed_ = false;
 		return f;
 	}
-	//! After a clip closes and the GPU is idle: forget its buffers.
+	//! After a clip closes: forget its buffers (once the frames in flight are done).
 	void
 	release_imports();
+	//! Every frame, after the slot's fence was waited for (also while Review is
+	//! closed: what it retired must still go).
+	void
+	frame_begun();
 
 private:
 	bool
@@ -117,6 +122,9 @@ private:
 	std::shared_ptr<const ClipFrame> held_[kMaxSlots]; //!< per slot: the frame its GPU work reads
 	bool hw_failed_ = false;
 	VkImageView ext_view_ = VK_NULL_HANDLE;
+	VkImage ext_image_ = VK_NULL_HANDLE;
+	uint64_t ext_gen_ = 0;
+	DeferredRelease later_;
 	VkSampler ext_sampler_ = VK_NULL_HANDLE;
 #ifdef __ANDROID__
 	AhbImporter ahb_;

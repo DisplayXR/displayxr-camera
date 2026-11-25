@@ -141,6 +141,7 @@ std::deque<std::string> g_player_requests;     //!< "uri\nmime": ACTION_VIEW, po
 std::atomic<bool> g_player_stills{false}, g_player_clips{false};
 std::atomic<bool> g_review_open{false};        //!< the activity's back key goes to Review
 std::atomic<bool> g_review_back{false};
+std::atomic<bool> g_review_pause{false};       //!< the activity paused / stopped: Review's clip stops playing
 JavaVM *g_vm = nullptr;
 jclass g_activity_class = nullptr;             //!< global ref, cached on the UI thread
 jmethodID g_open_for_read = nullptr, g_delete_uri = nullptr, g_list_captures = nullptr, g_thumbnail_for = nullptr;
@@ -1249,6 +1250,7 @@ struct Run
 	void
 	maybe_dump(bool *dump_now, std::string *path)
 	{
+#ifdef DXRCAM_DEBUG_TRIGGERS
 		*dump_now = false;
 		uint64_t &frame = dump_frame;
 		if (++frame % 15 != 0 || g_files_dir.empty()) {
@@ -1256,6 +1258,15 @@ struct Run
 		}
 		const std::string trig = g_files_dir + "/dump_trigger";
 		if (access(trig.c_str(), F_OK) != 0) {
+			return;
+		}
+		// A Review command written before the dump must show in it: while one is
+		// waiting, or was applied in THIS frame (after this frame's picture was
+		// set up), the dump waits for the next poll. (The one stale depth-plane
+		// dump of the first tablet run: at 7 fps a poll came every 2 s, and the
+		// dump was read before the slider write.)
+		const bool review_pending = access((g_files_dir + "/review_trigger").c_str(), F_OK) == 0;
+		if (review_pending || review_applied_frame == dump_frame_index) {
 			return;
 		}
 		unlink(trig.c_str());
@@ -1287,6 +1298,10 @@ struct Run
 		LOGW("dump: conv applied %.4f (valid %d) target %.4f mode %u; near %.4f screen %.4f far %.4f; rot %u",
 		     g_applied_conv.load(), (int)g_conv_valid.load(), s.target, (unsigned)s.mode, s.near_d, s.screen_d, s.far_d,
 		     g_upright_rot.load());
+#else
+		*dump_now = false; // release build: no dump trigger (compiled out)
+		(void)path;
+#endif
 	}
 
 	// The UI for this frame: touches go to camui FIRST, then its intents are
@@ -1602,6 +1617,7 @@ struct Run
 	void
 	poll_capture_trigger()
 	{
+#ifdef DXRCAM_DEBUG_TRIGGERS
 		// Debuggable builds only (review 2 #8): a release build ignores the file.
 		if (!g_debuggable.load() || ++capture_trigger_frame % 15 != 0 || g_files_dir.empty()) {
 			return;
@@ -1634,6 +1650,9 @@ struct Run
 			g_host_ui.mode = cmd == "video" ? camui::Mode::Video : camui::Mode::Photo;
 		}
 		on_shutter();
+#else
+		// Release build: the trigger file is not even looked at (compiled out).
+#endif
 	}
 
 	//! The capture stage's state as the UI shows it (render thread, every frame).
@@ -1641,9 +1660,12 @@ struct Run
 	//! ReviewHost::debug command (open, next, prev, play, pause, scrub 0.5,
 	//! plane 0.6, 2d, 3d, player, post, delete, back). Debuggable builds only.
 	uint32_t review_trigger_frame = 0;
+	uint64_t dump_frame_index = 0;       //!< debug: the render loop's frame count
+	uint64_t review_applied_frame = ~0ull; //!< debug: the frame a review trigger was applied in
 	void
 	poll_review_trigger()
 	{
+#ifdef DXRCAM_DEBUG_TRIGGERS
 		if (!g_debuggable.load() || ++review_trigger_frame % 15 != 0 || g_files_dir.empty()) {
 			return;
 		}
@@ -1666,6 +1688,10 @@ struct Run
 		}
 		g_review.debug(cmd, (double)mono_ns() / 1e9);
 		g_review_open = g_review.is_open();
+		review_applied_frame = dump_frame_index;
+#else
+		// Release build: compiled out.
+#endif
 	}
 
 	void
@@ -1796,6 +1822,7 @@ struct Run
 				if (XR_SUCCEEDED(r)) {
 					const int64_t tb0 = mono_ns();
 					slot = g_renderer.begin_frame(&cmd);
+					g_review.frame_begun(); // the slot's fence passed: Review's retired objects may go
 					if (g_capture_ready) {
 						// This slot's previous work finished: the clip's guard, and the
 						// encoder surface's release after a clip.
@@ -1912,6 +1939,7 @@ struct Run
 				bool dump = false;
 				std::string dump_path;
 				maybe_dump(&dump, &dump_path);
+				dump_frame_index++;
 
 				if (XR_SUCCEEDED(r)) {
 					if (g_capture_ready) {
@@ -1941,6 +1969,9 @@ struct Run
 					    mapping, dump ? dump_path.c_str() : nullptr);
 					if (g_capture_ready) {
 						g_video.present(submitted);
+					}
+					if (review && g_renderer.take_external_failure()) {
+						g_review.external_failed((double)mono_ns() / 1e9);
 					}
 					prof_submit += mono_ns() - ts0;
 					XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -2135,8 +2166,8 @@ struct Run
 			std::lock_guard<std::mutex> lk(g_publish_mutex);
 			g_publish_queue.push_back(r);
 		};
-		g_capture_host.thumbnail = [this](std::vector<uint8_t> px, uint32_t w, uint32_t h) {
-			g_captures.set_pending_thumbnail(px, w, h); // kept with its capture (a delete in Review brings it back)
+		g_capture_host.thumbnail = [this](const std::string &path, std::vector<uint8_t> px, uint32_t w, uint32_t h) {
+			g_captures.set_pending_thumbnail(path, px, w, h); // kept with ITS capture (a delete in Review brings it back)
 			g_cam_ui.set_thumbnail(std::move(px), w, h);
 		};
 		g_capture_host.feedback = [](CaptureFeedback f) { g_feedback = (int)f; };
@@ -2389,8 +2420,14 @@ struct Run
 				continue;
 			}
 			const bool have_window = g_window.load() != nullptr;
-			if (g_capture_ready && !(have_window && g_running && session_visible())) {
+			const bool shown = have_window && g_running && session_visible();
+			if (g_capture_ready && !shown) {
 				stop_recording("the app is no longer visible"); // never a clip the user cannot see being made
+			}
+			// Nor a clip that plays (and sounds) where nobody sees it: Home, another
+			// app (Open in Player), the screen off.
+			if (g_review_pause.exchange(false) || !shown) {
+				g_review.pause_playback(!shown ? "the app is no longer visible" : "the activity paused");
 			}
 			if (have_window && g_running) {
 				render_frame();
@@ -2442,6 +2479,8 @@ struct Run
 			}
 			break;
 		}
+		case APP_CMD_PAUSE:
+		case APP_CMD_STOP: g_review_pause = true; break;
 		default: break;
 		}
 	}
@@ -2774,15 +2813,25 @@ Java_com_displayxr_camera_MainActivity_nativeOnPublished(JNIEnv *env, jclass, js
 	const char *u = uri != nullptr ? env->GetStringUTFChars(uri, nullptr) : nullptr;
 	const char *p = path != nullptr ? env->GetStringUTFChars(path, nullptr) : nullptr;
 	// The session's list follows the file into the gallery (Review reads it there).
-	const std::string gone = g_captures.published(p ? p : "", n ? n : "", u ? u : "", ok == JNI_TRUE);
+	const PublishOutcome po = g_captures.published(p ? p : "", n ? n : "", u ? u : "", ok == JNI_TRUE);
 	if (p != nullptr) {
 		env->ReleaseStringUTFChars(path, p);
 	}
-	if (!gone.empty()) {
+	if (!po.delete_uri.empty()) {
 		// Deleted in Review while it was being copied: its gallery row goes now.
-		const bool del = java_delete_uri(env, gone);
+		const bool del = java_delete_uri(env, po.delete_uri);
 		LOGW("capture: %s was deleted while it was being published: gallery entry %s", n ? n : "?",
 		     del ? "removed" : "NOT removed");
+	}
+	if (!po.unlink_path.empty()) {
+		// ... and its copy failed: the private file the publisher kept goes too
+		// (the start-up sweep would publish it again).
+		unlink(po.unlink_path.c_str());
+		unlink((po.unlink_path + ".xmp").c_str());
+		LOGW("capture: %s was deleted while it was being published: its unpublished file removed", n ? n : "?");
+	}
+	if (!po.tombstone.empty()) {
+		unlink(po.tombstone.c_str());
 	}
 	if (ok == JNI_TRUE) {
 		LOGW("capture: %s published to the gallery: %s", n ? n : "?", u ? u : "?");

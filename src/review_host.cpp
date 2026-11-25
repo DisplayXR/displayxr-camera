@@ -6,6 +6,7 @@
 #include "review_media.h"
 
 #include <fcntl.h>
+#include <cstdio>
 #include <unistd.h>
 
 #include <algorithm>
@@ -31,6 +32,7 @@ struct ReviewHost::Job
 	CaptureEntry entry;
 	uint32_t max_w = 1920;
 	bool hardware = false; //!< a clip: decode into hardware buffers
+	uint64_t gen = 0;      //!< load_gen_ when asked: stale (cancelled) once it moved
 	DeleteAction del;
 };
 
@@ -92,10 +94,7 @@ ReviewHost::destroy()
 		thread_.join();
 	}
 	drop_clip();
-	{
-		std::lock_guard<std::mutex> lk(mutex_);
-		results_.clear(); // a loaded clip still in a result closes here
-	}
+	cancel_loads(); // a loaded clip still in a result closes too
 	model_.close();
 	source_.destroy();
 	ready_ = false;
@@ -110,8 +109,7 @@ ReviewHost::drop_clip()
 	// Closing joins the decoder threads (a few ms, bounded by a codec call):
 	// off the render thread.
 	const bool hw = clip_->hardware();
-	ClipPlayer *p = clip_.release();
-	std::thread([p] { delete p; }).detach();
+	ClipPlayer::close_async(std::move(clip_));
 	clip_id_ = 0;
 	if (hw) {
 		source_.release_imports(); // its buffers (waits for the GPU once)
@@ -143,6 +141,7 @@ ReviewHost::run(const ReviewCommands &c, double now)
 	if (c.unload || c.close || c.load) {
 		source_.clear();
 		drop_clip();
+		cancel_loads(); // a load in flight is for something no longer asked for
 	}
 	if (c.delete_id) {
 		auto j = std::make_shared<Job>();
@@ -181,6 +180,7 @@ ReviewHost::run(const ReviewCommands &c, double now)
 			j->entry = e;
 			j->max_w = display_w_;
 			j->hardware = source_.hardware_frames() && !hw_disabled_;
+			j->gen = load_gen_.load();
 			{
 				std::lock_guard<std::mutex> lk(mutex_);
 				// Latest wins: a load still waiting is replaced (stepping fast).
@@ -271,6 +271,13 @@ ReviewHost::worker()
 			if (a.dequeue && platform_.dequeue_publish) {
 				platform_.dequeue_publish(a.unlink_path);
 			}
+			if (!a.tombstone.empty()) {
+				// Being published: the publisher's report finishes the delete; until
+				// then this marker keeps the start-up sweep from publishing it.
+				if (FILE *f = std::fopen(a.tombstone.c_str(), "wb")) {
+					std::fclose(f);
+				}
+			}
 			if (!a.unlink_path.empty()) {
 				unlink(a.unlink_path.c_str());
 				unlink((a.unlink_path + ".xmp").c_str());
@@ -327,6 +334,15 @@ ReviewHost::worker()
 			std::string err;
 			ReviewMedia m;
 			load_review_clip_meta(fd, &m, &err);
+			// The last clip's decoder must be gone first (closing on its own
+			// thread): two 3840x1440 decoders at once can starve the new one.
+			if (!ClipPlayer::wait_for_closes(3000)) {
+				LOGW("review: the previous clip is still closing after 3 s: opening anyway");
+			}
+			if (j->gen != load_gen_.load()) {
+				::close(fd); // cancelled while it waited (Back, another capture)
+				continue;
+			}
 			auto p = std::make_unique<ClipPlayer>();
 			if (p->open(fd, m.has_convergence, m.as_shot, j->hardware, &err)) { // the player takes the fd
 				m.video = true;
@@ -342,8 +358,33 @@ ReviewHost::worker()
 				LOGW("review: %s: %s", e.name.c_str(), err.c_str());
 			}
 		}
-		std::lock_guard<std::mutex> lk(mutex_);
+		std::unique_lock<std::mutex> lk(mutex_);
+		if (j->gen != load_gen_.load() || quit_) {
+			// Cancelled (Review closed, or another capture asked for): nothing of
+			// it may stay alive behind the viewfinder (a started decoder, its
+			// threads, its fd, its reader's buffers).
+			lk.unlock();
+			ClipPlayer::close_async(std::move(r->clip));
+			continue;
+		}
 		results_.push_back(r);
+	}
+}
+
+void
+ReviewHost::cancel_loads()
+{
+	load_gen_++;
+	std::deque<std::shared_ptr<Result>> rs;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		for (auto it = jobs_.begin(); it != jobs_.end();) {
+			it = (*it)->kind == Job::Kind::Load ? jobs_.erase(it) : it + 1;
+		}
+		rs.swap(results_);
+	}
+	for (auto &r : rs) {
+		ClipPlayer::close_async(std::move(r->clip));
 	}
 }
 
@@ -360,8 +401,7 @@ ReviewHost::frame(VkCommandBuffer cmd, uint32_t slot, float canvas_aspect, doubl
 	for (auto &r : rs) {
 		if (r->id != model_.current()) {
 			if (r->clip) {
-				ClipPlayer *p = r->clip.release();
-				std::thread([p] { delete p; }).detach();
+				ClipPlayer::close_async(std::move(r->clip));
 			}
 			continue;
 		}
@@ -376,6 +416,16 @@ ReviewHost::frame(VkCommandBuffer cmd, uint32_t slot, float canvas_aspect, doubl
 		}
 	}
 	run(model_.tick(captures_->newest_first(), now), now);
+
+	// A decoder that never came up (or ended without a picture): say so, with a
+	// retry, instead of a black picture.
+	std::string clip_error;
+	if (clip_ && clip_->failed(&clip_error)) {
+		LOGW("review: the clip (capture %llu) cannot be played: %s", (unsigned long long)clip_id_, clip_error.c_str());
+		model_.playback_failed(clip_id_, ReviewModel::kCannotPlay);
+		drop_clip();
+		source_.clear();
+	}
 
 	float frame_conv = 0;
 	bool frame_valid = false;
@@ -392,10 +442,7 @@ ReviewHost::frame(VkCommandBuffer cmd, uint32_t slot, float canvas_aspect, doubl
 			// The device cannot sample the decoder's buffers: this clip and
 			// the next ones on the CPU path.
 			hw_disabled_ = true;
-			drop_clip();
-			ReviewCommands c;
-			c.load = model_.current();
-			run(c, now);
+			run(model_.reload("review: reloading the clip on the CPU path"), now);
 		}
 		return false;
 	}
@@ -437,6 +484,35 @@ ReviewHost::frame(VkCommandBuffer cmd, uint32_t slot, float canvas_aspect, doubl
 	return true;
 }
 
+void
+ReviewHost::frame_begun()
+{
+	if (ready_) {
+		source_.frame_begun();
+	}
+}
+
+void
+ReviewHost::external_failed(double now)
+{
+	if (hw_disabled_ || !clip_) {
+		return;
+	}
+	hw_disabled_ = true;
+	run(model_.reload("review: the imported frames cannot be drawn: reloading the clip on the CPU path"), now);
+}
+
+void
+ReviewHost::pause_playback(const char *why)
+{
+	if (!clip_ || !clip_->playing()) {
+		return;
+	}
+	clip_->pause();
+	model_.set_playback(false, clip_->position());
+	LOGW("review: playback paused (%s)", why);
+}
+
 camui::ReviewState
 ReviewHost::ui_state(int64_t now_ms, int32_t utc_offset_min) const
 {
@@ -455,6 +531,7 @@ ReviewHost::on_intents(const std::vector<camui::Intent> &intents, double now)
 void
 ReviewHost::debug(const std::string &cmd, double now)
 {
+#ifdef DXRCAM_DEBUG_TRIGGERS
 	LOGW("debug: review trigger \"%s\"", cmd.c_str());
 	using K = camui::IntentKind;
 	auto intent = [](K k, float v = 0, camui::Phase ph = camui::Phase::None) {
@@ -495,6 +572,10 @@ ReviewHost::debug(const std::string &cmd, double now)
 	} else {
 		LOGW("debug: review trigger: unknown command");
 	}
-}
+#else
+	(void)cmd; // release build: compiled out
+	(void)now;
+#endif
+	}
 
 } // namespace dxrcam

@@ -13,7 +13,7 @@ ReviewSource::init(const VkCtx &ctx, uint32_t slots)
 	ctx_ = ctx;
 	slots_ = slots > kMaxSlots ? kMaxSlots : slots;
 #ifdef __ANDROID__
-	ahb_.init(ctx);
+	ahb_.init(ctx, &later_, slots_ + 1);
 #endif
 	return true;
 }
@@ -29,21 +29,39 @@ ReviewSource::hardware_frames() const
 }
 
 void
+ReviewSource::frame_begun()
+{
+	later_.frame_begun();
+}
+
+void
 ReviewSource::release_imports()
 {
-	if (ctx_.device != VK_NULL_HANDLE) {
-		vkDeviceWaitIdle(ctx_.device);
-	}
+	// The frames in flight may still sample the clip's buffers: its images (and
+	// the decoder's buffers they hold) go once those frames completed. No device
+	// wait: the runtime shares the device and queue (src/deferred_release.h).
+	std::vector<std::shared_ptr<const ClipFrame>> keep;
 	for (auto &h : held_) {
+		if (h) {
+			keep.push_back(std::move(h));
+		}
 		h.reset();
 	}
+	if (hw_frame_) {
+		keep.push_back(std::move(hw_frame_));
+	}
 	hw_frame_.reset();
+	if (!keep.empty()) {
+		auto k = std::make_shared<std::vector<std::shared_ptr<const ClipFrame>>>(std::move(keep));
+		later_.retire([k] { k->clear(); }, slots_ + 1);
+	}
 	ext_view_ = VK_NULL_HANDLE;
+	ext_image_ = VK_NULL_HANDLE;
 	if (shown_ == Shown::External) {
 		shown_ = Shown::None;
 	}
 #ifdef __ANDROID__
-	ahb_.clear();
+	ahb_.retire_all();
 #endif
 }
 
@@ -56,6 +74,7 @@ ReviewSource::destroy()
 	vk_destroy_image(ctx_, &rgba_);
 	vk_destroy_image(ctx_, &y_);
 	vk_destroy_image(ctx_, &uv_);
+	later_.flush(); // the device is idle (destroy's contract)
 	for (auto &h : held_) {
 		h.reset();
 	}
@@ -104,9 +123,12 @@ ReviewSource::ensure(VkImageMem *img, uint32_t w, uint32_t h, VkFormat f)
 		return true;
 	}
 	if (img->image != VK_NULL_HANDLE) {
-		// Another capture's size: frames in flight may still sample the old image.
-		vkDeviceWaitIdle(ctx_.device);
-		vk_destroy_image(ctx_, img);
+		// Another capture's size: frames in flight may still sample the old image;
+		// it goes once they completed (no device wait, src/deferred_release.h).
+		const VkCtx c = ctx_;
+		VkImageMem old = *img;
+		later_.retire([c, old]() mutable { vk_destroy_image(c, &old); }, slots_ + 1);
+		*img = VkImageMem();
 	}
 	if (!vk_create_sampled_image(ctx_, w, h, f, img)) {
 		LOGE("review: cannot create a %ux%u texture", w, h);
@@ -174,16 +196,24 @@ ReviewSource::prepare(VkCommandBuffer cmd, uint32_t slot, bool two_d, RectifiedS
 #ifdef __ANDROID__
 		AhbImporter::Imported im;
 		VkSampler smp = VK_NULL_HANDLE;
-		if (!ahb_.import(frame->buffer, &im, &smp)) {
+		uint64_t gen = 0;
+		if (!ahb_.import(frame->buffer, &im, &smp, &gen)) {
 			if (!hw_failed_) {
 				LOGW("review: a decoded frame cannot be imported: back to the CPU path");
 			}
 			hw_failed_ = true;
 			return false;
 		}
+		// The frame shown until now goes back to the decoder's side (its image is
+		// read by the frames before this one only; queue order covers them).
+		if (ext_image_ != VK_NULL_HANDLE) {
+			ahb_.release(cmd, ext_image_);
+		}
 		ahb_.acquire(cmd, im.image);
+		ext_image_ = im.image;
 		ext_view_ = im.view;
 		ext_sampler_ = smp;
+		ext_gen_ = gen;
 		ext_sx_ = (float)frame->w / (float)im.w;
 		ext_sy_ = (float)frame->h / (float)im.h;
 		hw_frame_ = frame;
@@ -232,6 +262,7 @@ ReviewSource::prepare(VkCommandBuffer cmd, uint32_t slot, bool two_d, RectifiedS
 			s.plane0 = ext_view_;
 			s.plane1 = ext_view_; // bound, unused
 			p.ycbcr_sampler = ext_sampler_;
+			p.ycbcr_gen = ext_gen_;
 		} else if (shown_ == Shown::Still) {
 			p.kind = PixelKind::Rgba;
 			s.plane0 = rgba_.view;

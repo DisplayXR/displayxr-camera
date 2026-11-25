@@ -186,7 +186,51 @@ repack(const uint8_t *src, size_t size, const OutLayout &L, ClipFrame *out)
 	return true;
 }
 
+// Closes in flight (ClipPlayer::close_async / wait_for_closes).
+std::mutex g_close_mutex;
+std::condition_variable g_close_cv;
+int g_closing = 0;
+
 } // namespace
+
+void
+ClipPlayer::close_async(std::unique_ptr<ClipPlayer> p)
+{
+	if (!p) {
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lk(g_close_mutex);
+		g_closing++; // counted before the thread exists: a waiter cannot miss it
+	}
+	ClipPlayer *raw = p.release();
+	std::thread([raw] {
+		delete raw;
+		std::lock_guard<std::mutex> lk(g_close_mutex);
+		g_closing--;
+		g_close_cv.notify_all();
+	}).detach();
+}
+
+bool
+ClipPlayer::wait_for_closes(int timeout_ms)
+{
+	std::unique_lock<std::mutex> lk(g_close_mutex);
+	return g_close_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [] { return g_closing == 0; });
+}
+
+bool
+ClipPlayer::failed(std::string *error) const
+{
+	if (codec_state_.load() >= 0) {
+		return false;
+	}
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (error != nullptr) {
+		*error = codec_error_;
+	}
+	return true;
+}
 
 ClipPlayer::~ClipPlayer()
 {
@@ -207,6 +251,8 @@ ClipPlayer::open(int fd, bool has_static_conv, float static_conv, bool hardware,
 	close();
 	fd_ = fd;
 	hardware_ = hardware;
+	codec_state_ = 0;
+	audio_active_ = false;
 	struct stat st;
 	if (fd_ < 0 || fstat(fd_, &st) != 0 || st.st_size <= 0) {
 		if (error) {
@@ -229,6 +275,21 @@ ClipPlayer::open(int fd, bool has_static_conv, float static_conv, bool hardware,
 	AMediaFormat_getInt32(vf, AMEDIAFORMAT_KEY_WIDTH, &w);
 	AMediaFormat_getInt32(vf, AMEDIAFORMAT_KEY_HEIGHT, &h);
 	AMediaFormat_delete(vf);
+	// The last video sample's time: the container's duration is one frame past
+	// it, so an exact seek to the very end would drop every frame (and leave
+	// the key frame's preview on screen). The last GOP is enough to read.
+	last_pts_us_ = -1;
+	AMediaExtractor_seekTo(probe, std::max<int64_t>(0, dur_us), AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
+	for (int guard = 0; guard < 100000; guard++) {
+		const int64_t t = AMediaExtractor_getSampleTime(probe);
+		if (t < 0) {
+			break;
+		}
+		last_pts_us_ = std::max(last_pts_us_, t);
+		if (!AMediaExtractor_advance(probe)) {
+			break;
+		}
+	}
 	// Sound?
 	has_audio_ = false;
 	const size_t n = AMediaExtractor_getTrackCount(probe);
@@ -432,7 +493,9 @@ ClipPlayer::frame()
 	std::lock_guard<std::mutex> lk(mutex_);
 	const double now = now_s();
 	clock_.tick(now);
-	const int64_t pos_us = (int64_t)(clock_.position(now) * 1e6) + (clock_.playing() && has_audio_ ? av_follow_us_ : 0);
+	// The picture follows the presented sound; without sound (no output, a
+	// disconnect being handled, the start of playback) it runs on the wall clock.
+	const int64_t pos_us = clip_picture_time_us(clock_.position(now), clock_.playing(), audio_active_, av_follow_us_);
 	bool popped = false;
 	// The first frame after a seek shows at once (the key frame while scrubbing,
 	// the target frame after it); after that, every frame when it is due.
@@ -466,10 +529,16 @@ ClipPlayer::frame()
 void
 ClipPlayer::video_main()
 {
+	auto fail = [this](const char *why) {
+		LOGW("review: %s", why);
+		std::lock_guard<std::mutex> lk(mutex_);
+		codec_error_ = why;
+		codec_state_ = -1;
+	};
 	AMediaFormat *fmt = nullptr;
 	AMediaExtractor *ex = open_track(fd_, length_, "video/", false, &fmt, nullptr);
 	if (ex == nullptr) {
-		LOGW("review: the clip's video track does not open");
+		fail("the clip's video track does not open");
 		return;
 	}
 	const char *mime = nullptr;
@@ -489,17 +558,34 @@ ClipPlayer::video_main()
 			hardware_ = false;
 		}
 	}
-	AMediaCodec *codec = mime ? AMediaCodec_createDecoderByType(mime) : nullptr;
-	if (codec == nullptr || AMediaCodec_configure(codec, fmt, window, nullptr, 0) != AMEDIA_OK ||
-	    AMediaCodec_start(codec) != AMEDIA_OK) {
-		LOGW("review: no decoder for %s", mime ? mime : "?");
-		if (codec != nullptr) {
-			AMediaCodec_delete(codec);
+	// The decoder; a codec that will not render into the reader decodes to CPU
+	// frames instead (the same codec, ByteBuffer output).
+	AMediaCodec *codec = nullptr;
+	for (int attempt = 0; attempt < 2 && codec == nullptr; attempt++) {
+		codec = mime ? AMediaCodec_createDecoderByType(mime) : nullptr;
+		if (codec == nullptr) {
+			break;
 		}
+		if (AMediaCodec_configure(codec, fmt, window, nullptr, 0) == AMEDIA_OK && AMediaCodec_start(codec) == AMEDIA_OK) {
+			break;
+		}
+		AMediaCodec_delete(codec);
+		codec = nullptr;
+		if (window == nullptr) {
+			break;
+		}
+		LOGW("review: the decoder does not render into the image reader: CPU frames");
+		reader.reset();
+		window = nullptr;
+		hardware_ = false;
+	}
+	if (codec == nullptr) {
 		AMediaFormat_delete(fmt);
 		AMediaExtractor_delete(ex);
+		fail(mime ? "no decoder for this clip" : "the clip's video has no type");
 		return;
 	}
+	codec_state_ = 1;
 	OutLayout layout;
 	read_layout(fmt, &layout);
 	// The codec-specific data (HEVC VPS/SPS/PPS): a flush before the decoder's
@@ -519,6 +605,7 @@ ClipPlayer::video_main()
 	bool queued_any = false, got_format = false;
 
 	int dbg_warned = 0;
+	uint64_t pictures = 0; //!< ever queued: none by the end of the stream = a decoder failure
 	uint64_t gen = 0;
 	int64_t drop_before = -1;
 	bool in_eos = false, out_eos = false, first_after_seek = true;
@@ -530,7 +617,8 @@ ClipPlayer::video_main()
 			if (seek_gen_ != gen) {
 				gen = seek_gen_;
 				to = seek_to_;
-				drop_before = seek_exact_ ? (int64_t)(to * 1e6) - 1000 : -1;
+				// An exact seek past the last frame's time lands ON the last frame.
+				drop_before = seek_exact_ ? clip_seek_keep_from_us(to, last_pts_us_) : -1;
 				reseek = true;
 				queue_.clear();
 			} else if (queue_.size() >= kQueueFrames || out_eos) {
@@ -639,6 +727,7 @@ ClipPlayer::video_main()
 						first_after_seek = false;
 						queue_.push_back(std::move(f));
 						stats_.decoded++;
+						pictures++;
 					}
 				} else if (img != nullptr) {
 					AImage_delete(img);
@@ -646,6 +735,9 @@ ClipPlayer::video_main()
 			}
 			if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
 				out_eos = true;
+				if (pictures == 0) {
+					fail("the decoder ended the clip without a picture");
+				}
 			}
 			continue;
 		}
@@ -662,11 +754,15 @@ ClipPlayer::video_main()
 					first_after_seek = false;
 					queue_.push_back(std::move(f));
 					stats_.decoded++;
+					pictures++;
 				}
 			}
 		}
 		if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
 			out_eos = true;
+			if (pictures == 0) {
+				fail("the decoder ended the clip without a picture");
+			}
 		}
 		AMediaCodec_releaseOutputBuffer(codec, (size_t)ob, false);
 	}
@@ -711,21 +807,45 @@ ClipPlayer::audio_main()
 	}
 	AMediaFormat_delete(fmt);
 	bool queued_any = false, got_format = false;
-	AAudioStreamBuilder *b = nullptr;
-	AAudioStream *stream = nullptr;
-	if (AAudio_createStreamBuilder(&b) == AAUDIO_OK) {
-		AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-		AAudioStreamBuilder_setChannelCount(b, channels);
-		AAudioStreamBuilder_setSampleRate(b, rate);
-		AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_MEDIA);
-		AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_MOVIE);
-		if (AAudioStreamBuilder_openStream(b, &stream) != AAUDIO_OK) {
-			stream = nullptr;
+	auto open_stream = [&]() -> AAudioStream * {
+		AAudioStreamBuilder *b = nullptr;
+		AAudioStream *st = nullptr;
+		if (AAudio_createStreamBuilder(&b) == AAUDIO_OK) {
+			AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+			AAudioStreamBuilder_setChannelCount(b, channels);
+			AAudioStreamBuilder_setSampleRate(b, rate);
+			AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_MEDIA);
+			AAudioStreamBuilder_setContentType(b, AAUDIO_CONTENT_TYPE_MOVIE);
+			if (AAudioStreamBuilder_openStream(b, &st) != AAUDIO_OK) {
+				st = nullptr;
+			}
+			AAudioStreamBuilder_delete(b);
 		}
-		AAudioStreamBuilder_delete(b);
-	}
+		return st;
+	};
+	// Stop the sound in order: pause (wait until paused), then drop what was
+	// queued (a flush is only valid once paused).
+	auto stop_sound = [&](AAudioStream *st) {
+		audio_active_ = false;
+		if (st == nullptr) {
+			return;
+		}
+		AAudioStream_requestPause(st);
+		aaudio_stream_state_t next = AAUDIO_STREAM_STATE_UNINITIALIZED;
+		for (aaudio_stream_state_t cur = AAudioStream_getState(st);
+		     cur == AAUDIO_STREAM_STATE_PAUSING || cur == AAUDIO_STREAM_STATE_STARTED || cur == AAUDIO_STREAM_STATE_STARTING;
+		     cur = next) {
+			if (AAudioStream_waitForStateChange(st, cur, &next, 200000000LL) != AAUDIO_OK) {
+				break;
+			}
+		}
+		if (AAudioStream_getState(st) == AAUDIO_STREAM_STATE_PAUSED) {
+			AAudioStream_requestFlush(st);
+		}
+	};
+	AAudioStream *stream = open_stream();
 	if (stream == nullptr) {
-		LOGW("review: no audio output: the clip plays silent");
+		LOGW("review: no audio output: the clip plays silent (the picture runs on the wall clock)");
 	}
 
 	uint64_t gen = 0;
@@ -756,8 +876,8 @@ ClipPlayer::audio_main()
 			}
 		}
 		AMediaExtractor_seekTo(ex, (int64_t)(start * 1e6), AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
-		AAudioStream_requestFlush(stream);
-		AAudioStream_requestStart(stream);
+		AAudioStream_requestStart(stream); // paused and flushed (stop_sound) or freshly opened
+		bool disconnected = false;
 		const int64_t start_us = (int64_t)(start * 1e6);
 		const int64_t frames0 = AAudioStream_getFramesWritten(stream);
 		bool in_eos = false;
@@ -809,7 +929,13 @@ ClipPlayer::audio_main()
 					skip = std::min(frames, (start_us - info.presentationTimeUs) * rate / 1000000);
 				}
 				if (frames > skip) {
-					AAudioStream_write(stream, pcm + skip * channels, (int32_t)(frames - skip), 200000000LL);
+					const aaudio_result_t w =
+					    AAudioStream_write(stream, pcm + skip * channels, (int32_t)(frames - skip), 200000000LL);
+					if (w == AAUDIO_ERROR_DISCONNECTED) {
+						disconnected = true; // a route change (headphones, BT): reopen below
+					} else if (w > 0) {
+						audio_active_ = true;
+					}
 				}
 			}
 			// A/V: where the sound is (the device's presented frame) against the clock.
@@ -825,19 +951,31 @@ ClipPlayer::audio_main()
 					stats_.residual_ms = (float)((av - av_follow_us_ / 1e6) * 1e3);
 					// The picture follows the presented sound (a lip-sync offset is
 					// the output latency: constant; smoothed against timestamp jitter).
-					if (av < 0 && av > -0.5) {
-						av_follow_us_ = av_follow_us_ == 0 ? (int64_t)(av * 1e6)
-						                                    : (int64_t)(0.7 * av_follow_us_ + 0.3 * av * 1e6);
-					}
+					av_follow_us_ = clip_follow_update(av_follow_us_, av);
 				}
 			}
 			const bool eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
 			AMediaCodec_releaseOutputBuffer(codec, (size_t)ob, false);
-			if (eos) {
+			if (eos || disconnected) {
 				break;
 			}
 		}
-		AAudioStream_requestPause(stream);
+		if (disconnected) {
+			// The output went away: a new stream on the new route, the sound
+			// resumes where the (continuous) clock is now; until then the
+			// picture runs on the wall clock.
+			audio_active_ = false;
+			AAudioStream_close(stream);
+			stream = open_stream();
+			LOGW("review: the audio output was disconnected: %s", stream ? "reopened on the new route" : "no output now (silent)");
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				av_follow_us_ = 0; // the new route's latency is measured again
+			}
+			gen = 0; // restart from the clock's position while playing
+			continue;
+		}
+		stop_sound(stream);
 	}
 	if (stream != nullptr) {
 		AAudioStream_requestStop(stream);

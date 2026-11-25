@@ -60,7 +60,7 @@ foreach(t test_convergence test_view_math test_ui_inputs test_camui_state test_c
          test_gate test_frame_layout test_host_intents test_rectify
          test_camera_modes test_focus test_rate_limit
          test_refinement test_capture_geometry test_capture_meta test_recording test_thumbnail
-         test_still_logic test_capture_sweep test_capture_list test_review_model test_review_media)
+         test_still_logic test_capture_sweep test_capture_list test_review_model test_review_media test_deferred_release)
     add_executable(${t} ${t}.cpp)
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})

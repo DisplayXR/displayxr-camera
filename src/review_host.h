@@ -29,6 +29,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -83,6 +84,17 @@ public:
 	void
 	back();
 	//! The player app takes stills / clips (the activity resolves it).
+	//! Stop the clip's playback (picture and sound) because the app went out of
+	//! sight; it stays paused where it was. Render thread.
+	void
+	pause_playback(const char *why);
+	//! Every rendered frame, right after the slot's fence was waited for (Review
+	//! open or not): releases what the frames in flight no longer use.
+	void
+	frame_begun();
+	//! The renderer could not draw the imported frames: the clip again, CPU path.
+	void
+	external_failed(double now);
 	void
 	set_player_available(bool stills, bool clips)
 	{
@@ -138,7 +150,11 @@ private:
 	bool quit_ = false;                          //!< mutex_
 	std::thread thread_;
 	bool ready_ = false;
-	bool hw_disabled_ = false; //!< a hardware frame failed to import: CPU frames from then on
+	bool hw_disabled_ = false;
+	std::atomic<uint64_t> load_gen_{1}; //!< bumps on every load / close: older loads are cancelled
+	//! Cancel queued loads, close any loaded-but-unconsumed result (any thread may hold none of mutex_).
+	void
+	cancel_loads(); //!< a hardware frame failed to import: CPU frames from then on
 	// measurements (log lines)
 	double load_requested_ = 0;   //!< when the open capture's load was asked for
 	bool first_logged_ = true;

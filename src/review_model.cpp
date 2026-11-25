@@ -9,6 +9,34 @@
 
 namespace dxrcam {
 
+// ---- clip playback rules ------------------------------------------------------
+
+int64_t
+clip_seek_keep_from_us(double to_s, int64_t last_pts_us)
+{
+	int64_t to_us = (int64_t)std::llround(std::max(0.0, to_s) * 1e6);
+	if (last_pts_us >= 0) {
+		to_us = std::min(to_us, last_pts_us);
+	}
+	return to_us - 1000; // a millisecond of slack for rounded timestamps
+}
+
+int64_t
+clip_picture_time_us(double clock_s, bool playing, bool audio_active, int64_t follow_us)
+{
+	return (int64_t)std::llround(clock_s * 1e6) + (playing && audio_active ? follow_us : 0);
+}
+
+int64_t
+clip_follow_update(int64_t follow_us, double av_s)
+{
+	if (!(av_s < 0 && av_s > -0.5)) {
+		return follow_us;
+	}
+	const double m = av_s * 1e6;
+	return follow_us == 0 ? (int64_t)m : (int64_t)(0.7 * (double)follow_us + 0.3 * m);
+}
+
 // ---- the depth plane slider ------------------------------------------------
 
 namespace {
@@ -392,6 +420,32 @@ ReviewModel::loaded(uint64_t id, bool ok, const ReviewMedia &m, const std::strin
 	load_ = ReviewLoad::Ready;
 }
 
+void
+ReviewModel::playback_failed(uint64_t id, const std::string &error)
+{
+	if (id != current_ || !open_) {
+		return;
+	}
+	load_ = ReviewLoad::Failed;
+	error_ = error.empty() ? kCannotPlay : error;
+	playing_ = false;
+}
+
+ReviewCommands
+ReviewModel::reload(const std::string &why)
+{
+	ReviewCommands c;
+	if (!open_ || current_ == 0) {
+		return c;
+	}
+	load_ = ReviewLoad::Loading;
+	error_.clear();
+	playing_ = false;
+	c.load = current_;
+	c.log.push_back(why);
+	return c;
+}
+
 ReviewCommands
 ReviewModel::on_intents(const std::vector<camui::Intent> &intents, const std::vector<CaptureEntry> &list, double now)
 {
@@ -487,6 +541,10 @@ ReviewModel::on_intents(const std::vector<camui::Intent> &intents, const std::ve
 				c.open_player = true;
 				c.player_uri = cur.uri;
 				c.player_mime = cur.mime();
+				if (cur.video && playing_) {
+					c.play = 0; // the player takes over: our clip must not keep sounding behind it
+					playing_ = false;
+				}
 				c.log.push_back("review: open in the player " + cur.uri);
 			}
 			break;
@@ -537,6 +595,10 @@ ReviewModel::on_intents(const std::vector<camui::Intent> &intents, const std::ve
 			break;
 		case K::PlayPause:
 		case K::TapPicture:
+			if (load_ == ReviewLoad::Failed && !confirm_delete_) {
+				merge(reload("review: try again"));
+				break;
+			}
 			if (ready && media_.video) {
 				c.play = playing_ ? 0 : 1;
 				playing_ = !playing_;

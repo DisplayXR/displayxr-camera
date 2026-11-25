@@ -33,6 +33,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -84,16 +85,37 @@ struct DeleteAction
 	bool dequeue = false;          //!< take `path` off the publish queue first
 	std::string unlink_path;       //!< remove this private file (and `<path>.xmp`), if set
 	std::string delete_uri;        //!< delete this gallery row, if set
-	bool after_publish = false;    //!< the publisher holds it: published() returns the URI to delete
+	bool after_publish = false;    //!< the publisher holds it: published() says what to remove
+	//! Write this empty file (capture_tombstone(path)) now: should the process die
+	//! before the publisher reports, the start-up sweep removes the capture instead
+	//! of publishing it.
+	std::string tombstone;
+};
+
+//! The marker of a capture deleted while it was being published (honoured by
+//! the start-up sweep, src/capture_sweep.h).
+inline std::string
+capture_tombstone(const std::string &private_path)
+{
+	return private_path + ".deleted";
+}
+
+//! What the publisher's caller must do after published().
+struct PublishOutcome
+{
+	std::string delete_uri;  //!< the user deleted it during the copy: remove this gallery row
+	std::string unlink_path; //!< ... and the copy failed: remove the private file (and `<path>.xmp`)
+	std::string tombstone;   //!< remove this tombstone (the delete is complete)
 };
 
 class CaptureList
 {
 public:
-	//! The thumbnail of the capture that finishes next (the capture stage makes
-	//! it at the shutter, before the file is finished).
+	//! The thumbnail of the capture at @p path (the capture stage makes it before
+	//! the file is queued). Kept for THAT capture only: a recording that never
+	//! finalises (never add()ed) cannot lend its thumbnail to the next capture.
 	void
-	set_pending_thumbnail(std::vector<uint8_t> rgba, uint32_t w, uint32_t h);
+	set_pending_thumbnail(const std::string &path, std::vector<uint8_t> rgba, uint32_t w, uint32_t h);
 
 	//! A finished file was queued for publishing. Returns its id.
 	uint64_t
@@ -121,11 +143,12 @@ public:
 	publish_started(const std::string &path);
 
 	/*!
-	 * The publisher's report for @p path. Returns a URI the caller must delete
-	 * from the gallery now (the user deleted the entry while it was being
-	 * published), or "".
+	 * The publisher's report for @p path. For an entry the user deleted while it
+	 * was being published: the gallery row to delete (the copy went through), or
+	 * the private file to unlink (it failed: the start-up sweep must never
+	 * publish it), and the tombstone to remove. Otherwise empty.
 	 */
-	std::string
+	PublishOutcome
 	published(const std::string &path, const std::string &name, const std::string &uri, bool ok);
 
 	//! Remove @p id from the list; see the file comment for what to do.
@@ -148,8 +171,13 @@ private:
 	std::vector<std::string> delete_after_publish_; //!< paths
 	std::vector<std::string> deleted_queued_;       //!< paths deleted before the publisher took them
 	uint64_t next_id_ = 1;
-	std::vector<uint8_t> pending_thumb_;
-	uint32_t pending_w_ = 0, pending_h_ = 0;
+	struct PendingThumb
+	{
+		std::string path;
+		std::shared_ptr<const std::vector<uint8_t>> px;
+		uint32_t w = 0, h = 0;
+	};
+	std::deque<PendingThumb> pending_thumbs_; //!< the last few, by path
 };
 
 //! Which entry to show after deleting @p deleted from @p before (newest

@@ -1306,7 +1306,7 @@ VideoRecorder::finish()
 
 	// 4. Thumbnail and publish.
 	if (host_->thumbnail && !thumb_.empty()) {
-		host_->thumbnail(std::move(thumb_), 256, thumb_h_);
+		host_->thumbnail(path_, std::move(thumb_), 256, thumb_h_);
 	}
 	if (fin && host_->publish) {
 		PublishRequest pr;

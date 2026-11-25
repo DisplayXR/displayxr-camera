@@ -39,16 +39,16 @@ test_publish_reports()
 	l.publish_started("/p/a.jpg");
 	CHECK(l.get(a, &e) && e.where == CaptureWhere::Publishing && e.readable());
 	// Published under a variant name: the entry follows it.
-	CHECK(l.published("/p/a.jpg", "DXR_1_1.jpg", "content://media/1", true).empty());
+	CHECK(l.published("/p/a.jpg", "DXR_1_1.jpg", "content://media/1", true).delete_uri.empty());
 	CHECK(l.get(a, &e) && e.where == CaptureWhere::Published && e.uri == "content://media/1");
 	CHECK(e.name == "DXR_1_1.jpg" && e.readable());
 	// A failed publish keeps the private file.
 	const uint64_t b = l.add("/p/b.jpg", "DXR_2.jpg", false, 2000);
 	l.publish_started("/p/b.jpg");
-	CHECK(l.published("/p/b.jpg", "DXR_2.jpg", "", false).empty());
+	CHECK(l.published("/p/b.jpg", "DXR_2.jpg", "", false).delete_uri.empty());
 	CHECK(l.get(b, &e) && e.where == CaptureWhere::PrivateOnly && e.readable() && e.uri.empty());
 	// A report for a path the list does not know (the start-up sweep's): ignored.
-	CHECK(l.published("/p/old.jpg", "DXR_0.jpg", "content://media/9", true).empty());
+	CHECK(l.published("/p/old.jpg", "DXR_0.jpg", "content://media/9", true).delete_uri.empty());
 	CHECK(l.size() == 2);
 }
 
@@ -78,14 +78,24 @@ test_delete_bookkeeping()
 	l.publish_started("/p/g_sbs.mp4");
 	a = l.remove(g);
 	CHECK(a.found && a.after_publish && a.unlink_path.empty() && a.delete_uri.empty() && !a.dequeue);
+	CHECK(a.tombstone == "/p/g_sbs.mp4.deleted"); // the sweep's guard should the process die now
 	CHECK(l.size() == 0);
-	CHECK(l.published("/p/g_sbs.mp4", "g_sbs.mp4", "content://media/7", true) == "content://media/7");
+	PublishOutcome o = l.published("/p/g_sbs.mp4", "g_sbs.mp4", "content://media/7", true);
+	CHECK(o.delete_uri == "content://media/7" && o.unlink_path.empty() && o.tombstone == "/p/g_sbs.mp4.deleted");
 	CHECK(l.size() == 0); // it never comes back
-	// ... and a failed publish of a deleted entry has no row to delete.
+	// ... and a failed publish of a deleted entry: no row, but the private file
+	// the publisher kept must go (else the start-up sweep publishes it again).
 	const uint64_t h = l.add("/p/h.jpg", "h.jpg", false, 5);
 	l.publish_started("/p/h.jpg");
-	l.remove(h);
-	CHECK(l.published("/p/h.jpg", "h.jpg", "", false).empty());
+	a = l.remove(h);
+	CHECK(a.tombstone == "/p/h.jpg.deleted");
+	o = l.published("/p/h.jpg", "h.jpg", "", false);
+	CHECK(o.delete_uri.empty() && o.unlink_path == "/p/h.jpg" && o.tombstone == "/p/h.jpg.deleted");
+	// A failed publish of a capture nobody deleted keeps its file (the sweep retries).
+	l.add("/p/k.jpg", "k.jpg", false, 5);
+	l.publish_started("/p/k.jpg");
+	o = l.published("/p/k.jpg", "k.jpg", "", false);
+	CHECK(o.unlink_path.empty() && o.delete_uri.empty() && o.tombstone.empty());
 	// Unknown id.
 	CHECK(!l.remove(999).found);
 	// The race: deleted while queued, but the publisher takes it before the dequeue.
@@ -94,7 +104,7 @@ test_delete_bookkeeping()
 	CHECK(a.dequeue && a.unlink_path == "/p/r.jpg");
 	CHECK(!l.publish_started("/p/r.jpg")); // the publisher is told to skip it
 	// ... and if its copy had already gone through, the row is deleted.
-	CHECK(l.published("/p/r.jpg", "r.jpg", "content://media/8", true) == "content://media/8");
+	CHECK(l.published("/p/r.jpg", "r.jpg", "content://media/8", true).delete_uri == "content://media/8");
 	// The start-up sweep's files (not in the list) publish normally.
 	CHECK(l.publish_started("/p/sweep.jpg"));
 }
@@ -116,12 +126,20 @@ static void
 test_thumbnails_follow_captures()
 {
 	CaptureList l;
-	l.set_pending_thumbnail(std::vector<uint8_t>(4 * 8 * 6, 7), 8, 6);
+	l.set_pending_thumbnail("/a", std::vector<uint8_t>(4 * 8 * 6, 7), 8, 6);
 	const uint64_t a = l.add("/a", "a", false, 1);
 	const uint64_t b = l.add("/b", "b", false, 2); // no thumbnail came for it
 	CaptureEntry e;
 	CHECK(l.get(a, &e) && e.thumb_w == 8 && e.thumb_h == 6 && e.thumb && e.thumb->size() == 4 * 8 * 6);
 	CHECK(l.get(b, &e) && !e.thumb);
+	// PR #12 review #8: a recording that never finalised made a thumbnail but was
+	// never added: the NEXT capture must not get it.
+	l.set_pending_thumbnail("/failed_sbs.mp4", std::vector<uint8_t>(4 * 4 * 4, 9), 4, 4);
+	const uint64_t c = l.add("/c.jpg", "c.jpg", false, 3);
+	CHECK(l.get(c, &e) && !e.thumb);
+	// A thumbnail that comes after its capture was added still finds it.
+	l.set_pending_thumbnail("/c.jpg", std::vector<uint8_t>(4 * 2 * 2, 5), 2, 2);
+	CHECK(l.get(c, &e) && e.thumb && e.thumb_w == 2);
 }
 
 static void

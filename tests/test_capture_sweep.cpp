@@ -129,6 +129,33 @@ main()
 	CHECK(find(res, "junk.tmp") && find(res, "junk.tmp")->action == "quarantined");
 	CHECK(res.to_publish().size() == 2);
 
+	// PR #12 review #3: a capture deleted in Review while it was being published,
+	// the process killed before the publisher reported: its tombstone makes the
+	// sweep REMOVE it (file, sidecar, marker), never publish it. An orphan marker
+	// (the capture already gone) is cleaned up.
+	{
+		const std::string d2 = dir + "/tomb";
+		mkdir(d2.c_str(), 0700);
+		put(d2 + "/DXR_20261124_110000.jpg", still);
+		put_text(d2 + "/DXR_20261124_110000.jpg.deleted", "");
+		put(d2 + "/DXR_20261124_110001_sbs.mp4", mp4);
+		put_text(d2 + "/DXR_20261124_110001_sbs.mp4.xmp", packet);
+		put_text(d2 + "/DXR_20261124_110001_sbs.mp4.deleted", "");
+		put_text(d2 + "/DXR_20261124_110002.jpg.deleted", ""); // orphan
+		put(d2 + "/DXR_20261124_110003.jpg", still);           // not deleted: published as usual
+		const SweepResult t = sweep_captures(d2, capture_dir_snapshot(d2));
+		CHECK(t.to_publish().size() == 1 && t.to_publish()[0].name == "DXR_20261124_110003.jpg");
+		const SweepItem *x = find(t, "DXR_20261124_110000.jpg");
+		CHECK(x && x->action == "removed");
+		x = find(t, "DXR_20261124_110001_sbs.mp4");
+		CHECK(x && x->action == "removed");
+		CHECK(!there(d2 + "/DXR_20261124_110000.jpg") && !there(d2 + "/DXR_20261124_110000.jpg.deleted"));
+		CHECK(!there(d2 + "/DXR_20261124_110001_sbs.mp4") && !there(d2 + "/DXR_20261124_110001_sbs.mp4.xmp") &&
+		      !there(d2 + "/DXR_20261124_110001_sbs.mp4.deleted"));
+		CHECK(!there(d2 + "/DXR_20261124_110002.jpg.deleted"));
+		CHECK(!there(d2 + "/broken")); // nothing quarantined
+	}
+
 	// Review 2 #10: a clip finished WITHOUT st3d (already tagged / untaggable entry) but
 	// with its XMP is finished: published, never quarantined once its sidecar is gone.
 	{

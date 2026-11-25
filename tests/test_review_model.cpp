@@ -387,9 +387,82 @@ test_failure_shown()
 	CHECK(k.play == -1 && m.plane_offset() == 0.0f);
 }
 
+// PR #12 review #2 / #8 / #1: a clip whose decoder fails shows an error with a
+// retry (not a black picture); a reload is Loading and not playing; handing a
+// playing clip to the player pauses it here.
+static void
+test_playback_failure_retry_and_handoff()
+{
+	CaptureList l;
+	const uint64_t id = l.add("/p/v_sbs.mp4", "v_sbs.mp4", true, 1);
+	l.publish_started("/p/v_sbs.mp4");
+	l.published("/p/v_sbs.mp4", "v_sbs.mp4", "content://media/v", true);
+	auto list = l.newest_first();
+	ReviewModel m;
+	m.open(list, 0);
+	ReviewMedia vm = still_media();
+	vm.video = true;
+	vm.duration_s = 10;
+	m.loaded(id, true, vm, "");
+	ReviewCommands k = m.on_intents({in(IntentKind::PlayPause)}, list, 1);
+	CHECK(k.play == 1 && m.ui_state(list, 0, 0).playing);
+	// The decoder dies: an error, not playing, not loading.
+	m.playback_failed(id, "");
+	auto ui = m.ui_state(list, 0, 0);
+	CHECK(ui.error == ReviewModel::kCannotPlay && !ui.playing && !ui.loading);
+	m.playback_failed(id + 99, "x"); // another capture's report: ignored
+	CHECK(m.ui_state(list, 0, 0).error == ReviewModel::kCannotPlay);
+	// A tap retries: the same capture loads again.
+	k = m.on_intents({in(IntentKind::TapPicture)}, list, 2);
+	CHECK(k.load == id && k.play == -1);
+	ui = m.ui_state(list, 0, 0);
+	CHECK(ui.loading && ui.error.empty() && !ui.playing);
+	// A reload (the CPU path after a hardware failure) while playing: not playing.
+	m.loaded(id, true, vm, "");
+	m.on_intents({in(IntentKind::PlayPause)}, list, 3);
+	CHECK(m.ui_state(list, 0, 0).playing);
+	k = m.reload("cpu");
+	CHECK(k.load == id && !m.ui_state(list, 0, 0).playing && m.ui_state(list, 0, 0).loading);
+	// Open in Player while the clip plays: it is paused here.
+	m.loaded(id, true, vm, "");
+	m.set_player_available(true, true);
+	m.on_intents({in(IntentKind::PlayPause)}, list, 4);
+	k = m.on_intents({in(IntentKind::OpenInPlayer)}, list, 5);
+	CHECK(k.open_player && k.play == 0 && !m.ui_state(list, 0, 0).playing);
+	// ... and a paused clip stays as it is (no needless pause command).
+	k = m.on_intents({in(IntentKind::OpenInPlayer)}, list, 6);
+	CHECK(k.open_player && k.play == -1);
+}
+
+// PR #12 review #6 / #5: the end-of-clip seek and the picture's clock.
+static void
+test_clip_playback_rules()
+{
+	// A 30 fps clip: last frame at 5.8 s, container duration 5.8333 s.
+	const int64_t last = 5800000;
+	CHECK(clip_seek_keep_from_us(5.8333, last) == last - 1000); // the end: the last frame is kept
+	CHECK(clip_seek_keep_from_us(99.0, last) == last - 1000);
+	CHECK(clip_seek_keep_from_us(2.0, last) == 2000000 - 1000);   // inside: unchanged
+	CHECK(clip_seek_keep_from_us(2.0, -1) == 2000000 - 1000);     // last frame unknown
+	CHECK(clip_seek_keep_from_us(-1.0, last) == -1000);
+	// The picture follows the sound only while sound is presented.
+	CHECK(clip_picture_time_us(2.0, true, true, -150000) == 1850000);
+	CHECK(clip_picture_time_us(2.0, true, false, -150000) == 2000000); // no sound: wall clock
+	CHECK(clip_picture_time_us(2.0, false, true, -150000) == 2000000); // paused: where the clock is
+	// The offset: first measurement taken, then smoothed; nonsense ignored.
+	int64_t f = clip_follow_update(0, -0.150);
+	CHECK(f == -150000);
+	f = clip_follow_update(f, -0.140);
+	CHECK(f == -147000);
+	CHECK(clip_follow_update(f, 0.020) == f);  // sound ahead of the clock: not latency
+	CHECK(clip_follow_update(f, -0.700) == f); // half a second late: a glitch
+}
+
 int
 main()
 {
+	test_clip_playback_rules();
+	test_playback_failure_retry_and_handoff();
 	test_open_and_step();
 	test_waiting_for_the_capture();
 	test_delete_flow();

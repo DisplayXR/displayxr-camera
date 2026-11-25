@@ -160,6 +160,33 @@ struct ReviewMedia
 	double duration_s = 0;
 };
 
+// ---- clip playback rules (ClipPlayer applies them; pure, host-tested) ------
+
+/*!
+ * An exact seek to @p to_s: decoded frames before the returned time are dropped.
+ * Clamped to the last video sample (@p last_pts_us, < 0 unknown): a container's
+ * duration is one frame past it, and a seek to the very end must land ON the
+ * last frame, not drop every frame and leave the key frame's preview shown.
+ */
+int64_t
+clip_seek_keep_from_us(double to_s, int64_t last_pts_us);
+
+/*!
+ * The media time whose frame the picture shows: the clock, moved by the
+ * measured lip-sync offset (@p follow_us <= 0: the sound's output latency)
+ * only while sound is actually presented; with no sound (no output, a route
+ * change being handled) the picture runs on the wall clock alone.
+ */
+int64_t
+clip_picture_time_us(double clock_s, bool playing, bool audio_active, int64_t follow_us);
+
+/*!
+ * The lip-sync offset after one measurement @p av_s (sound minus clock, s):
+ * smoothed; implausible values (sound ahead, or half a second late) ignored.
+ */
+int64_t
+clip_follow_update(int64_t follow_us, double av_s);
+
 enum class ReviewLoad : uint32_t
 {
 	Idle = 0,
@@ -201,6 +228,17 @@ public:
 	ReviewCommands
 	close();
 	//! Every frame while open: a waited-for capture arrives, notices expire.
+	/*!
+	 * The open clip's decoder failed (never came up, or ended without a
+	 * picture): the error state, which a tap on the picture or Play retries.
+	 */
+	void
+	playback_failed(uint64_t id, const std::string &error);
+	//! Load the open capture again (a retry, or the CPU path after a hardware
+	//! failure): Loading, and not playing until the new player says so.
+	ReviewCommands
+	reload(const std::string &why);
+
 	ReviewCommands
 	tick(const std::vector<CaptureEntry> &newest_first, double now);
 	//! The user's intents (camui) while open.
@@ -265,6 +303,7 @@ public:
 	static constexpr const char *kNotPublished = "Still saving to the gallery. Try again in a moment.";
 	static constexpr const char *kNoPlayer = "Install the DisplayXR Media Player to open captures in it.";
 	static constexpr const char *kCannotOpen = "This capture cannot be opened.";
+	static constexpr const char *kCannotPlay = "This clip could not be played. Tap to try again.";
 	static constexpr double kNoticeSeconds = 3.0;
 	static constexpr double kWaitSeconds = 10.0; //!< longest wait for a capture still being saved
 

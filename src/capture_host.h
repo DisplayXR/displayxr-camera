@@ -42,7 +42,8 @@ enum class CaptureFeedback : int
 struct CaptureHost
 {
 	std::function<void(const PublishRequest &)> publish;
-	std::function<void(std::vector<uint8_t> rgba, uint32_t w, uint32_t h)> thumbnail;
+	//! The rail thumbnail of the capture at @p path (made before the file is published).
+	std::function<void(const std::string &path, std::vector<uint8_t> rgba, uint32_t w, uint32_t h)> thumbnail;
 	std::function<void(CaptureFeedback)> feedback;
 	std::string make, model, software; //!< EXIF Make / Model / Software
 	std::string dir;                    //!< app-private capture directory (created)

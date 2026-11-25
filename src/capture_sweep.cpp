@@ -6,6 +6,7 @@
  */
 
 #include "capture_sweep.h"
+#include "capture_list.h"
 
 #include "dxrmedia/stills.h"
 #include "dxrmedia/video.h"
@@ -124,6 +125,24 @@ sweep_captures(const std::string &dir, const std::vector<std::string> &snapshot)
 		it.mtime_ms = mtime_ms(p);
 		if (!exists(p)) {
 			continue; // gone since the snapshot (moved with its clip)
+		}
+		// Deleted in Review while it was being published, and the process died
+		// before the publisher reported: the capture goes, never to the gallery.
+		if (ends_with(n, ".deleted")) {
+			const std::string base = p.substr(0, p.size() - 8);
+			if (exists(base)) {
+				std::remove(base.c_str());
+				std::remove((base + ".xmp").c_str());
+				it.name = n.substr(0, n.size() - 8);
+				it.action = "removed";
+				it.why = "deleted in Review before it was published";
+				r.items.push_back(it);
+			}
+			std::remove(p.c_str());
+			continue;
+		}
+		if (exists(capture_tombstone(p))) {
+			continue; // removed with its tombstone (above or below in the listing)
 		}
 		if (ends_with(n, ".mp4.xmp")) {
 			if (!exists(p.substr(0, p.size() - 4))) {

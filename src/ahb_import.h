@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include "deferred_release.h"
 #include "vk_util.h"
 
 #include <cstdint>
@@ -28,8 +29,10 @@ class AhbImporter
 {
 public:
 	//! False when the device was created without the extension (the CPU path then).
+	//! @p later / @p retire_frames: where (and how long) replaced objects wait
+	//! for the frames in flight before they are destroyed.
 	bool
-	init(const VkCtx &ctx);
+	init(const VkCtx &ctx, DeferredRelease *later, uint32_t retire_frames);
 	void
 	destroy();
 	bool
@@ -51,13 +54,20 @@ public:
 	 * buffers' external format does.
 	 */
 	bool
-	import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler);
+	import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler, uint64_t *generation);
 
 	//! The acquire barrier from the decoder (foreign queue) before sampling a new frame.
 	void
 	acquire(VkCommandBuffer cmd, VkImage image) const;
+	//! ... and the release back to it once a frame is no longer sampled (the
+	//! queue-family ownership transfer has two halves).
+	void
+	release(VkCommandBuffer cmd, VkImage image) const;
 
-	//! Forget every imported buffer (the caller waited for the GPU).
+	//! Forget every imported buffer once the frames in flight are done with it.
+	void
+	retire_all();
+	//! Forget every imported buffer now (the device is idle).
 	void
 	clear();
 
@@ -73,6 +83,9 @@ private:
 
 	VkCtx ctx_;
 	bool ready_ = false;
+	DeferredRelease *later_ = nullptr;
+	uint32_t retire_frames_ = 4;
+	uint64_t generation_ = 0; //!< bumps with every new conversion (sampler)
 	void *get_props_ = nullptr; //!< PFN_vkGetAndroidHardwareBufferPropertiesANDROID
 	void *create_conv_ = nullptr, *destroy_conv_ = nullptr;
 	uint64_t external_format_ = 0;

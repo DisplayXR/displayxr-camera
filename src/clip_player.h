@@ -57,8 +57,25 @@ public:
 	bool
 	hardware() const
 	{
-		return hardware_;
+		return hardware_.load();
 	}
+	/*!
+	 * The decoder could not be brought up, or it ended the stream without a
+	 * picture: @p error says why (the Review screen shows it, with a retry).
+	 */
+	bool
+	failed(std::string *error) const;
+
+	/*!
+	 * Close @p p on a thread of its own (joining the decoder threads takes a
+	 * few ms). wait_for_closes() returns once every such close finished (or
+	 * after @p timeout_ms): the next player's decoder must not compete with a
+	 * dying one for the hardware (a 3840x1440 HEVC decoder is a scarce thing).
+	 */
+	static void
+	close_async(std::unique_ptr<ClipPlayer> p);
+	static bool
+	wait_for_closes(int timeout_ms);
 	//! Stop the threads and release everything (blocking, bounded).
 	void
 	close();
@@ -132,7 +149,11 @@ private:
 	double duration_s_ = 0;
 	uint32_t frame_w_ = 0, frame_h_ = 0;
 	bool has_audio_ = false;
-	bool hardware_ = false;
+	std::atomic<bool> hardware_{false};   //!< the video thread may fall back to CPU frames
+	std::atomic<bool> audio_active_{false}; //!< sound is being presented (the picture follows it)
+	int64_t last_pts_us_ = -1;            //!< the last video sample's time (exact seeks clamp to it)
+	std::atomic<int> codec_state_{0};     //!< 0 starting, 1 decoding, -1 failed
+	std::string codec_error_;             //!< mutex_
 	ClipTimeline timeline_;
 
 	mutable std::mutex mutex_;

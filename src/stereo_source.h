@@ -81,6 +81,9 @@ struct RectifiedStereoPair
 	StreamIdentity id;
 	//! External: the sampler plane0 must be read with (the renderer's second layout).
 	VkSampler ycbcr_sampler = VK_NULL_HANDLE;
+	//! ... and its generation: a new conversion is a new number even when the
+	//! driver hands back a handle value it used before.
+	uint64_t ycbcr_gen = 0;
 };
 
 //! Luma of both eyes of one pair, kept alive by @ref keepalive.

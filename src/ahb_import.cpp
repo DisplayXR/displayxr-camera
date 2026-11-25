@@ -14,9 +14,11 @@ constexpr size_t kMaxCached = 24; // more than any decoder's pool: past it, a ne
 }
 
 bool
-AhbImporter::init(const VkCtx &ctx)
+AhbImporter::init(const VkCtx &ctx, DeferredRelease *later, uint32_t retire_frames)
 {
 	ctx_ = ctx;
+	later_ = later;
+	retire_frames_ = retire_frames;
 	ready_ = false;
 	if (!ctx.ahb_import || ctx.device == VK_NULL_HANDLE) {
 		return false;
@@ -41,6 +43,28 @@ AhbImporter::clear()
 		vkDestroyImage(ctx_.device, e.im.image, nullptr);
 		vkFreeMemory(ctx_.device, e.mem, nullptr);
 		AHardwareBuffer_release(e.buffer);
+	}
+	cache_.clear();
+}
+
+void
+AhbImporter::retire_all()
+{
+	if (later_ == nullptr) {
+		clear();
+		return;
+	}
+	const VkDevice d = ctx_.device;
+	for (auto &kv : cache_) {
+		const Entry e = kv.second;
+		later_->retire(
+		    [d, e] {
+			    vkDestroyImageView(d, e.im.view, nullptr);
+			    vkDestroyImage(d, e.im.image, nullptr);
+			    vkFreeMemory(d, e.mem, nullptr);
+			    AHardwareBuffer_release(e.buffer);
+		    },
+		    retire_frames_);
 	}
 	cache_.clear();
 }
@@ -71,14 +95,30 @@ AhbImporter::make_conversion(uint64_t external_format, VkFormat format, VkFormat
 	if (conv_ != VK_NULL_HANDLE && external_format == external_format_ && format == format_) {
 		return true;
 	}
-	// A new format: images of the old one go (the caller waited for the GPU).
-	clear();
-	if (sampler_ != VK_NULL_HANDLE) {
-		vkDestroySampler(ctx_.device, sampler_, nullptr);
+	// A new format: the old images, sampler and conversion go once the frames
+	// in flight (which may sample them) completed. The pipeline built on the old
+	// sampler is retired by the renderer when it sees the new generation.
+	retire_all();
+	{
+		const VkDevice d = ctx_.device;
+		const VkSampler s = sampler_;
+		const VkSamplerYcbcrConversion c = conv_;
+		auto destroy_conv = (PFN_vkDestroySamplerYcbcrConversion)destroy_conv_;
+		auto release = [d, s, c, destroy_conv] {
+			if (s != VK_NULL_HANDLE) {
+				vkDestroySampler(d, s, nullptr);
+			}
+			if (c != VK_NULL_HANDLE) {
+				destroy_conv(d, c, nullptr);
+			}
+		};
+		if (later_ != nullptr) {
+			// One frame later than the pipeline that holds it immutably.
+			later_->retire(release, retire_frames_ + 1);
+		} else {
+			release();
+		}
 		sampler_ = VK_NULL_HANDLE;
-	}
-	if (conv_ != VK_NULL_HANDLE) {
-		((PFN_vkDestroySamplerYcbcrConversion)destroy_conv_)(ctx_.device, conv_, nullptr);
 		conv_ = VK_NULL_HANDLE;
 	}
 	const bool linear = (features & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT) != 0;
@@ -116,13 +156,14 @@ AhbImporter::make_conversion(uint64_t external_format, VkFormat format, VkFormat
 	}
 	external_format_ = external_format;
 	format_ = format;
+	generation_++;
 	LOGW("review: clip frames imported as hardware buffers (external format 0x%llx, format %d, %s chroma filter)",
 	     (unsigned long long)external_format, (int)format, linear ? "linear" : "nearest");
 	return true;
 }
 
 bool
-AhbImporter::import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler)
+AhbImporter::import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler, uint64_t *generation)
 {
 	if (!ready_ || buffer == nullptr) {
 		return false;
@@ -131,6 +172,7 @@ AhbImporter::import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler)
 	if (it != cache_.end()) {
 		*out = it->second.im;
 		*sampler = sampler_;
+		*generation = generation_;
 		return true;
 	}
 	VkAndroidHardwareBufferFormatPropertiesANDROID fp = {
@@ -145,8 +187,7 @@ AhbImporter::import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler)
 		return false;
 	}
 	if (cache_.size() >= kMaxCached) {
-		vkDeviceWaitIdle(ctx_.device); // a new buffer pool: the old one's images go
-		clear();
+		retire_all(); // a new buffer pool: the old one's images go once unused
 	}
 	AHardwareBuffer_Desc desc = {};
 	AHardwareBuffer_describe(buffer, &desc);
@@ -211,6 +252,7 @@ AhbImporter::import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler)
 	cache_[buffer] = e;
 	*out = e.im;
 	*sampler = sampler_;
+	*generation = generation_;
 	return true;
 }
 
@@ -231,6 +273,22 @@ AhbImporter::acquire(VkCommandBuffer cmd, VkImage image) const
 	b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
 	                     0, nullptr, 1, &b);
+}
+
+void
+AhbImporter::release(VkCommandBuffer cmd, VkImage image) const
+{
+	VkImageMemoryBarrier b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+	b.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	b.dstAccessMask = 0;
+	b.oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	b.newLayout = VK_IMAGE_LAYOUT_GENERAL; // the layout the next acquire starts from
+	b.srcQueueFamilyIndex = ctx_.queue_family;
+	b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT;
+	b.image = image;
+	b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+	                     nullptr, 0, nullptr, 1, &b);
 }
 
 } // namespace dxrcam

@@ -281,16 +281,45 @@ PreviewRenderer::build_eye_pipeline(VkPipelineLayout layout)
 }
 
 bool
-PreviewRenderer::ensure_external(VkSampler ycbcr)
+PreviewRenderer::ensure_external(VkSampler ycbcr, uint64_t gen)
 {
-	if (ycbcr == ext_sampler_ && ext_pipe_ != VK_NULL_HANDLE) {
+	if (gen == ext_gen_ && ext_pipe_ != VK_NULL_HANDLE) {
 		return true;
 	}
 	VkDevice d = ctx_.device;
-	if (ext_pipe_ != VK_NULL_HANDLE || ext_pool_ != VK_NULL_HANDLE) {
-		vkDeviceWaitIdle(d); // a new conversion (another clip's format): frames in flight used the old one
+	// A new conversion (another clip's format): the frames in flight still use
+	// the old pipeline and sets, which go once they completed (never a device
+	// wait: the runtime shares this device and queue).
+	{
+		const VkPipeline p = ext_pipe_;
+		const VkDescriptorPool dp = ext_pool_;
+		const VkPipelineLayout pl = ext_pl_;
+		const VkDescriptorSetLayout dl = ext_layout_;
+		later_.retire(
+		    [d, p, dp, pl, dl] {
+			    if (p != VK_NULL_HANDLE) {
+				    vkDestroyPipeline(d, p, nullptr);
+			    }
+			    if (dp != VK_NULL_HANDLE) {
+				    vkDestroyDescriptorPool(d, dp, nullptr);
+			    }
+			    if (pl != VK_NULL_HANDLE) {
+				    vkDestroyPipelineLayout(d, pl, nullptr);
+			    }
+			    if (dl != VK_NULL_HANDLE) {
+				    vkDestroyDescriptorSetLayout(d, dl, nullptr);
+			    }
+		    },
+		    frames_ + 1);
+		ext_pipe_ = VK_NULL_HANDLE;
+		ext_pool_ = VK_NULL_HANDLE;
+		ext_pl_ = VK_NULL_HANDLE;
+		ext_layout_ = VK_NULL_HANDLE;
+		ext_gen_ = 0;
 	}
-	destroy_external();
+	if (ycbcr == VK_NULL_HANDLE) {
+		return false;
+	}
 	// Bindings 0 and 1 read the imported buffer through the conversion's
 	// sampler, which must be immutable in the layout; 2 as the main layout.
 	VkSampler imm[1] = {ycbcr};
@@ -348,7 +377,7 @@ PreviewRenderer::ensure_external(VkSampler ycbcr)
 		destroy_external();
 		return false;
 	}
-	ext_sampler_ = ycbcr;
+	ext_gen_ = gen;
 	return true;
 }
 
@@ -372,7 +401,7 @@ PreviewRenderer::destroy_external()
 	ext_pool_ = VK_NULL_HANDLE;
 	ext_pl_ = VK_NULL_HANDLE;
 	ext_layout_ = VK_NULL_HANDLE;
-	ext_sampler_ = VK_NULL_HANDLE;
+	ext_gen_ = 0;
 }
 
 void
@@ -407,6 +436,7 @@ PreviewRenderer::destroy()
 	for (auto &b : rect_ubo_) {
 		vk_destroy_buffer(ctx_, &b);
 	}
+	later_.flush(); // the device is idle (destroy's contract)
 	destroy_external();
 	vkDestroyPipeline(d, eye_pipe_, nullptr);
 	vkDestroyPipelineLayout(d, eye_pl_, nullptr);
@@ -473,6 +503,7 @@ PreviewRenderer::begin_frame(VkCommandBuffer *out_cmd)
 	const uint32_t slot = next_;
 	next_ = (next_ + 1) % frames_;
 	vkWaitForFences(ctx_.device, 1, &fences_[slot], VK_TRUE, UINT64_MAX);
+	later_.frame_begun(); // this slot's last use completed: older retirements may go
 	if (dump_slot_ == (int)slot) {
 		collect_dump();
 	}
@@ -566,8 +597,12 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 
 	// An imported hardware buffer: the layout with its conversion's sampler.
 	const bool ext = pair != nullptr && pair->kind == PixelKind::External;
-	if (ext && !ensure_external(pair->ycbcr_sampler)) {
-		pair = nullptr; // nothing drawable: black this frame, the caller falls back
+	if (ext && !ensure_external(pair->ycbcr_sampler, pair->ycbcr_gen)) {
+		// No pipeline for this conversion: black this frame, and the caller
+		// (take_external_failure) reloads the clip on the CPU path.
+		LOGW("preview: no pipeline for the imported frames' conversion: the CPU path instead");
+		ext_failed_ = true;
+		pair = nullptr;
 	}
 	VkDescriptorSet(*sets)[2] = ext ? ext_sets_ : eye_sets_;
 	const VkPipeline pipe = ext ? ext_pipe_ : eye_pipe_;

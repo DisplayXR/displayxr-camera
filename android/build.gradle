@@ -144,9 +144,13 @@ android {
             minifyEnabled false
             debuggable true
             jniDebuggable true
+            // The unattended-check triggers (files/capture_trigger, review_trigger,
+            // dump_trigger) exist in debug builds only: compiled out of release.
+            externalNativeBuild { cmake { arguments "-DDXRCAM_DEBUG_TRIGGERS=ON" } }
         }
         release {
             minifyEnabled false
+            externalNativeBuild { cmake { arguments "-DDXRCAM_DEBUG_TRIGGERS=OFF" } }
             if (System.getenv("ANDROID_KEYSTORE_FILE") != null) {
                 signingConfig signingConfigs.release
             }

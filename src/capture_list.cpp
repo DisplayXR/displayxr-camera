@@ -7,12 +7,22 @@
 namespace dxrcam {
 
 void
-CaptureList::set_pending_thumbnail(std::vector<uint8_t> rgba, uint32_t w, uint32_t h)
+CaptureList::set_pending_thumbnail(const std::string &path, std::vector<uint8_t> rgba, uint32_t w, uint32_t h)
 {
 	std::lock_guard<std::mutex> lk(mutex_);
-	pending_thumb_ = std::move(rgba);
-	pending_w_ = w;
-	pending_h_ = h;
+	auto px = std::make_shared<const std::vector<uint8_t>>(std::move(rgba));
+	for (CaptureEntry &e : entries_) {
+		if (!path.empty() && e.path == path) {
+			e.thumb = px; // already in the list
+			e.thumb_w = w;
+			e.thumb_h = h;
+			return;
+		}
+	}
+	pending_thumbs_.push_back({path, px, w, h});
+	while (pending_thumbs_.size() > 4) {
+		pending_thumbs_.pop_front(); // a capture that never came (a failed finalisation)
+	}
 }
 
 uint64_t
@@ -26,11 +36,14 @@ CaptureList::add(const std::string &path, const std::string &name, bool video, i
 	e.video = video;
 	e.taken_ms = taken_ms;
 	e.where = CaptureWhere::Queued;
-	if (!pending_thumb_.empty()) {
-		e.thumb = std::make_shared<const std::vector<uint8_t>>(std::move(pending_thumb_));
-		e.thumb_w = pending_w_;
-		e.thumb_h = pending_h_;
-		pending_thumb_.clear();
+	for (auto it = pending_thumbs_.begin(); it != pending_thumbs_.end(); ++it) {
+		if (it->path == path) {
+			e.thumb = it->px;
+			e.thumb_w = it->w;
+			e.thumb_h = it->h;
+			pending_thumbs_.erase(it);
+			break;
+		}
 	}
 	entries_.push_back(std::move(e));
 	return entries_.back().id;
@@ -86,15 +99,23 @@ CaptureList::publish_started(const std::string &path)
 	return std::find(deleted_queued_.begin(), deleted_queued_.end(), path) == deleted_queued_.end();
 }
 
-std::string
+PublishOutcome
 CaptureList::published(const std::string &path, const std::string &name, const std::string &uri, bool ok)
 {
 	std::lock_guard<std::mutex> lk(mutex_);
+	PublishOutcome out;
 	auto pending = std::find(delete_after_publish_.begin(), delete_after_publish_.end(), path);
 	if (pending != delete_after_publish_.end()) {
 		delete_after_publish_.erase(pending);
-		// Deleted while it was being copied: the row (if one was made) goes now.
-		return ok ? uri : std::string();
+		// Deleted while it was being copied: the row goes now; a failed copy
+		// left the private file, which goes too (else the sweep republishes it).
+		if (ok) {
+			out.delete_uri = uri;
+		} else {
+			out.unlink_path = path;
+		}
+		out.tombstone = capture_tombstone(path);
+		return out;
 	}
 	for (CaptureEntry &e : entries_) {
 		if (e.path != path || e.where == CaptureWhere::Published) {
@@ -118,7 +139,7 @@ CaptureList::published(const std::string &path, const std::string &name, const s
 			it = (it->from_gallery && it->uri == uri) ? entries_.erase(it) : it + 1;
 		}
 	}
-	return std::string();
+	return out;
 }
 
 DeleteAction
@@ -140,6 +161,7 @@ CaptureList::remove(uint64_t id)
 		break;
 	case CaptureWhere::Publishing:
 		a.after_publish = true;
+		a.tombstone = capture_tombstone(it->path);
 		delete_after_publish_.push_back(it->path);
 		break;
 	case CaptureWhere::Published: a.delete_uri = it->uri; break;
