@@ -59,6 +59,13 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/capture_meta.cpp
     ${REPO_ROOT}/src/capture_pass.cpp
     ${REPO_ROOT}/src/capture_sweep.cpp
+    ${REPO_ROOT}/src/capture_list.cpp
+    ${REPO_ROOT}/src/clip_player.cpp
+    ${REPO_ROOT}/src/review_host.cpp
+    ${REPO_ROOT}/src/review_media.cpp
+    ${REPO_ROOT}/src/review_model.cpp
+    ${REPO_ROOT}/src/review_source.cpp
+    ${REPO_ROOT}/src/ahb_import.cpp
     ${REPO_ROOT}/src/camui_overlay.cpp
     ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/convergence.cpp
@@ -106,11 +113,18 @@ set_source_files_properties(
     ${REPO_ROOT}/src/depth_math.cpp
     ${REPO_ROOT}/src/thumbnail.cpp
     ${REPO_ROOT}/src/jpeg_encode.cpp
+    ${REPO_ROOT}/src/review_media.cpp
+    ${REPO_ROOT}/src/clip_player.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
 target_compile_options(dxr_autoconv PRIVATE -O2)
 
 # Debug readout over the UI: ./gradlew :android:assembleDebug -PdxrcamDebugHud=1
 option(DXRCAM_DEBUG_HUD "Draw the debug readout over the UI" OFF)
+# The debug triggers (capture / review / dump files): debug builds only (android/build.gradle).
+option(DXRCAM_DEBUG_TRIGGERS "Compile the unattended-check trigger files in" OFF)
+if(DXRCAM_DEBUG_TRIGGERS)
+    target_compile_definitions(displayxr_camera PRIVATE DXRCAM_DEBUG_TRIGGERS=1)
+endif()
 if(DXRCAM_DEBUG_HUD)
     target_compile_definitions(displayxr_camera PRIVATE DXRCAM_DEBUG_HUD=1)
 endif()
@@ -124,6 +138,7 @@ target_link_libraries(displayxr_camera
     OpenXR::openxr_loader
     vulkan
     mediandk
+    nativewindow
     aaudio
     android
     log)

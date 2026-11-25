@@ -71,6 +71,9 @@ public:
 	//! and bound to camui's kSlotThumbnail at the next prepare().
 	void
 	set_thumbnail(std::vector<uint8_t> rgba, uint32_t w, uint32_t h);
+	//! No last capture any more (Review deleted the only one): the empty frame.
+	void
+	clear_thumbnail();
 	//! A thumbnail is bound; its width / height.
 	bool
 	thumbnail(float *aspect) const;

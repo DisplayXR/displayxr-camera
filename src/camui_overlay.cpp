@@ -78,6 +78,19 @@ CamuiOverlay::set_thumbnail(std::vector<uint8_t> rgba, uint32_t w, uint32_t h)
 	thumb_pending_ = true;
 }
 
+void
+CamuiOverlay::clear_thumbnail()
+{
+	// The image stays bound until a new one comes; the UI stops drawing it
+	// (thumbnail() false: the rail shows its empty frame).
+	std::lock_guard<std::mutex> lk(thumb_mutex_);
+	thumb_last_.clear();
+	thumb_px_.clear();
+	last_w_ = last_h_ = 0;
+	thumb_pending_ = false;
+	thumb_bound_ = false;
+}
+
 bool
 CamuiOverlay::thumbnail(float *aspect) const
 {

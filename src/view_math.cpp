@@ -67,7 +67,8 @@ compute_view_mapping(const ViewParams &p)
 	const float content_aspect = (m.upright_h > 0.0f) ? m.upright_w / m.upright_h : 1.0f;
 	const float canvas = p.canvas_aspect > 0.0f ? p.canvas_aspect : content_aspect;
 	// Fill + centre crop: the picture covers the canvas, the excess is cut evenly.
-	if (content_aspect > canvas) {
+	// Fit (Review): the picture inside the canvas, the rest of the canvas black.
+	if ((content_aspect > canvas) != p.fit) {
 		m.visible_u = canvas / content_aspect;
 		m.visible_v = 1.0f;
 	} else {

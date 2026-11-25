@@ -859,9 +859,93 @@ static void test_focus_relative()
 	EXPECT(b.ui.control_rect(kCtlFocusSlider, &sl));
 }
 
+// The app's Review stage: arrows, swipes, play / pause, the delete card, the
+// hidden player button, the dimmed Post button.
+static void test_review_stage()
+{
+	Driver d(scene("ReviewStill"));
+	auto i = d.tap_ctl(kCtlReviewNext);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::ReviewNext && i[0].value == 0);
+	i = d.tap_ctl(kCtlReviewPrev);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::ReviewPrev);
+	// Swipes on the picture: right to left = the older capture.
+	Rect pic = d.ui.picture_rect();
+	float cy = pic.y + pic.h * 0.5f;
+	d.ui.touch({TouchType::Down, 0, 800, cy, d.t});
+	d.ui.touch({TouchType::Move, 0, 600, cy + 10, d.t + 0.1});
+	d.ui.touch({TouchType::Up, 0, 500, cy + 12, d.t + 0.2});
+	d.ui.update(d.st, d.t + 0.2);
+	i = d.ui.take_intents();
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::ReviewNext && i[0].value == 1);
+	d.t += 1;
+	d.ui.touch({TouchType::Down, 0, 400, cy, d.t});
+	d.ui.touch({TouchType::Up, 0, 700, cy, d.t + 0.2});
+	d.ui.update(d.st, d.t + 0.2);
+	i = d.ui.take_intents();
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::ReviewPrev);
+	d.t += 1;
+	// Too short, or mostly vertical: not a swipe (and not a tap either).
+	d.ui.touch({TouchType::Down, 0, 600, cy, d.t});
+	d.ui.touch({TouchType::Up, 0, 560, cy, d.t + 0.1});
+	d.ui.touch({TouchType::Down, 0, 600, cy - 100, d.t + 0.5});
+	d.ui.touch({TouchType::Up, 0, 520, cy + 100, d.t + 0.6});
+	d.ui.update(d.st, d.t + 0.6);
+	EXPECT(d.ui.take_intents().empty());
+	d.t += 1;
+	// No older capture: a swipe to it does nothing; the arrow is not there.
+	State last = scene("ReviewStill");
+	last.review.has_next = false;
+	Driver e(last);
+	Rect dummy;
+	EXPECT(!e.ui.control_rect(kCtlReviewNext, &dummy));
+	e.ui.touch({TouchType::Down, 0, 800, cy, e.t});
+	e.ui.touch({TouchType::Up, 0, 500, cy, e.t + 0.2});
+	e.ui.update(e.st, e.t + 0.2);
+	EXPECT(e.ui.take_intents().empty());
+	// "Post to Gallery" is dimmed but still answers (the host says "coming soon").
+	i = d.tap_ctl(kCtlPostToGallery);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::PostToGallery);
+	EXPECT(d.ui.control_rect(kCtlOpenInPlayer, &dummy));
+	// No player: the button is gone and Post takes its room.
+	Driver n(scene("ReviewNotice"));
+	EXPECT(!n.ui.control_rect(kCtlOpenInPlayer, &dummy));
+	auto texts = n.ui.layout_texts();
+	bool notice = false, adjusted = false;
+	for (auto &t : texts) {
+		if (t.text == "Posting to the DisplayXR Gallery is coming soon.") notice = true;
+		if (t.text == "Adjusted") adjusted = true;  // no calibration: no distance
+	}
+	EXPECT(notice && adjusted);
+	// Clips: play / pause beside the scrubber.
+	Driver c(scene("ReviewClip"));
+	i = c.tap_ctl(kCtlPlayPause);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::PlayPause);
+	Rect pp = rect_of(c.ui, kCtlPlayPause), sc = rect_of(c.ui, kCtlScrubSlider);
+	EXPECT(pp.x + pp.w <= sc.x + 0.5f);
+	// The delete card is modal: only its buttons answer.
+	Driver x(scene("ReviewDelete"));
+	EXPECT(!x.ui.control_rect(kCtlReviewNext, &dummy));
+	auto back = x.tap(40, 36);  // the Back button under the dim layer
+	EXPECT(back.empty());
+	auto pic_tap = x.tap(200, 400);
+	EXPECT(pic_tap.empty());
+	i = x.tap_ctl(kCtlDeleteCancel);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::CancelDelete);
+	i = x.tap_ctl(kCtlDeleteConfirm);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::ConfirmDelete);
+	Rect cc = rect_of(x.ui, kCtlDeleteCancel), cd = rect_of(x.ui, kCtlDeleteConfirm);
+	EXPECT(cc.x + cc.w <= cd.x + 0.5f);  // Cancel left, Delete right
+	// The mock-up's Review is untouched by the stage's additions (defaults).
+	Driver m(scene("Review"));
+	Rect op = rect_of(m.ui, kCtlOpenInPlayer);
+	NEAR(op.x, 901.02, 0.6);
+	EXPECT(!m.ui.control_rect(kCtlReviewPrev, &dummy) && !m.ui.control_rect(kCtlPlayPause, &dummy));
+}
+
 int main()
 {
 	test_focus_relative();
+	test_review_stage();
 	test_layout_matches_mockups();
 	test_density_scales();
 	test_targets_grid();

@@ -85,6 +85,16 @@ struct ReviewState {
 	float position = 0.0f;         // video scrubber 0..1
 	double duration_s = 0.0;
 	bool hint_visible = true;
+	// The app's first Review stage (appended; the defaults draw the mock-up):
+	bool depth_plane_has_distance = true;  // false (no calibration): the value reads "As shot" / "Adjusted"
+	bool playing = false;                  // clips: the play / pause button beside the scrubber
+	bool can_open_in_player = true;        // false hides "Open in Player"
+	bool post_available = true;            // false: "Post to Gallery" dimmed; a tap still emits PostToGallery
+	bool has_prev = false, has_next = false;  // a newer / an older capture: edge arrows, and swipes
+	bool confirm_delete = false;           // the delete confirmation card (modal)
+	std::string notice;                    // a one-line pill above the bottom bar ("" = none)
+	bool loading = false;                  // "Loading…" in the picture
+	std::string error;                     // the capture cannot be shown: a card with this sentence ("" = none)
 };
 
 struct State {
@@ -149,6 +159,11 @@ enum class IntentKind {
 	Scrub,              // value 0..1; phase
 	WarningAction,      // the warning card's button ("Use front camera")
 	CameraCardAction,   // the paused / unavailable card's button
+	ReviewPrev,         // Review: the newer capture (left arrow; value 1 = a swipe)
+	ReviewNext,         // Review: the older capture (right arrow; value 1 = a swipe)
+	PlayPause,          // Review, clips: play / pause
+	ConfirmDelete,      // the confirmation card's Delete
+	CancelDelete,       // the confirmation card's Cancel
 };
 
 // Slider gestures: Begin, Change..., then End (commit) or Cancel (the touch
@@ -300,6 +315,7 @@ enum ControlId : int {
 	kCtlWarningAction, kCtlCameraCardAction,
 	kCtlBack, kCtlToggle2D, kCtlDelete, kCtlOpenInPlayer, kCtlPostToGallery,
 	kCtlBlurSlider, kCtlReviewPlaneSlider, kCtlScrubSlider,
+	kCtlReviewPrev, kCtlReviewNext, kCtlPlayPause, kCtlDeleteConfirm, kCtlDeleteCancel,
 	kCtlCount
 };
 

@@ -621,7 +621,7 @@ StillCapture::take(const ShotContext &ctx)
 	     (t_still - t0) / 1e6, (t_px - t_still) / 1e6, (t_jpeg - t_px) / 1e6,
 	     plat_l && plat_r ? "platform encoder" : "stb fallback", (t_end - t_jpeg) / 1e6, (t_end - ctx.t_ns) / 1e6);
 	if (host_->thumbnail) {
-		host_->thumbnail(std::move(thumb), 256, th);
+		host_->thumbnail(path, std::move(thumb), 256, th);
 	}
 	if (host_->publish) {
 		PublishRequest pr;

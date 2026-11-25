@@ -23,7 +23,7 @@ layout(push_constant) uniform Push {
     vec4 rowS;    // half_s = dot(rowS.xyz, vec3(x, y, 1))
     vec4 rowT;    // half_t = dot(rowT.xyz, vec3(x, y, 1))
     vec4 rect;    // .xy = the eye's offset in its images, .zw = its scale
-    ivec4 flags;  // .x = 0 NV12 / 1 RGBA / 2 RAW NV12 (rectified here), .y = 1 when the target is _SRGB
+    ivec4 flags;  // .x = 0 NV12 / 1 RGBA / 2 RAW NV12 (rectified here) / 3 clip NV12 (BT.709 limited), .y = 1 when the target is _SRGB
 } pc;
 
 struct Eye {
@@ -73,9 +73,18 @@ void main() {
         vec2 uv1 = clamp(uv, lo + t1, hi - t1);
         float y = texture(plane0, uv0).r;
         vec2 cbcr = texture(plane1, uv1).rg - vec2(128.0 / 255.0);
-        rgb = vec3(y + 1.402 * cbcr.y,
-                   y - 0.344136 * cbcr.x - 0.714136 * cbcr.y,
-                   y + 1.772 * cbcr.x);
+        if (pc.flags.x == 3) {
+            // A decoded clip (Review): BT.709, limited range (FORMAT.md §3.1).
+            y = (y - 16.0 / 255.0) * (255.0 / 219.0);
+            cbcr *= 255.0 / 224.0;
+            rgb = vec3(y + 1.5748 * cbcr.y,
+                       y - 0.187324 * cbcr.x - 0.468124 * cbcr.y,
+                       y + 1.8556 * cbcr.x);
+        } else {
+            rgb = vec3(y + 1.402 * cbcr.y,
+                       y - 0.344136 * cbcr.x - 0.714136 * cbcr.y,
+                       y + 1.772 * cbcr.x);
+        }
     } else {
         rgb = texture(plane0, uv0).rgb;
     }

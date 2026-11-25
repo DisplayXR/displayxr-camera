@@ -15,6 +15,10 @@
 //   6. Capture (stage 3): publishing finished files from app-private storage to
 //      MediaStore (DCIM/DisplayXR) on a worker thread, the shutter's sound and
 //      tap, and RECORD_AUDIO (asked on the first video start).
+//   7. Review (stage 3): gallery items read and deleted through the
+//      ContentResolver for native (openForRead / deleteUri), Open in Player
+//      (ACTION_VIEW to the DisplayXR Media Player, hidden when it is not
+//      installed), and the back key while Review is open.
 // The DisplayXR client library (androidx.startup) wakes the runtime; nothing
 // to call from here.
 
@@ -59,6 +63,97 @@ class MainActivity : NativeActivity() {
         private const val REQUEST_AUDIO = 8
         private const val PREFS = "capture"
         private const val PREF_AUDIO_ASKED = "audio_asked"
+        // The DisplayXR Media Player (displayxr-demo-mediaplayer, Android VK build).
+        private const val PLAYER_PACKAGE = "com.displayxr.mediaplayer_vk_android"
+
+        // The application context, for native's ContentResolver calls (Review).
+        @Volatile private var appContext: Context? = null
+
+        // Native (the Review loader thread): a readable fd of a gallery item, or -1.
+        // The fd is detached: native owns and closes it.
+        @JvmStatic
+        fun openForRead(uri: String): Int = try {
+            appContext?.contentResolver?.openFileDescriptor(android.net.Uri.parse(uri), "r")?.detachFd() ?: -1
+        } catch (t: Throwable) {
+            Log.w(TAG, "review: cannot open $uri", t)
+            -1
+        }
+
+        // Native (Review, at start-up): the app's own captures in DCIM/DisplayXR,
+        // newest first, one per line: "uri\tname\tmime\tdate_taken_ms". Only rows
+        // this app owns (OWNER_PACKAGE_NAME) and that are complete (not pending).
+        @JvmStatic
+        fun listOwnCaptures(): String {
+            val ctx = appContext ?: return ""
+            val out = StringBuilder()
+            val rows = ArrayList<Pair<Long, String>>()
+            for (video in listOf(false, true)) {
+                val collection = if (video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val cols = arrayOf(
+                    MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE,
+                    MediaStore.MediaColumns.DATE_TAKEN, MediaStore.MediaColumns.DATE_ADDED,
+                )
+                val sel = "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME}=?"
+                val args = arrayOf(Environment.DIRECTORY_DCIM + "/DisplayXR/", ctx.packageName)
+                try {
+                    ctx.contentResolver.query(collection, cols, sel, args, null)?.use { c ->
+                        while (c.moveToNext()) {
+                            val id = c.getLong(0)
+                            val taken = if (!c.isNull(3)) c.getLong(3) else c.getLong(4) * 1000
+                            val uri = android.content.ContentUris.withAppendedId(collection, id)
+                            rows.add(taken to "$uri\t${c.getString(1) ?: ""}\t${c.getString(2) ?: ""}\t$taken")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "review: the gallery query failed", t)
+                }
+            }
+            rows.sortByDescending { it.first }
+            for (r in rows.take(1000)) out.append(r.second).append('\n')
+            return out.toString()
+        }
+
+        // Native (Review): a gallery item's thumbnail, the LEFT eye about 256 wide, as
+        // [w, h big-endian] + RGBA. MediaStore's own thumbnail (the primary image of a
+        // still = the left eye; the side-by-side frame of a clip, of which the left half).
+        @JvmStatic
+        fun thumbnailFor(uri: String, video: Boolean): ByteArray? = try {
+            val ctx = appContext!!
+            var bmp = ctx.contentResolver.loadThumbnail(android.net.Uri.parse(uri), android.util.Size(512, 512), null)
+            if (video && bmp.width >= 2) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width / 2, bmp.height)
+            val w = 256
+            val h = maxOf(1, bmp.height * w / maxOf(1, bmp.width))
+            val s = Bitmap.createScaledBitmap(bmp, w, h, true)
+            val px = IntArray(w * h)
+            s.getPixels(px, 0, w, 0, 0, w, h)
+            val out = ByteArray(8 + w * h * 4)
+            for (k in 0 until 4) {
+                out[k] = (w ushr (24 - 8 * k)).toByte()
+                out[4 + k] = (h ushr (24 - 8 * k)).toByte()
+            }
+            for (i in px.indices) {
+                val p = px[i]
+                out[8 + i * 4] = (p shr 16 and 0xff).toByte()
+                out[8 + i * 4 + 1] = (p shr 8 and 0xff).toByte()
+                out[8 + i * 4 + 2] = (p and 0xff).toByte()
+                out[8 + i * 4 + 3] = 0xff.toByte()
+            }
+            out
+        } catch (t: Throwable) {
+            Log.w(TAG, "review: no thumbnail for $uri", t)
+            null
+        }
+
+        // Native (Review's delete): remove a gallery item this app published (an
+        // app may delete its own MediaStore rows without asking).
+        @JvmStatic
+        fun deleteUri(uri: String): Boolean = try {
+            (appContext?.contentResolver?.delete(android.net.Uri.parse(uri), null, null) ?: 0) > 0
+        } catch (t: Throwable) {
+            Log.w(TAG, "review: cannot delete $uri", t)
+            false
+        }
 
         init {
             System.loadLibrary("displayxr_camera")
@@ -66,7 +161,7 @@ class MainActivity : NativeActivity() {
 
         // ---- capture publishing (review #2): process-wide, independent of the activity ----
         @JvmStatic private external fun nativeTakePublishRequest(): String?
-        @JvmStatic private external fun nativeOnPublished(name: String, uri: String, ok: Boolean)
+        @JvmStatic private external fun nativeOnPublished(path: String, name: String, uri: String, ok: Boolean)
         @JvmStatic private external fun nativeNameVariant(name: String, n: Int): String
         @JvmStatic private external fun nativeCopyFastStart(src: String, dstFd: Int): Boolean
 
@@ -176,7 +271,7 @@ class MainActivity : NativeActivity() {
                 try { uri?.let { resolver.delete(it, null, null) } } catch (_: Throwable) {}
                 uri = null
             }
-            try { nativeOnPublished(name, uri?.toString() ?: "", ok) } catch (_: Throwable) {}
+            try { nativeOnPublished(path, name, uri?.toString() ?: "", ok) } catch (_: Throwable) {}
         }
     }
 
@@ -198,6 +293,10 @@ class MainActivity : NativeActivity() {
     private external fun nativeTakeFeedback(): Int
     private external fun nativeTakeAudioPermissionRequest(): Boolean
     private external fun nativeSetAudioPermission(granted: Boolean, decided: Boolean)
+    private external fun nativeReviewOpen(): Boolean
+    private external fun nativeReviewBack()
+    private external fun nativeTakePlayerRequest(): String?
+    private external fun nativeSetPlayerAvailable(stills: Boolean, clips: Boolean)
 
     private val locationOnScreen = IntArray(2)
     private var lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
@@ -215,6 +314,7 @@ class MainActivity : NativeActivity() {
                 if (nativeTakeAudioPermissionRequest()) requestAudioPermission()
                 val fb = nativeTakeFeedback()
                 if (fb != 0) shutterFeedback(fb)
+                nativeTakePlayerRequest()?.let { openInPlayer(it) }
             } catch (_: Throwable) {
             }
             val now = frameTimeNanos / 1_000_000
@@ -423,6 +523,49 @@ class MainActivity : NativeActivity() {
         requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_AUDIO)
     }
 
+    // ---- Review: the player hand-off and the back key ----
+
+    // "uri\nmime": the published capture, read-only, to the DisplayXR Media Player.
+    private fun openInPlayer(req: String) {
+        val p = req.split('\n')
+        if (p.size < 2) return
+        val intent = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(android.net.Uri.parse(p[0]), p[1])
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .setPackage(PLAYER_PACKAGE)
+        try {
+            startActivity(intent)
+        } catch (t: Throwable) {
+            Log.w(TAG, "review: the player does not open ${p[0]}", t)
+            pushPlayerAvailable()
+        }
+    }
+
+    // Does the player take stills / clips? Asked on every resume (it may have been
+    // installed or removed meanwhile); "Open in Player" is hidden when not.
+    private fun pushPlayerAvailable() {
+        fun takes(mime: String): Boolean {
+            val probe = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(android.net.Uri.parse("content://media/external/file/1"), mime)
+                .setPackage(PLAYER_PACKAGE)
+            return try { packageManager.resolveActivity(probe, 0) != null } catch (_: Throwable) { false }
+        }
+        try { nativeSetPlayerAvailable(takes("image/jpeg"), takes("video/mp4")) } catch (_: Throwable) {}
+    }
+
+    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
+        if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK) {
+            val review = try { nativeReviewOpen() } catch (_: Throwable) { false }
+            if (review) {
+                if (event.action == android.view.KeyEvent.ACTION_UP) {
+                    try { nativeReviewBack() } catch (_: Throwable) {}
+                }
+                return true // Review closes; the activity stays
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
     // ---- runtime missing ----
     private fun watchForRuntimeUnavailable() {
         val handler = Handler(Looper.getMainLooper())
@@ -467,6 +610,7 @@ class MainActivity : NativeActivity() {
         sound.load(MediaActionSound.START_VIDEO_RECORDING)
         sound.load(MediaActionSound.STOP_VIDEO_RECORDING)
         pushAudioPermission()
+        appContext = applicationContext
         startPublisher(this)
         pushRotation()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, null)
@@ -505,6 +649,7 @@ class MainActivity : NativeActivity() {
         pushRotation()
         pushPermission() // it may have changed in the settings while we were away
         pushAudioPermission()
+        pushPlayerAvailable()
         if (!pollRunning) {
             lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
             lastHud = null

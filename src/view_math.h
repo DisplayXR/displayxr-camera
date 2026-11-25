@@ -76,6 +76,10 @@ struct ViewParams
 	float canvas_aspect = 16.0f / 9; //!< width / height of the window the tile fills
 	bool mirror = false;             //!< selfie preview: flip each eye AND swap them
 	float convergence = 0.0f;        //!< c, file sign, fraction of the upright eye width
+	//! Review: the whole picture inside the canvas (letterbox / pillarbox, the
+	//! uncovered edge black) instead of the viewfinder's fill + centre crop.
+	//! visible_u / visible_v are then >= 1.
+	bool fit = false;
 };
 
 struct ViewMapping
@@ -84,7 +88,7 @@ struct ViewMapping
 	bool stereo = true;   //!< false: the turned pair is stacked (90/270), both eyes show one lens
 	float upright_w = 0;  //!< upright eye size, pixels
 	float upright_h = 0;
-	float visible_u = 1;  //!< fraction of the upright eye width the canvas shows (fill + centre crop)
+	float visible_u = 1;  //!< fraction of the upright eye width the canvas shows (fill + centre crop; > 1 with fit)
 	float visible_v = 1;  //!< same, height
 };
 
