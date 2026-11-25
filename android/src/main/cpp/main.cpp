@@ -143,7 +143,7 @@ std::atomic<bool> g_review_open{false};        //!< the activity's back key goes
 std::atomic<bool> g_review_back{false};
 JavaVM *g_vm = nullptr;
 jclass g_activity_class = nullptr;             //!< global ref, cached on the UI thread
-jmethodID g_open_for_read = nullptr, g_delete_uri = nullptr;
+jmethodID g_open_for_read = nullptr, g_delete_uri = nullptr, g_list_captures = nullptr, g_thumbnail_for = nullptr;
 
 //! The JNIEnv of this thread, attaching it if needed (detached when the thread ends).
 JNIEnv *
@@ -188,6 +188,64 @@ java_open_for_read(const std::string &uri)
 		return -1;
 	}
 	return fd;
+}
+
+//! MainActivity.listOwnCaptures(): the app's own DCIM/DisplayXR items, newest first.
+std::string
+java_list_captures()
+{
+	JNIEnv *env = jni_env();
+	if (env == nullptr || g_activity_class == nullptr || g_list_captures == nullptr) {
+		return std::string();
+	}
+	jstring r = (jstring)env->CallStaticObjectMethod(g_activity_class, g_list_captures);
+	if (env->ExceptionCheck()) {
+		env->ExceptionClear();
+		return std::string();
+	}
+	if (r == nullptr) {
+		return std::string();
+	}
+	const char *c = env->GetStringUTFChars(r, nullptr);
+	std::string s = c != nullptr ? c : "";
+	env->ReleaseStringUTFChars(r, c);
+	env->DeleteLocalRef(r);
+	return s;
+}
+
+//! MainActivity.thumbnailFor(uri, video): [w, h (big-endian u32)] + RGBA8 of the left eye.
+bool
+java_thumbnail_for(const std::string &uri, bool video, std::vector<uint8_t> *rgba, uint32_t *w, uint32_t *h)
+{
+	JNIEnv *env = jni_env();
+	if (env == nullptr || g_activity_class == nullptr || g_thumbnail_for == nullptr) {
+		return false;
+	}
+	jstring u = env->NewStringUTF(uri.c_str());
+	jbyteArray a = (jbyteArray)env->CallStaticObjectMethod(g_activity_class, g_thumbnail_for, u,
+	                                                         video ? JNI_TRUE : JNI_FALSE);
+	env->DeleteLocalRef(u);
+	if (env->ExceptionCheck()) {
+		env->ExceptionClear();
+		return false;
+	}
+	if (a == nullptr) {
+		return false;
+	}
+	const jsize n = env->GetArrayLength(a);
+	std::vector<uint8_t> b((size_t)n);
+	env->GetByteArrayRegion(a, 0, n, (jbyte *)b.data());
+	env->DeleteLocalRef(a);
+	if (n < 8) {
+		return false;
+	}
+	*w = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+	*h = ((uint32_t)b[4] << 24) | ((uint32_t)b[5] << 16) | ((uint32_t)b[6] << 8) | b[7];
+	if (*w == 0 || *h == 0 || (size_t)n < 8 + (size_t)*w * *h * 4) {
+		return false;
+	}
+	rgba->assign(b.begin() + 8, b.begin() + 8 + (long)((size_t)*w * *h * 4));
+	return true;
 }
 
 //! MainActivity.deleteUri(uri) (the app's own gallery rows need no consent).
@@ -1957,6 +2015,10 @@ struct Run
 		ReviewPlatform pf;
 		pf.open_uri = [](const std::string &uri) { return java_open_for_read(uri); };
 		pf.delete_uri = [](const std::string &uri) { return java_delete_uri(jni_env(), uri); };
+		pf.list_gallery = [] { return java_list_captures(); };
+		pf.thumbnail_for = [](const std::string &uri, bool video, std::vector<uint8_t> *px, uint32_t *w, uint32_t *h) {
+			return java_thumbnail_for(uri, video, px, w, h);
+		};
 		pf.dequeue_publish = [](const std::string &path) {
 			std::lock_guard<std::mutex> lk(g_publish_mutex);
 			for (auto it = g_publish_queue.begin(); it != g_publish_queue.end();) {
@@ -2576,6 +2638,8 @@ Java_com_displayxr_camera_MainActivity_nativeSetDeviceInfo(JNIEnv *env, jobject,
 			g_activity_class = (jclass)env->NewGlobalRef(c);
 			g_open_for_read = env->GetStaticMethodID(c, "openForRead", "(Ljava/lang/String;)I");
 			g_delete_uri = env->GetStaticMethodID(c, "deleteUri", "(Ljava/lang/String;)Z");
+			g_list_captures = env->GetStaticMethodID(c, "listOwnCaptures", "()Ljava/lang/String;");
+			g_thumbnail_for = env->GetStaticMethodID(c, "thumbnailFor", "(Ljava/lang/String;Z)[B");
 			env->DeleteLocalRef(c);
 		}
 		if (env->ExceptionCheck()) {

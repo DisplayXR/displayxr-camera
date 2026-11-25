@@ -56,6 +56,7 @@ struct CaptureEntry
 	bool video = false;
 	int64_t taken_ms = 0;     //!< wall clock of the capture (ms since the epoch)
 	CaptureWhere where = CaptureWhere::Queued;
+	bool from_gallery = false; //!< an earlier capture, found in the gallery (add_gallery)
 	//! The rail's thumbnail for this capture (RGBA8, sRGB-encoded), or empty.
 	std::vector<uint8_t> thumb;
 	uint32_t thumb_w = 0, thumb_h = 0;
@@ -95,6 +96,19 @@ public:
 	//! A finished file was queued for publishing. Returns its id.
 	uint64_t
 	add(const std::string &path, const std::string &name, bool video, int64_t taken_ms);
+
+	/*!
+	 * An earlier capture this app published (a MediaStore query of its own
+	 * items in DCIM/DisplayXR, at start-up). Returns its id, or 0 when the
+	 * list already has that URI (a session capture published meanwhile, or a
+	 * second scan).
+	 */
+	uint64_t
+	add_gallery(const std::string &uri, const std::string &name, bool video, int64_t taken_ms);
+
+	//! The rail thumbnail of a capture (loaded later for gallery items).
+	void
+	set_thumbnail(uint64_t id, std::vector<uint8_t> rgba, uint32_t w, uint32_t h);
 
 	/*!
 	 * The publisher took @p path off the queue. False: the user deleted it

@@ -79,6 +79,72 @@ class MainActivity : NativeActivity() {
             -1
         }
 
+        // Native (Review, at start-up): the app's own captures in DCIM/DisplayXR,
+        // newest first, one per line: "uri\tname\tmime\tdate_taken_ms". Only rows
+        // this app owns (OWNER_PACKAGE_NAME) and that are complete (not pending).
+        @JvmStatic
+        fun listOwnCaptures(): String {
+            val ctx = appContext ?: return ""
+            val out = StringBuilder()
+            val rows = ArrayList<Pair<Long, String>>()
+            for (video in listOf(false, true)) {
+                val collection = if (video) MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                else MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val cols = arrayOf(
+                    MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE,
+                    MediaStore.MediaColumns.DATE_TAKEN, MediaStore.MediaColumns.DATE_ADDED,
+                )
+                val sel = "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME}=?"
+                val args = arrayOf(Environment.DIRECTORY_DCIM + "/DisplayXR/", ctx.packageName)
+                try {
+                    ctx.contentResolver.query(collection, cols, sel, args, null)?.use { c ->
+                        while (c.moveToNext()) {
+                            val id = c.getLong(0)
+                            val taken = if (!c.isNull(3)) c.getLong(3) else c.getLong(4) * 1000
+                            val uri = android.content.ContentUris.withAppendedId(collection, id)
+                            rows.add(taken to "$uri\t${c.getString(1) ?: ""}\t${c.getString(2) ?: ""}\t$taken")
+                        }
+                    }
+                } catch (t: Throwable) {
+                    Log.w(TAG, "review: the gallery query failed", t)
+                }
+            }
+            rows.sortByDescending { it.first }
+            for (r in rows.take(1000)) out.append(r.second).append('\n')
+            return out.toString()
+        }
+
+        // Native (Review): a gallery item's thumbnail, the LEFT eye about 256 wide, as
+        // [w, h big-endian] + RGBA. MediaStore's own thumbnail (the primary image of a
+        // still = the left eye; the side-by-side frame of a clip, of which the left half).
+        @JvmStatic
+        fun thumbnailFor(uri: String, video: Boolean): ByteArray? = try {
+            val ctx = appContext!!
+            var bmp = ctx.contentResolver.loadThumbnail(android.net.Uri.parse(uri), android.util.Size(512, 512), null)
+            if (video && bmp.width >= 2) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width / 2, bmp.height)
+            val w = 256
+            val h = maxOf(1, bmp.height * w / maxOf(1, bmp.width))
+            val s = Bitmap.createScaledBitmap(bmp, w, h, true)
+            val px = IntArray(w * h)
+            s.getPixels(px, 0, w, 0, 0, w, h)
+            val out = ByteArray(8 + w * h * 4)
+            for (k in 0 until 4) {
+                out[k] = (w ushr (24 - 8 * k)).toByte()
+                out[4 + k] = (h ushr (24 - 8 * k)).toByte()
+            }
+            for (i in px.indices) {
+                val p = px[i]
+                out[8 + i * 4] = (p shr 16 and 0xff).toByte()
+                out[8 + i * 4 + 1] = (p shr 8 and 0xff).toByte()
+                out[8 + i * 4 + 2] = (p and 0xff).toByte()
+                out[8 + i * 4 + 3] = 0xff.toByte()
+            }
+            out
+        } catch (t: Throwable) {
+            Log.w(TAG, "review: no thumbnail for $uri", t)
+            null
+        }
+
         // Native (Review's delete): remove a gallery item this app published (an
         // app may delete its own MediaStore rows without asking).
         @JvmStatic

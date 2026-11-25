@@ -148,9 +148,45 @@ test_threads()
 	CHECK(l.size() + removed == 500);
 }
 
+static void
+test_gallery_merge()
+{
+	CaptureList l;
+	// Earlier captures from the gallery (the start-up scan).
+	const uint64_t g1 = l.add_gallery("content://media/101", "DXR_20261120_090000.jpg", false, 1000);
+	const uint64_t g2 = l.add_gallery("content://media/102", "DXR_20261121_090000_sbs.mp4", true, 2000);
+	CHECK(g1 && g2);
+	CHECK(l.add_gallery("content://media/101", "DXR_20261120_090000.jpg", false, 1000) == 0); // a second scan
+	CHECK(l.add_gallery("", "x.jpg", false, 5) == 0);
+	// This session's captures are newer.
+	const uint64_t s1 = l.add("/p/s1.jpg", "DXR_20261125_100000.jpg", false, 5000);
+	auto v = l.newest_first();
+	CHECK(v.size() == 3 && v[0].id == s1 && v[1].id == g2 && v[2].id == g1);
+	CHECK(v[1].from_gallery && v[1].where == CaptureWhere::Published && v[1].readable() && v[1].path.empty());
+	CHECK(!v[0].from_gallery);
+	// The scan ran while s1 was being published and already listed its row: one entry.
+	l.add_gallery("content://media/200", "DXR_20261125_100000.jpg", false, 5000);
+	CHECK(l.size() == 4);
+	l.publish_started("/p/s1.jpg");
+	l.published("/p/s1.jpg", "DXR_20261125_100000.jpg", "content://media/200", true);
+	v = l.newest_first();
+	CHECK(v.size() == 3 && v[0].id == s1 && v[0].uri == "content://media/200");
+	// After the session entry has its URI, the scan cannot add it again.
+	CHECK(l.add_gallery("content://media/200", "DXR_20261125_100000.jpg", false, 5000) == 0);
+	// A gallery item's thumbnail comes later.
+	l.set_thumbnail(g2, std::vector<uint8_t>(4 * 4 * 2, 1), 4, 2);
+	CaptureEntry e;
+	CHECK(l.get(g2, &e) && e.thumb_w == 4 && e.thumb.size() == 32);
+	// Delete of a gallery item: its row only.
+	DeleteAction a = l.remove(g1);
+	CHECK(a.found && a.delete_uri == "content://media/101" && a.unlink_path.empty() && !a.dequeue);
+	CHECK(l.size() == 2);
+}
+
 int
 main()
 {
+	test_gallery_merge();
 	test_ordering();
 	test_publish_reports();
 	test_delete_bookkeeping();

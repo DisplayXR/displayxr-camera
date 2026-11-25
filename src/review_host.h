@@ -49,7 +49,13 @@ struct ReviewPlatform
 	std::function<void(const std::string &path)> dequeue_publish;
 	//! ACTION_VIEW in the player app. Render thread.
 	std::function<void(const std::string &uri, const std::string &mime)> open_player;
-	//! The rail's last-capture thumbnail (null: none left). Render thread.
+	//! The app's own items in DCIM/DisplayXR, newest first: one per line,
+	//! "uri\tname\tmime\tdate_taken_ms". Loader thread.
+	std::function<std::string()> list_gallery;
+	//! A gallery item's thumbnail (the LEFT eye, ~256 wide, RGBA8). Loader thread.
+	std::function<bool(const std::string &uri, bool video, std::vector<uint8_t> *rgba, uint32_t *w, uint32_t *h)>
+	    thumbnail_for;
+	//! The rail's last-capture thumbnail (null: none left). Render or loader thread.
 	std::function<void(const std::vector<uint8_t> *rgba, uint32_t w, uint32_t h)> set_thumbnail;
 };
 

@@ -36,6 +36,44 @@ CaptureList::add(const std::string &path, const std::string &name, bool video, i
 	return entries_.back().id;
 }
 
+uint64_t
+CaptureList::add_gallery(const std::string &uri, const std::string &name, bool video, int64_t taken_ms)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (uri.empty()) {
+		return 0;
+	}
+	for (const CaptureEntry &e : entries_) {
+		if (e.uri == uri) {
+			return 0;
+		}
+	}
+	CaptureEntry e;
+	e.id = next_id_++;
+	e.name = name;
+	e.uri = uri;
+	e.video = video;
+	e.taken_ms = taken_ms;
+	e.where = CaptureWhere::Published;
+	e.from_gallery = true;
+	entries_.push_back(std::move(e));
+	return entries_.back().id;
+}
+
+void
+CaptureList::set_thumbnail(uint64_t id, std::vector<uint8_t> rgba, uint32_t w, uint32_t h)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	for (CaptureEntry &e : entries_) {
+		if (e.id == id) {
+			e.thumb = std::move(rgba);
+			e.thumb_w = w;
+			e.thumb_h = h;
+			return;
+		}
+	}
+}
+
 bool
 CaptureList::publish_started(const std::string &path)
 {
@@ -70,6 +108,14 @@ CaptureList::published(const std::string &path, const std::string &name, const s
 			}
 		} else {
 			e.where = CaptureWhere::PrivateOnly;
+		}
+	}
+	if (ok && !uri.empty()) {
+		// The start-up scan may have listed the same row already: one entry (the session's).
+		const bool session = std::any_of(entries_.begin(), entries_.end(),
+		                                 [&](const CaptureEntry &o) { return !o.from_gallery && o.uri == uri; });
+		for (auto it = entries_.begin(); session && it != entries_.end();) {
+			it = (it->from_gallery && it->uri == uri) ? entries_.erase(it) : it + 1;
 		}
 	}
 	return std::string();

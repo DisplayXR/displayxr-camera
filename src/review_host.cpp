@@ -8,13 +8,25 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdlib>
+#include <ctime>
+
+namespace {
+double
+now_s()
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec / 1e9;
+}
+} // namespace
 
 namespace dxrcam {
 
 struct ReviewHost::Job
 {
-	enum class Kind { Load, Delete } kind = Kind::Load;
+	enum class Kind { Load, Delete, Scan, Thumb } kind = Kind::Load;
 	CaptureEntry entry;
 	uint32_t max_w = 1920;
 	DeleteAction del;
@@ -49,6 +61,16 @@ ReviewHost::init(const VkCtx &ctx, uint32_t slots, CaptureList *captures, Review
 	}
 	thread_ = std::thread(&ReviewHost::worker, this);
 	ready_ = true;
+	// Earlier captures (the app's own gallery items): scanned once per process,
+	// off the render thread; the rail then shows the newest capture's thumbnail.
+	static std::atomic<bool> scanned{false};
+	auto j = std::make_shared<Job>();
+	j->kind = scanned.exchange(true) ? Job::Kind::Thumb : Job::Kind::Scan;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		jobs_.push_back(j);
+	}
+	cv_.notify_all();
 	return true;
 }
 
@@ -130,6 +152,15 @@ ReviewHost::run(const ReviewCommands &c, double now)
 		CaptureEntry e;
 		if (c.thumbnail_from != UINT64_MAX && captures_->get(c.thumbnail_from, &e) && !e.thumb.empty()) {
 			platform_.set_thumbnail(&e.thumb, e.thumb_w, e.thumb_h);
+		} else if (c.thumbnail_from != UINT64_MAX) {
+			// Not loaded yet (an earlier capture): the loader fetches the newest one's.
+			auto j = std::make_shared<Job>();
+			j->kind = Job::Kind::Thumb;
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				jobs_.push_back(j);
+			}
+			cv_.notify_all();
 		} else {
 			platform_.set_thumbnail(nullptr, 0, 0);
 		}
@@ -180,6 +211,51 @@ ReviewHost::worker()
 			}
 			j = jobs_.front();
 			jobs_.pop_front();
+		}
+		if (j->kind == Job::Kind::Scan || j->kind == Job::Kind::Thumb) {
+			if (j->kind == Job::Kind::Scan && platform_.list_gallery) {
+				const int64_t t0 = (int64_t)(now_s() * 1000);
+				const std::string rows = platform_.list_gallery();
+				size_t added = 0, start = 0;
+				while (start < rows.size()) {
+					size_t end = rows.find('\n', start);
+					if (end == std::string::npos) {
+						end = rows.size();
+					}
+					const std::string line = rows.substr(start, end - start);
+					start = end + 1;
+					size_t a = line.find('\t'), b = a == std::string::npos ? a : line.find('\t', a + 1),
+					       c = b == std::string::npos ? b : line.find('\t', b + 1);
+					if (c == std::string::npos) {
+						continue;
+					}
+					const std::string mime = line.substr(b + 1, c - b - 1);
+					added += captures_->add_gallery(line.substr(0, a), line.substr(a + 1, b - a - 1),
+					                                mime.compare(0, 6, "video/") == 0,
+					                                std::atoll(line.c_str() + c + 1)) != 0;
+				}
+				LOGW("review: %zu earlier captures in the gallery (scan %lld ms)", added,
+				     (long long)((int64_t)(now_s() * 1000) - t0));
+			}
+			// The rail shows the newest capture: fetch its thumbnail if it has none.
+			const auto list = captures_->newest_first();
+			if (!list.empty() && platform_.set_thumbnail) {
+				CaptureEntry e = list.front();
+				if (e.thumb.empty() && e.where == CaptureWhere::Published && platform_.thumbnail_for) {
+					std::vector<uint8_t> px;
+					uint32_t w = 0, h = 0;
+					if (platform_.thumbnail_for(e.uri, e.video, &px, &w, &h)) {
+						captures_->set_thumbnail(e.id, px, w, h);
+						e.thumb = std::move(px);
+						e.thumb_w = w;
+						e.thumb_h = h;
+					}
+				}
+				if (!e.thumb.empty()) {
+					platform_.set_thumbnail(&e.thumb, e.thumb_w, e.thumb_h);
+				}
+			}
+			continue;
 		}
 		if (j->kind == Job::Kind::Delete) {
 			const DeleteAction &a = j->del;
