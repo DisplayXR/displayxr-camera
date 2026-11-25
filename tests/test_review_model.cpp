@@ -456,6 +456,21 @@ test_clip_playback_rules()
 	CHECK(f == -147000);
 	CHECK(clip_follow_update(f, 0.020) == f);  // sound ahead of the clock: not latency
 	CHECK(clip_follow_update(f, -0.700) == f); // half a second late: a glitch
+	// The sound offset is measured from the media time just written and when it
+	// will be heard, never from counters anchored at the start (a flush moves
+	// them): 48 kHz, 7200 frames (150 ms) queued after the presented one.
+	const double heard = clip_present_time_s(100000, 92800, 5000000000LL, 48000);
+	CHECK_NEAR(heard, 5.150, 1e-9);
+	PlaybackClock clk;
+	clk.set_duration(10);
+	clk.play(4.0); // started at t = 4 s from position 0
+	const double written_end = 1.0; // sound up to 1.0 s of media written
+	// ... heard at 5.150 s, when the clock is at 1.150 s: 150 ms late.
+	CHECK_NEAR(written_end - clk.position(heard), -0.150, 1e-9);
+	// A flush that discarded frames changes nothing in this measure (no counter
+	// anchored at the start): after a seek to 3 s at t = 6 s, 50 ms queued.
+	clk.seek(3.0, 6.0);
+	CHECK_NEAR(3.2 - clk.position(clip_present_time_s(10000, 7600, 6150000000LL, 48000)), 0.0, 1e-9);
 }
 
 int

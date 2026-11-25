@@ -37,6 +37,12 @@ clip_follow_update(int64_t follow_us, double av_s)
 	return follow_us == 0 ? (int64_t)m : (int64_t)(0.7 * (double)follow_us + 0.3 * m);
 }
 
+double
+clip_present_time_s(int64_t frames_written, int64_t frame_pos, int64_t frame_time_ns, int32_t rate)
+{
+	return (double)frame_time_ns / 1e9 + (rate > 0 ? (double)(frames_written - frame_pos) / rate : 0.0);
+}
+
 // ---- the depth plane slider ------------------------------------------------
 
 namespace {

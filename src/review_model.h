@@ -187,6 +187,14 @@ clip_picture_time_us(double clock_s, bool playing, bool audio_active, int64_t fo
 int64_t
 clip_follow_update(int64_t follow_us, double av_s);
 
+/*!
+ * When the frame written next to an audio stream will be heard (monotonic s):
+ * the device presented frame @p frame_pos at @p frame_time_ns, and
+ * @p frames_written - @p frame_pos frames are queued before the next one.
+ */
+double
+clip_present_time_s(int64_t frames_written, int64_t frame_pos, int64_t frame_time_ns, int32_t rate);
+
 enum class ReviewLoad : uint32_t
 {
 	Idle = 0,

@@ -823,33 +823,33 @@ ClipPlayer::audio_main()
 		}
 		return st;
 	};
-	// Stop the sound in order: pause (wait until paused), then drop what was
-	// queued (a flush is only valid once paused).
-	auto stop_sound = [&](AAudioStream *st) {
+	// Stop the sound: a stopped stream is closed, and every play / seek opens a
+	// fresh one. Measured on the tablet: a pause + flush leaves the stream's
+	// counters disagreeing about the discarded frames, and the lip-sync
+	// measure drifted by the flushed amount at every replay (-0.1 s, -0.6 s,
+	// -1.4 s...); a stream that is only paused would replay stale sound.
+	auto stop_sound = [&](AAudioStream *&st) {
 		audio_active_ = false;
 		if (st == nullptr) {
 			return;
 		}
-		AAudioStream_requestPause(st);
+		AAudioStream_requestStop(st);
 		aaudio_stream_state_t next = AAUDIO_STREAM_STATE_UNINITIALIZED;
 		for (aaudio_stream_state_t cur = AAudioStream_getState(st);
-		     cur == AAUDIO_STREAM_STATE_PAUSING || cur == AAUDIO_STREAM_STATE_STARTED || cur == AAUDIO_STREAM_STATE_STARTING;
+		     cur == AAUDIO_STREAM_STATE_STOPPING || cur == AAUDIO_STREAM_STATE_STARTED || cur == AAUDIO_STREAM_STATE_STARTING;
 		     cur = next) {
 			if (AAudioStream_waitForStateChange(st, cur, &next, 200000000LL) != AAUDIO_OK) {
 				break;
 			}
 		}
-		if (AAudioStream_getState(st) == AAUDIO_STREAM_STATE_PAUSED) {
-			AAudioStream_requestFlush(st);
-		}
+		AAudioStream_close(st);
+		st = nullptr;
 	};
-	AAudioStream *stream = open_stream();
-	if (stream == nullptr) {
-		LOGW("review: no audio output: the clip plays silent (the picture runs on the wall clock)");
-	}
+	AAudioStream *stream = nullptr;
+	bool warned_silent = false;
 
 	uint64_t gen = 0;
-	while (!quit_ && stream != nullptr) {
+	while (!quit_) {
 		double start = 0;
 		{
 			std::unique_lock<std::mutex> lk(mutex_);
@@ -876,10 +876,18 @@ ClipPlayer::audio_main()
 			}
 		}
 		AMediaExtractor_seekTo(ex, (int64_t)(start * 1e6), AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
-		AAudioStream_requestStart(stream); // paused and flushed (stop_sound) or freshly opened
+		stream = open_stream();
+		if (stream == nullptr) {
+			if (!warned_silent) {
+				LOGW("review: no audio output: the clip plays silent (the picture runs on the wall clock)");
+				warned_silent = true;
+			}
+			continue; // the next play tries again
+		}
+		AAudioStream_requestStart(stream);
 		bool disconnected = false;
 		const int64_t start_us = (int64_t)(start * 1e6);
-		const int64_t frames0 = AAudioStream_getFramesWritten(stream);
+		double written_end_media = -1; // media time just past the last PCM frame written
 		bool in_eos = false;
 		double av_t = 0;
 		for (;;) {
@@ -935,6 +943,7 @@ ClipPlayer::audio_main()
 						disconnected = true; // a route change (headphones, BT): reopen below
 					} else if (w > 0) {
 						audio_active_ = true;
+						written_end_media = (double)info.presentationTimeUs / 1e6 + (double)skip / rate + (double)w / rate;
 					}
 				}
 			}
@@ -942,11 +951,15 @@ ClipPlayer::audio_main()
 			if (now_s() - av_t > 1.0) {
 				av_t = now_s();
 				int64_t fpos = 0, tns = 0;
-				if (AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &fpos, &tns) == AAUDIO_OK && fpos > frames0) {
-					const double audio_media = start + (double)(fpos - frames0) / rate;
+				// The frame written next (= just past written_end_media) is heard
+				// at the device's timestamp plus what is queued before it. No
+				// stream counter is anchored at the start: a flush (pause, seek)
+				// discards frames the counters then disagree about.
+				if (written_end_media >= 0 &&
+				    AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &fpos, &tns) == AAUDIO_OK && fpos > 0) {
+					const double heard_at = clip_present_time_s(AAudioStream_getFramesWritten(stream), fpos, tns, rate);
 					std::lock_guard<std::mutex> lk(mutex_);
-					const double clock_media = clock_.position((double)tns / 1e9);
-					const double av = audio_media - clock_media;
+					const double av = written_end_media - clock_.position(heard_at);
 					stats_.av_ms = (float)(av * 1e3);
 					stats_.residual_ms = (float)((av - av_follow_us_ / 1e6) * 1e3);
 					// The picture follows the presented sound (a lip-sync offset is
@@ -964,10 +977,8 @@ ClipPlayer::audio_main()
 			// The output went away: a new stream on the new route, the sound
 			// resumes where the (continuous) clock is now; until then the
 			// picture runs on the wall clock.
-			audio_active_ = false;
-			AAudioStream_close(stream);
-			stream = open_stream();
-			LOGW("review: the audio output was disconnected: %s", stream ? "reopened on the new route" : "no output now (silent)");
+			stop_sound(stream);
+			LOGW("review: the audio output was disconnected: the sound resumes on the new route");
 			{
 				std::lock_guard<std::mutex> lk(mutex_);
 				av_follow_us_ = 0; // the new route's latency is measured again
