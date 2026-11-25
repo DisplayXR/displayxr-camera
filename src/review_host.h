@@ -138,6 +138,12 @@ private:
 	bool quit_ = false;                          //!< mutex_
 	std::thread thread_;
 	bool ready_ = false;
+	bool hw_disabled_ = false; //!< a hardware frame failed to import: CPU frames from then on
+	// measurements (log lines)
+	double load_requested_ = 0;   //!< when the open capture's load was asked for
+	bool first_logged_ = true;
+	double clip_log_t_ = 0;
+	float conv_lo_ = 1e9f, conv_hi_ = -1e9f;
 };
 
 } // namespace dxrcam

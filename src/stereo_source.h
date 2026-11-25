@@ -52,6 +52,9 @@ enum class PixelKind : uint32_t
 	//! plane0 = Y (R8), plane1 = CbCr (R8G8) of a decoded CLIP (the Review
 	//! screen): BT.709 limited range, as the encoder wrote it (FORMAT.md §3.1).
 	Nv12Video = 3,
+	//! plane0 = an imported hardware buffer sampled through a Y'CbCr conversion
+	//! (RectifiedStereoPair::ycbcr_sampler, immutable): reads as RGB, like Rgba.
+	External = 4,
 };
 
 //! One eye of the pair as something a fragment shader can sample.
@@ -76,6 +79,8 @@ struct RectifiedStereoPair
 	//! The stream these pixels came from. The preview takes facing, turn,
 	//! size and convergence from HERE, never from the camera's current state.
 	StreamIdentity id;
+	//! External: the sampler plane0 must be read with (the renderer's second layout).
+	VkSampler ycbcr_sampler = VK_NULL_HANDLE;
 };
 
 //! Luma of both eyes of one pair, kept alive by @ref keepalive.

@@ -27,7 +27,7 @@ CaptureList::add(const std::string &path, const std::string &name, bool video, i
 	e.taken_ms = taken_ms;
 	e.where = CaptureWhere::Queued;
 	if (!pending_thumb_.empty()) {
-		e.thumb = std::move(pending_thumb_);
+		e.thumb = std::make_shared<const std::vector<uint8_t>>(std::move(pending_thumb_));
 		e.thumb_w = pending_w_;
 		e.thumb_h = pending_h_;
 		pending_thumb_.clear();
@@ -66,7 +66,7 @@ CaptureList::set_thumbnail(uint64_t id, std::vector<uint8_t> rgba, uint32_t w, u
 	std::lock_guard<std::mutex> lk(mutex_);
 	for (CaptureEntry &e : entries_) {
 		if (e.id == id) {
-			e.thumb = std::move(rgba);
+			e.thumb = std::make_shared<const std::vector<uint8_t>>(std::move(rgba));
 			e.thumb_w = w;
 			e.thumb_h = h;
 			return;

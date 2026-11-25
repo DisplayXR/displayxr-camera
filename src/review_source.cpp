@@ -12,7 +12,39 @@ ReviewSource::init(const VkCtx &ctx, uint32_t slots)
 {
 	ctx_ = ctx;
 	slots_ = slots > kMaxSlots ? kMaxSlots : slots;
+#ifdef __ANDROID__
+	ahb_.init(ctx);
+#endif
 	return true;
+}
+
+bool
+ReviewSource::hardware_frames() const
+{
+#ifdef __ANDROID__
+	return ahb_.ready();
+#else
+	return false;
+#endif
+}
+
+void
+ReviewSource::release_imports()
+{
+	if (ctx_.device != VK_NULL_HANDLE) {
+		vkDeviceWaitIdle(ctx_.device);
+	}
+	for (auto &h : held_) {
+		h.reset();
+	}
+	hw_frame_.reset();
+	ext_view_ = VK_NULL_HANDLE;
+	if (shown_ == Shown::External) {
+		shown_ = Shown::None;
+	}
+#ifdef __ANDROID__
+	ahb_.clear();
+#endif
 }
 
 void
@@ -24,6 +56,13 @@ ReviewSource::destroy()
 	vk_destroy_image(ctx_, &rgba_);
 	vk_destroy_image(ctx_, &y_);
 	vk_destroy_image(ctx_, &uv_);
+	for (auto &h : held_) {
+		h.reset();
+	}
+	hw_frame_.reset();
+#ifdef __ANDROID__
+	ahb_.destroy();
+#endif
 	shown_ = Shown::None;
 	std::lock_guard<std::mutex> lk(mutex_);
 	still_.reset();
@@ -131,8 +170,31 @@ ReviewSource::prepare(VkCommandBuffer cmd, uint32_t slot, bool two_d, RectifiedS
 			eye_h_ = h;
 		}
 	}
-	if (frame && frame->w >= 2 && frame->h >= 2 && frame->serial != uploaded_serial_ &&
-	    frame->nv12.size() >= (size_t)frame->w * frame->h * 3 / 2) {
+	if (frame && frame->buffer != nullptr && frame->w >= 2 && frame->h >= 2 && frame->serial != uploaded_serial_) {
+#ifdef __ANDROID__
+		AhbImporter::Imported im;
+		VkSampler smp = VK_NULL_HANDLE;
+		if (!ahb_.import(frame->buffer, &im, &smp)) {
+			if (!hw_failed_) {
+				LOGW("review: a decoded frame cannot be imported: back to the CPU path");
+			}
+			hw_failed_ = true;
+			return false;
+		}
+		ahb_.acquire(cmd, im.image);
+		ext_view_ = im.view;
+		ext_sampler_ = smp;
+		ext_sx_ = (float)frame->w / (float)im.w;
+		ext_sy_ = (float)frame->h / (float)im.h;
+		hw_frame_ = frame;
+		uploaded_serial_ = frame->serial;
+		shown_ = Shown::External;
+		mono_ = false;
+		eye_w_ = frame->w / 2;
+		eye_h_ = frame->h;
+#endif
+	} else if (frame && frame->w >= 2 && frame->h >= 2 && frame->serial != uploaded_serial_ &&
+	           frame->nv12.size() >= (size_t)frame->w * frame->h * 3 / 2) {
 		const uint32_t w = frame->w & ~1u, h = frame->h & ~1u;
 		if (!ensure(&y_, w, h, VK_FORMAT_R8_UNORM) || !ensure(&uv_, w / 2, h / 2, VK_FORMAT_R8G8_UNORM) ||
 		    !ensure_staging(slot, frame->nv12.size())) {
@@ -150,6 +212,11 @@ ReviewSource::prepare(VkCommandBuffer cmd, uint32_t slot, bool two_d, RectifiedS
 	if (shown_ == Shown::None) {
 		return false;
 	}
+	// This slot's GPU work reads the shown hardware frame: its buffer stays out
+	// of the decoder's hands until the slot comes round again (its fence passed).
+	if (slot < kMaxSlots) {
+		held_[slot] = shown_ == Shown::External ? hw_frame_ : nullptr;
+	}
 	RectifiedStereoPair p;
 	p.eye_w = eye_w_;
 	p.eye_h = eye_h_;
@@ -160,7 +227,12 @@ ReviewSource::prepare(VkCommandBuffer cmd, uint32_t slot, bool two_d, RectifiedS
 		// 2D (or a mono file): both displayed eyes sample the left half.
 		const uint32_t half = (two_d || mono_) ? 0 : e;
 		SampledEye &s = p.eye[e];
-		if (shown_ == Shown::Still) {
+		if (shown_ == Shown::External) {
+			p.kind = PixelKind::External;
+			s.plane0 = ext_view_;
+			s.plane1 = ext_view_; // bound, unused
+			p.ycbcr_sampler = ext_sampler_;
+		} else if (shown_ == Shown::Still) {
 			p.kind = PixelKind::Rgba;
 			s.plane0 = rgba_.view;
 			s.plane1 = rgba_.view; // bound, unused
@@ -173,6 +245,12 @@ ReviewSource::prepare(VkCommandBuffer cmd, uint32_t slot, bool two_d, RectifiedS
 		s.uv_offset[1] = 0.0f;
 		s.uv_scale[0] = 0.5f;
 		s.uv_scale[1] = 1.0f;
+		if (shown_ == Shown::External) {
+			// The decoder's buffer may be padded past the picture (crop at the origin).
+			s.uv_offset[0] *= ext_sx_;
+			s.uv_scale[0] *= ext_sx_;
+			s.uv_scale[1] = ext_sy_;
+		}
 	}
 	*out = p;
 	return true;

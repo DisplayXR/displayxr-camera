@@ -560,6 +560,16 @@ struct Run
 			return false;
 		}
 		g_vk_version = reqs.minApiVersionSupported;
+		// Vulkan 1.1 where the runtime allows it: Review imports decoded clip
+		// frames through a Y'CbCr conversion (core in 1.1).
+		{
+			uint32_t loader = VK_API_VERSION_1_0;
+			vkEnumerateInstanceVersion(&loader);
+			const XrVersion v11 = XR_MAKE_VERSION(1, 1, 0);
+			if (g_vk_version < v11 && reqs.maxApiVersionSupported >= v11 && loader >= VK_API_VERSION_1_1) {
+				g_vk_version = v11;
+			}
+		}
 
 		PFN_xrCreateVulkanInstanceKHR create_inst = nullptr;
 		PFN_xrGetVulkanGraphicsDevice2KHR get_dev = nullptr;
@@ -646,6 +656,28 @@ struct Run
 					g_video_caps.display_timing = true;
 				}
 			}
+			// Review's clips: the decoder's hardware buffers imported (no CPU copy).
+			// Needs Vulkan 1.1 (Y'CbCr conversion), the AHB extension and the
+			// foreign queue family; the CPU path otherwise.
+			bool ahb = false, foreign = false;
+			for (const auto &e : dp) {
+				ahb = ahb || std::strcmp(e.extensionName, "VK_ANDROID_external_memory_android_hardware_buffer") == 0;
+				foreign = foreign || std::strcmp(e.extensionName, "VK_EXT_queue_family_foreign") == 0;
+			}
+			VkPhysicalDeviceProperties pp;
+			vkGetPhysicalDeviceProperties(g_vk.phys, &pp);
+			if (ahb && foreign && pp.apiVersion >= VK_API_VERSION_1_1 && g_vk_version >= XR_MAKE_VERSION(1, 1, 0)) {
+				VkPhysicalDeviceSamplerYcbcrConversionFeatures yf = {
+				    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
+				VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+				f2.pNext = &yf;
+				vkGetPhysicalDeviceFeatures2(g_vk.phys, &f2);
+				if (yf.samplerYcbcrConversion) {
+					dexts.push_back("VK_ANDROID_external_memory_android_hardware_buffer");
+					dexts.push_back("VK_EXT_queue_family_foreign");
+					g_vk.ahb_import = true;
+				}
+			}
 			if (g_video_caps.surface && g_video_caps.swapchain) {
 				dexts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 				if (g_video_caps.display_timing) {
@@ -657,6 +689,12 @@ struct Run
 		}
 		dci.enabledExtensionCount = (uint32_t)dexts.size();
 		dci.ppEnabledExtensionNames = dexts.data();
+		VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr_on = {
+		    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES};
+		ycbcr_on.samplerYcbcrConversion = VK_TRUE;
+		if (g_vk.ahb_import) {
+			dci.pNext = &ycbcr_on;
+		}
 		XrVulkanDeviceCreateInfoKHR xdi = {XR_TYPE_VULKAN_DEVICE_CREATE_INFO_KHR};
 		xdi.systemId = g_system;
 		xdi.pfnGetInstanceProcAddr = &vkGetInstanceProcAddr;
@@ -668,6 +706,8 @@ struct Run
 		}
 		vkGetDeviceQueue(g_vk.device, g_vk.queue_family, 0, &g_vk.queue);
 		g_video_caps.instance = g_vk_instance;
+		LOGW("vulkan: API %u.%u, clip frames %s", XR_VERSION_MAJOR(g_vk_version), XR_VERSION_MINOR(g_vk_version),
+		     g_vk.ahb_import ? "imported as hardware buffers" : "copied (no hardware-buffer import)");
 		return true;
 	}
 
@@ -1775,7 +1815,9 @@ struct Run
 					g_review.set_display_width(std::max(tl.tile_w, 1280u));
 					ViewParams rvp;
 					if (XR_SUCCEEDED(r)) {
+						const int64_t trv = mono_ns();
 						review_pair = g_review.frame(cmd, slot, canvas_aspect, (double)mono_ns() / 1e9, &pair, &rvp);
+						prof_prepare += mono_ns() - trv;
 					}
 					if (review_pair) {
 						vp = rvp;
@@ -1950,12 +1992,15 @@ struct Run
 			const CameraStats cs = g_camera->stats();
 			const ConvStatus s = g_conv.status();
 			const double fn = frames > 0 ? frames * 1e6 : 1;
-			LOGI("viewfinder: render %.1f fps, camera %.1f fps (%s), conv %.4f (target %.4f, mode %u), near %.4f far "
-			     "%.4f, rot %u; per frame ms: xrWaitFrame %.2f, fence %.2f, source %.2f, record+submit %.2f, "
-			     "xrEndFrame %.2f",
-			     g_render_fps.load(), cs.fps, cs.status.c_str(), g_applied_conv.load(), s.target, (unsigned)s.mode,
-			     s.near_d, s.far_d, g_upright_rot.load(), prof_wait / fn, prof_fence / fn, prof_prepare / fn,
-			     prof_submit / fn, prof_end / fn);
+			float gpu_ms = 0, ov_ms = 0, q_ms = 0;
+			g_renderer.take_profile(&gpu_ms, &ov_ms, &q_ms, frames);
+			LOGI("%s: render %.1f fps, camera %.1f fps (%s), conv %.4f (target %.4f, mode %u), near %.4f far "
+			     "%.4f, rot %u; per frame ms: xrWaitFrame %.2f, fence %.2f, source %.2f, record+submit %.2f "
+			     "(overlay %.2f, vkQueueSubmit %.2f), GPU %.2f, xrEndFrame %.2f",
+			     g_review.is_open() ? "review" : "viewfinder", g_render_fps.load(), cs.fps, cs.status.c_str(),
+			     g_applied_conv.load(), s.target, (unsigned)s.mode, s.near_d, s.far_d, g_upright_rot.load(),
+			     prof_wait / fn, prof_fence / fn, prof_prepare / fn, prof_submit / fn, ov_ms, q_ms, gpu_ms,
+			     prof_end / fn);
 			const VideoRecorder::State vst = g_video.state();
 			if (vst == VideoRecorder::State::Recording || vst == VideoRecorder::State::Paused) {
 				LOGI("recording: viewfinder %.1f fps while recording; encoder frame CPU cost %.2f ms (%u frames in 2 s)",

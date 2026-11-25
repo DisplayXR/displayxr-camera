@@ -6,6 +6,9 @@
 #include "dxrmedia/video.h"
 
 #include <aaudio/AAudio.h>
+#include <android/hardware_buffer.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaExtractor.h>
 #include <media/NdkMediaFormat.h>
@@ -14,6 +17,8 @@
 #include <chrono>
 #include <cstring>
 #include <ctime>
+#include <cstdio>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -22,6 +27,22 @@ namespace dxrcam {
 namespace {
 
 constexpr size_t kQueueFrames = 3;
+// Hardware path: images the reader may hand out at once: the queue, the shown
+// frame, the renderer's frames in flight (each keeps its frame), one arriving.
+constexpr int32_t kReaderImages = 9;
+
+//! The reader outlives every image taken from it (an image's last owner may be
+//! the renderer, after the player closed).
+struct Reader
+{
+	AImageReader *r = nullptr;
+	~Reader()
+	{
+		if (r != nullptr) {
+			AImageReader_delete(r);
+		}
+	}
+};
 constexpr int32_t kColorI420 = 19;      // COLOR_FormatYUV420Planar
 // Everything else (21 NV12, 0x7F420888 flexible, vendor semi-planar layouts) is
 // read as semi-planar NV12 with the format's stride and slice height.
@@ -55,7 +76,16 @@ open_track(int fd, int64_t length, const std::string &prefix, bool exact, AMedia
 	if (ex == nullptr) {
 		return nullptr;
 	}
-	const int d = dup(fd);
+	// Its OWN open file description: a dup() shares the file offset, and the
+	// platform's file source seeks then reads, so the video and audio threads'
+	// extractors raced on it (measured: a reopened clip read end-of-stream at
+	// its first sample, intermittently). /proc/self/fd/N opens the file anew.
+	char path[64];
+	std::snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+	int d = ::open(path, O_RDONLY | O_CLOEXEC);
+	if (d < 0) {
+		d = dup(fd);
+	}
 	if (d < 0 || AMediaExtractor_setDataSourceFd(ex, d, 0, length) != AMEDIA_OK) {
 		if (d >= 0) {
 			close(d);
@@ -172,10 +202,11 @@ ClipPlayer::now_s() const
 }
 
 bool
-ClipPlayer::open(int fd, bool has_static_conv, float static_conv, std::string *error)
+ClipPlayer::open(int fd, bool has_static_conv, float static_conv, bool hardware, std::string *error)
 {
 	close();
 	fd_ = fd;
+	hardware_ = hardware;
 	struct stat st;
 	if (fd_ < 0 || fstat(fd_, &st) != 0 || st.st_size <= 0) {
 		if (error) {
@@ -232,8 +263,8 @@ ClipPlayer::open(int fd, bool has_static_conv, float static_conv, std::string *e
 	if (has_audio_) {
 		audio_thread_ = std::thread(&ClipPlayer::audio_main, this);
 	}
-	LOGW("review: clip %ux%u, %.2f s, %s, %zu metadata samples", frame_w_, frame_h_, duration_s_,
-	     has_audio_ ? "with sound" : "silent", timeline_.samples());
+	LOGW("review: clip %ux%u, %.2f s, %s, %zu metadata samples, %s decode", frame_w_, frame_h_, duration_s_,
+	     has_audio_ ? "with sound" : "silent", timeline_.samples(), hardware_ ? "hardware-buffer" : "CPU-frame");
 	return true;
 }
 
@@ -364,6 +395,8 @@ ClipPlayer::seek(double s, bool exact)
 	seek_exact_ = exact;
 	seek_gen_++;
 	audio_gen_++;
+	seek_t_ = now_s();
+	seek_logged_ = !exact; // the latency of the scrub's final (exact) frame
 	cv_.notify_all();
 }
 
@@ -381,13 +414,25 @@ ClipPlayer::playing() const
 	return clock_.playing();
 }
 
+ClipPlayer::Stats
+ClipPlayer::take_stats()
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	Stats s = stats_;
+	const float av = stats_.av_ms, res = stats_.residual_ms;
+	stats_ = Stats();
+	stats_.av_ms = av;
+	stats_.residual_ms = res;
+	return s;
+}
+
 std::shared_ptr<const ClipFrame>
 ClipPlayer::frame()
 {
 	std::lock_guard<std::mutex> lk(mutex_);
 	const double now = now_s();
 	clock_.tick(now);
-	const int64_t pos_us = (int64_t)(clock_.position(now) * 1e6);
+	const int64_t pos_us = (int64_t)(clock_.position(now) * 1e6) + (clock_.playing() && has_audio_ ? av_follow_us_ : 0);
 	bool popped = false;
 	// The first frame after a seek shows at once (the key frame while scrubbing,
 	// the target frame after it); after that, every frame when it is due.
@@ -395,11 +440,22 @@ ClipPlayer::frame()
 		shown_ = queue_.front();
 		queue_.pop_front();
 		popped = true;
+		if (!seek_logged_) {
+			seek_logged_ = true;
+			LOGW("review: seek -> first frame shown in %.0f ms (frame at %.3f s)", (now - seek_t_) * 1e3,
+			     shown_->pts_us / 1e6);
+		}
 	}
+	uint32_t taken = 0;
 	while (!queue_.empty() && queue_.front()->pts_us <= pos_us) {
 		shown_ = queue_.front();
 		queue_.pop_front();
 		popped = true;
+		taken++;
+	}
+	if (taken > 0) {
+		stats_.shown++;
+		stats_.dropped += taken - 1; // due together: only the last is drawn
 	}
 	if (popped) {
 		cv_.notify_all();
@@ -418,8 +474,23 @@ ClipPlayer::video_main()
 	}
 	const char *mime = nullptr;
 	AMediaFormat_getString(fmt, AMEDIAFORMAT_KEY_MIME, &mime);
+	// Hardware path: the decoder renders into an image reader the GPU samples.
+	std::shared_ptr<Reader> reader;
+	ANativeWindow *window = nullptr;
+	if (hardware_) {
+		reader = std::make_shared<Reader>();
+		if (AImageReader_newWithUsage((int32_t)frame_w_, (int32_t)frame_h_, AIMAGE_FORMAT_PRIVATE,
+		                              AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, kReaderImages,
+		                              &reader->r) != AMEDIA_OK ||
+		    AImageReader_getWindow(reader->r, &window) != AMEDIA_OK) {
+			LOGW("review: no image reader for the decoder: CPU frames");
+			reader.reset();
+			window = nullptr;
+			hardware_ = false;
+		}
+	}
 	AMediaCodec *codec = mime ? AMediaCodec_createDecoderByType(mime) : nullptr;
-	if (codec == nullptr || AMediaCodec_configure(codec, fmt, nullptr, nullptr, 0) != AMEDIA_OK ||
+	if (codec == nullptr || AMediaCodec_configure(codec, fmt, window, nullptr, 0) != AMEDIA_OK ||
 	    AMediaCodec_start(codec) != AMEDIA_OK) {
 		LOGW("review: no decoder for %s", mime ? mime : "?");
 		if (codec != nullptr) {
@@ -431,8 +502,23 @@ ClipPlayer::video_main()
 	}
 	OutLayout layout;
 	read_layout(fmt, &layout);
+	// The codec-specific data (HEVC VPS/SPS/PPS): a flush before the decoder's
+	// first output format drops what configure() gave it, and it must be sent
+	// again (MediaCodec's contract). Measured: flushing right after start made
+	// the tablet's decoder reject every sample ("Unsupported input buffer")
+	// and end the stream without a frame, intermittently.
+	std::vector<std::vector<uint8_t>> csd;
+	for (const char *key : {"csd-0", "csd-1", "csd-2"}) {
+		void *data = nullptr;
+		size_t size = 0;
+		if (AMediaFormat_getBuffer(fmt, key, &data, &size) && data != nullptr && size > 0) {
+			csd.emplace_back((const uint8_t *)data, (const uint8_t *)data + size);
+		}
+	}
 	AMediaFormat_delete(fmt);
+	bool queued_any = false, got_format = false;
 
+	int dbg_warned = 0;
 	uint64_t gen = 0;
 	int64_t drop_before = -1;
 	bool in_eos = false, out_eos = false, first_after_seek = true;
@@ -453,7 +539,22 @@ ClipPlayer::video_main()
 			}
 		}
 		if (reseek) {
-			AMediaCodec_flush(codec);
+			if (queued_any) {
+				AMediaCodec_flush(codec);
+				if (!got_format) {
+					// Before the first output format: the codec-specific data again.
+					for (const auto &c : csd) {
+						const ssize_t ib = AMediaCodec_dequeueInputBuffer(codec, 100000);
+						size_t cap = 0;
+						uint8_t *buf = ib >= 0 ? AMediaCodec_getInputBuffer(codec, (size_t)ib, &cap) : nullptr;
+						if (buf != nullptr && cap >= c.size()) {
+							std::memcpy(buf, c.data(), c.size());
+							AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, c.size(), 0,
+							                             AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG);
+						}
+					}
+				}
+			}
 			AMediaExtractor_seekTo(ex, (int64_t)(to * 1e6), AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
 			in_eos = out_eos = false;
 			first_after_seek = true;
@@ -471,12 +572,14 @@ ClipPlayer::video_main()
 					AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, (size_t)sz,
 					                             (uint64_t)std::max<int64_t>(0, AMediaExtractor_getSampleTime(ex)), 0);
 					AMediaExtractor_advance(ex);
+					queued_any = true;
 				}
 			}
 		}
 		AMediaCodecBufferInfo info;
 		const ssize_t ob = AMediaCodec_dequeueOutputBuffer(codec, &info, 5000);
 		if (ob == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+			got_format = true;
 			AMediaFormat *of = AMediaCodec_getOutputFormat(codec);
 			if (of != nullptr) {
 				read_layout(of, &layout);
@@ -487,6 +590,63 @@ ClipPlayer::video_main()
 			continue;
 		}
 		if (ob < 0) {
+			continue;
+		}
+		if (reader) {
+			const bool keep = info.size > 0 && info.presentationTimeUs >= drop_before;
+			bool stale;
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				stale = seek_gen_ != gen;
+			}
+			AMediaCodec_releaseOutputBuffer(codec, (size_t)ob, keep && !stale); // render = into the reader
+			if (keep && !stale) {
+				// The frame arrives in the reader shortly after the release.
+				AImage *img = nullptr;
+				media_status_t last = AMEDIA_OK;
+				for (int k = 0; k < 200 && !quit_; k++) {
+					const media_status_t s = AImageReader_acquireNextImage(reader->r, &img);
+					last = s;
+					if (s == AMEDIA_OK) {
+						break;
+					}
+					img = nullptr;
+					std::this_thread::sleep_for(std::chrono::milliseconds(1));
+				}
+				if (img == nullptr && dbg_warned++ < 3) {
+					LOGW("review: the decoder's frame (%.3f s) did not reach the image reader (%d)", info.presentationTimeUs / 1e6, (int)last);
+				}
+				AHardwareBuffer *hb = nullptr;
+				AImageCropRect crop = {0, 0, (int32_t)frame_w_, (int32_t)frame_h_};
+				if (img != nullptr && AImage_getHardwareBuffer(img, &hb) == AMEDIA_OK && hb != nullptr) {
+					AImage_getCropRect(img, &crop);
+					auto f = std::make_shared<ClipFrame>();
+					f->buffer = hb;
+					// The image goes back to the decoder when its last user lets go;
+					// the reader stays until then.
+					f->hold = std::shared_ptr<void>(img, [reader](void *p) { AImage_delete((AImage *)p); });
+					f->w = (uint32_t)std::max(0, crop.right - crop.left) & ~1u;
+					f->h = (uint32_t)std::max(0, crop.bottom - crop.top) & ~1u;
+					// The image's own time (the decoder stamps it with the frame's): a
+					// frame the reader handed out late cannot take another's time.
+					int64_t ts_ns = 0;
+					f->pts_us = AImage_getTimestamp(img, &ts_ns) == AMEDIA_OK && ts_ns > 0 ? ts_ns / 1000
+					                                                                       : info.presentationTimeUs;
+					std::lock_guard<std::mutex> lk(mutex_);
+					if (seek_gen_ == gen) {
+						f->serial = ++serial_;
+						f->show_now = first_after_seek;
+						first_after_seek = false;
+						queue_.push_back(std::move(f));
+						stats_.decoded++;
+					}
+				} else if (img != nullptr) {
+					AImage_delete(img);
+				}
+			}
+			if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
+				out_eos = true;
+			}
 			continue;
 		}
 		if (info.size > 0 && info.presentationTimeUs >= drop_before) {
@@ -501,6 +661,7 @@ ClipPlayer::video_main()
 					f->show_now = first_after_seek;
 					first_after_seek = false;
 					queue_.push_back(std::move(f));
+					stats_.decoded++;
 				}
 			}
 		}
@@ -538,7 +699,18 @@ ClipPlayer::audio_main()
 		AMediaExtractor_delete(ex);
 		return;
 	}
+	// As the video thread: a flush before the first output format needs the
+	// codec-specific data (AudioSpecificConfig) again.
+	std::vector<std::vector<uint8_t>> csd;
+	{
+		void *data = nullptr;
+		size_t size = 0;
+		if (AMediaFormat_getBuffer(fmt, "csd-0", &data, &size) && data != nullptr && size > 0) {
+			csd.emplace_back((const uint8_t *)data, (const uint8_t *)data + size);
+		}
+	}
 	AMediaFormat_delete(fmt);
+	bool queued_any = false, got_format = false;
 	AAudioStreamBuilder *b = nullptr;
 	AAudioStream *stream = nullptr;
 	if (AAudio_createStreamBuilder(&b) == AAUDIO_OK) {
@@ -569,12 +741,27 @@ ClipPlayer::audio_main()
 			gen = audio_gen_;
 			start = clock_.position(now_s());
 		}
-		AMediaCodec_flush(codec);
+		if (queued_any) {
+			AMediaCodec_flush(codec);
+			if (!got_format) {
+				for (const auto &c : csd) {
+					const ssize_t ib = AMediaCodec_dequeueInputBuffer(codec, 100000);
+					size_t cap = 0;
+					uint8_t *buf = ib >= 0 ? AMediaCodec_getInputBuffer(codec, (size_t)ib, &cap) : nullptr;
+					if (buf != nullptr && cap >= c.size()) {
+						std::memcpy(buf, c.data(), c.size());
+						AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, c.size(), 0, AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG);
+					}
+				}
+			}
+		}
 		AMediaExtractor_seekTo(ex, (int64_t)(start * 1e6), AMEDIAEXTRACTOR_SEEK_PREVIOUS_SYNC);
 		AAudioStream_requestFlush(stream);
 		AAudioStream_requestStart(stream);
 		const int64_t start_us = (int64_t)(start * 1e6);
+		const int64_t frames0 = AAudioStream_getFramesWritten(stream);
 		bool in_eos = false;
+		double av_t = 0;
 		for (;;) {
 			{
 				std::lock_guard<std::mutex> lk(mutex_);
@@ -595,11 +782,16 @@ ClipPlayer::audio_main()
 						AMediaCodec_queueInputBuffer(codec, (size_t)ib, 0, (size_t)sz,
 						                             (uint64_t)std::max<int64_t>(0, AMediaExtractor_getSampleTime(ex)), 0);
 						AMediaExtractor_advance(ex);
+						queued_any = true;
 					}
 				}
 			}
 			AMediaCodecBufferInfo info;
 			const ssize_t ob = AMediaCodec_dequeueOutputBuffer(codec, &info, 5000);
+			if (ob == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+				got_format = true;
+				continue;
+			}
 			if (ob < 0) {
 				if (in_eos && ob == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
 					std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -618,6 +810,25 @@ ClipPlayer::audio_main()
 				}
 				if (frames > skip) {
 					AAudioStream_write(stream, pcm + skip * channels, (int32_t)(frames - skip), 200000000LL);
+				}
+			}
+			// A/V: where the sound is (the device's presented frame) against the clock.
+			if (now_s() - av_t > 1.0) {
+				av_t = now_s();
+				int64_t fpos = 0, tns = 0;
+				if (AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &fpos, &tns) == AAUDIO_OK && fpos > frames0) {
+					const double audio_media = start + (double)(fpos - frames0) / rate;
+					std::lock_guard<std::mutex> lk(mutex_);
+					const double clock_media = clock_.position((double)tns / 1e9);
+					const double av = audio_media - clock_media;
+					stats_.av_ms = (float)(av * 1e3);
+					stats_.residual_ms = (float)((av - av_follow_us_ / 1e6) * 1e3);
+					// The picture follows the presented sound (a lip-sync offset is
+					// the output latency: constant; smoothed against timestamp jitter).
+					if (av < 0 && av > -0.5) {
+						av_follow_us_ = av_follow_us_ == 0 ? (int64_t)(av * 1e6)
+						                                    : (int64_t)(0.7 * av_follow_us_ + 0.3 * av * 1e6);
+					}
 				}
 			}
 			const bool eos = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;

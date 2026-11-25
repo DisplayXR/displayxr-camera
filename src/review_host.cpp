@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <ctime>
@@ -29,6 +30,7 @@ struct ReviewHost::Job
 	enum class Kind { Load, Delete, Scan, Thumb } kind = Kind::Load;
 	CaptureEntry entry;
 	uint32_t max_w = 1920;
+	bool hardware = false; //!< a clip: decode into hardware buffers
 	DeleteAction del;
 };
 
@@ -107,9 +109,13 @@ ReviewHost::drop_clip()
 	}
 	// Closing joins the decoder threads (a few ms, bounded by a codec call):
 	// off the render thread.
+	const bool hw = clip_->hardware();
 	ClipPlayer *p = clip_.release();
 	std::thread([p] { delete p; }).detach();
 	clip_id_ = 0;
+	if (hw) {
+		source_.release_imports(); // its buffers (waits for the GPU once)
+	}
 }
 
 void
@@ -150,8 +156,8 @@ ReviewHost::run(const ReviewCommands &c, double now)
 	}
 	if (c.thumbnail_from && platform_.set_thumbnail) {
 		CaptureEntry e;
-		if (c.thumbnail_from != UINT64_MAX && captures_->get(c.thumbnail_from, &e) && !e.thumb.empty()) {
-			platform_.set_thumbnail(&e.thumb, e.thumb_w, e.thumb_h);
+		if (c.thumbnail_from != UINT64_MAX && captures_->get(c.thumbnail_from, &e) && e.thumb) {
+			platform_.set_thumbnail(e.thumb.get(), e.thumb_w, e.thumb_h);
 		} else if (c.thumbnail_from != UINT64_MAX) {
 			// Not loaded yet (an earlier capture): the loader fetches the newest one's.
 			auto j = std::make_shared<Job>();
@@ -168,10 +174,13 @@ ReviewHost::run(const ReviewCommands &c, double now)
 	if (c.load) {
 		CaptureEntry e;
 		if (captures_->get(c.load, &e)) {
+			load_requested_ = now_s();
+			first_logged_ = false;
 			auto j = std::make_shared<Job>();
 			j->kind = Job::Kind::Load;
 			j->entry = e;
 			j->max_w = display_w_;
+			j->hardware = source_.hardware_frames() && !hw_disabled_;
 			{
 				std::lock_guard<std::mutex> lk(mutex_);
 				// Latest wins: a load still waiting is replaced (stepping fast).
@@ -241,18 +250,18 @@ ReviewHost::worker()
 			const auto list = captures_->newest_first();
 			if (!list.empty() && platform_.set_thumbnail) {
 				CaptureEntry e = list.front();
-				if (e.thumb.empty() && e.where == CaptureWhere::Published && platform_.thumbnail_for) {
+				if (!e.thumb && e.where == CaptureWhere::Published && platform_.thumbnail_for) {
 					std::vector<uint8_t> px;
 					uint32_t w = 0, h = 0;
 					if (platform_.thumbnail_for(e.uri, e.video, &px, &w, &h)) {
 						captures_->set_thumbnail(e.id, px, w, h);
-						e.thumb = std::move(px);
+						e.thumb = std::make_shared<const std::vector<uint8_t>>(std::move(px));
 						e.thumb_w = w;
 						e.thumb_h = h;
 					}
 				}
-				if (!e.thumb.empty()) {
-					platform_.set_thumbnail(&e.thumb, e.thumb_w, e.thumb_h);
+				if (e.thumb) {
+					platform_.set_thumbnail(e.thumb.get(), e.thumb_w, e.thumb_h);
 				}
 			}
 			continue;
@@ -277,6 +286,8 @@ ReviewHost::worker()
 			continue;
 		}
 		// Load.
+		const double t_load = now_s();
+		double t_read = 0, t_decode = 0;
 		auto r = std::make_shared<Result>();
 		r->id = j->entry.id;
 		const CaptureEntry &e = j->entry;
@@ -293,7 +304,13 @@ ReviewHost::worker()
 			std::vector<uint8_t> bytes;
 			ReviewStill s;
 			std::string err;
-			if (read_fd_fully(fd, &bytes, (size_t)512 << 20) && load_review_still(bytes, j->max_w, &s, &err)) {
+			const bool read_ok = read_fd_fully(fd, &bytes, (size_t)512 << 20);
+			t_read = now_s() - t_load;
+			if (read_ok && load_review_still(bytes, j->max_w, &s, &err)) {
+				t_decode = now_s() - t_load - t_read;
+				LOGW("review: still %s: %u x %u per eye -> %u x %u shown; read %.0f ms (%.1f MB), decode + scale %.0f ms",
+				     e.name.c_str(), s.media.eye_w, s.media.eye_h, s.w, s.h, t_read * 1e3, bytes.size() / 1048576.0,
+				     t_decode * 1e3);
 				auto px = std::make_shared<StillPixels>();
 				px->w = s.w;
 				px->h = s.h;
@@ -311,7 +328,7 @@ ReviewHost::worker()
 			ReviewMedia m;
 			load_review_clip_meta(fd, &m, &err);
 			auto p = std::make_unique<ClipPlayer>();
-			if (p->open(fd, m.has_convergence, m.as_shot, &err)) { // the player takes the fd
+			if (p->open(fd, m.has_convergence, m.as_shot, j->hardware, &err)) { // the player takes the fd
 				m.video = true;
 				m.duration_s = p->duration();
 				if (m.eye_w == 0) {
@@ -371,7 +388,44 @@ ReviewHost::frame(VkCommandBuffer cmd, uint32_t slot, float canvas_aspect, doubl
 		model_.set_playback(clip_->playing(), clip_->position());
 	}
 	if (!source_.prepare(cmd, slot, model_.show_2d(), pair)) {
+		if (source_.take_hardware_failure() && clip_) {
+			// The device cannot sample the decoder's buffers: this clip and
+			// the next ones on the CPU path.
+			hw_disabled_ = true;
+			drop_clip();
+			ReviewCommands c;
+			c.load = model_.current();
+			run(c, now);
+		}
 		return false;
+	}
+	if (!first_logged_) {
+		first_logged_ = true;
+		LOGW("review: first picture %.0f ms after the request (%s)", (now - load_requested_) * 1e3,
+		     clip_ ? "clip" : "still");
+	}
+	if (clip_ && clip_->playing()) {
+		float cc = 0;
+		if (clip_->timeline().at((int64_t)(clip_->position() * 1e6), &cc)) {
+			conv_lo_ = std::min(conv_lo_, cc);
+			conv_hi_ = std::max(conv_hi_, cc);
+		}
+		if (now - clip_log_t_ >= 2.0) {
+			if (clip_log_t_ > 0) {
+				const ClipPlayer::Stats st = clip_->take_stats();
+				LOGI("review: clip playback (%s): %.1f fps shown, %u decoded, %u dropped, sound %+.1f ms from the "
+				     "clock, %+.1f ms from the picture, convergence %.4f..%.4f (track), position %.2f s",
+				     clip_->hardware() ? "hardware" : "CPU", st.shown / (now - clip_log_t_), st.decoded, st.dropped,
+				     st.av_ms, st.residual_ms, conv_lo_, conv_hi_, clip_->position());
+			} else {
+				clip_->take_stats();
+			}
+			clip_log_t_ = now;
+			conv_lo_ = 1e9f;
+			conv_hi_ = -1e9f;
+		}
+	} else {
+		clip_log_t_ = 0;
 	}
 	vp->eye_w = pair->eye_w;
 	vp->eye_h = pair->eye_h;

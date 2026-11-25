@@ -18,18 +18,26 @@
 
 #include "stereo_source.h"
 #include "vk_util.h"
+#ifdef __ANDROID__
+#include "ahb_import.h"
+#endif
 
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <vector>
 
+struct AHardwareBuffer;
+
 namespace dxrcam {
 
-//! A decoded clip frame: NV12, the full side-by-side width, packed.
+//! A decoded clip frame: NV12, the full side-by-side width, packed; or (the
+//! hardware path) the decoder's own buffer, kept by @ref hold until released.
 struct ClipFrame
 {
 	std::vector<uint8_t> nv12; //!< Y (w x h) then interleaved CbCr (w x h/2)
+	AHardwareBuffer *buffer = nullptr; //!< hardware path: the picture (crop: w x h at the origin)
+	std::shared_ptr<void> hold;        //!< hardware path: the AImage (returned to the decoder when freed)
 	uint32_t w = 0, h = 0;     //!< full frame (both eyes side by side)
 	int64_t pts_us = 0;
 	uint64_t serial = 0;       //!< increases with every decoded frame, from 1 (upload once)
@@ -69,6 +77,21 @@ public:
 	bool
 	prepare(VkCommandBuffer cmd, uint32_t slot, bool two_d, RectifiedStereoPair *out);
 
+	//! The device can import the decoder's buffers (ClipPlayer's hardware path).
+	bool
+	hardware_frames() const;
+	//! A hardware frame could not be imported: the caller reopens on the CPU path.
+	bool
+	take_hardware_failure()
+	{
+		const bool f = hw_failed_;
+		hw_failed_ = false;
+		return f;
+	}
+	//! After a clip closes and the GPU is idle: forget its buffers.
+	void
+	release_imports();
+
 private:
 	bool
 	ensure(VkImageMem *img, uint32_t w, uint32_t h, VkFormat f);
@@ -83,12 +106,21 @@ private:
 	uint64_t gen_ = 0;                           //!< mutex_: bumps on every set_* / clear
 	uint64_t uploaded_gen_ = 0;
 	uint64_t uploaded_serial_ = 0;
-	enum class Shown { None, Still, Clip } shown_ = Shown::None;
+	enum class Shown { None, Still, Clip, External } shown_ = Shown::None;
+	std::shared_ptr<const ClipFrame> hw_frame_; //!< the shown hardware frame
+	float ext_sx_ = 1, ext_sy_ = 1;
 	bool mono_ = false;
 	uint32_t eye_w_ = 0, eye_h_ = 0;
 	VkImageMem rgba_; //!< still: left | right, side by side
 	VkImageMem y_, uv_;
 	VkBufferMem staging_[kMaxSlots];
+	std::shared_ptr<const ClipFrame> held_[kMaxSlots]; //!< per slot: the frame its GPU work reads
+	bool hw_failed_ = false;
+	VkImageView ext_view_ = VK_NULL_HANDLE;
+	VkSampler ext_sampler_ = VK_NULL_HANDLE;
+#ifdef __ANDROID__
+	AhbImporter ahb_;
+#endif
 };
 
 } // namespace dxrcam

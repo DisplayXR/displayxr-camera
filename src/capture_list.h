@@ -33,6 +33,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -57,8 +58,9 @@ struct CaptureEntry
 	int64_t taken_ms = 0;     //!< wall clock of the capture (ms since the epoch)
 	CaptureWhere where = CaptureWhere::Queued;
 	bool from_gallery = false; //!< an earlier capture, found in the gallery (add_gallery)
-	//! The rail's thumbnail for this capture (RGBA8, sRGB-encoded), or empty.
-	std::vector<uint8_t> thumb;
+	//! The rail's thumbnail for this capture (RGBA8, sRGB-encoded), or null.
+	//! Shared and immutable: copying the list (every frame) copies no pixels.
+	std::shared_ptr<const std::vector<uint8_t>> thumb;
 	uint32_t thumb_w = 0, thumb_h = 0;
 
 	//! The file can be read right now: the private path (Queued, Publishing,

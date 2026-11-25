@@ -65,6 +65,7 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/review_media.cpp
     ${REPO_ROOT}/src/review_model.cpp
     ${REPO_ROOT}/src/review_source.cpp
+    ${REPO_ROOT}/src/ahb_import.cpp
     ${REPO_ROOT}/src/camui_overlay.cpp
     ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/convergence.cpp
@@ -132,6 +133,7 @@ target_link_libraries(displayxr_camera
     OpenXR::openxr_loader
     vulkan
     mediandk
+    nativewindow
     aaudio
     android
     log)

@@ -120,8 +120,8 @@ test_thumbnails_follow_captures()
 	const uint64_t a = l.add("/a", "a", false, 1);
 	const uint64_t b = l.add("/b", "b", false, 2); // no thumbnail came for it
 	CaptureEntry e;
-	CHECK(l.get(a, &e) && e.thumb_w == 8 && e.thumb_h == 6 && e.thumb.size() == 4 * 8 * 6);
-	CHECK(l.get(b, &e) && e.thumb.empty());
+	CHECK(l.get(a, &e) && e.thumb_w == 8 && e.thumb_h == 6 && e.thumb && e.thumb->size() == 4 * 8 * 6);
+	CHECK(l.get(b, &e) && !e.thumb);
 }
 
 static void
@@ -176,7 +176,7 @@ test_gallery_merge()
 	// A gallery item's thumbnail comes later.
 	l.set_thumbnail(g2, std::vector<uint8_t>(4 * 4 * 2, 1), 4, 2);
 	CaptureEntry e;
-	CHECK(l.get(g2, &e) && e.thumb_w == 4 && e.thumb.size() == 32);
+	CHECK(l.get(g2, &e) && e.thumb_w == 4 && e.thumb && e.thumb->size() == 32);
 	// Delete of a gallery item: its row only.
 	DeleteAction a = l.remove(g1);
 	CHECK(a.found && a.delete_uri == "content://media/101" && a.unlink_path.empty() && !a.dequeue);

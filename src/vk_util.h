@@ -19,6 +19,9 @@ struct VkCtx
 	VkDevice device = VK_NULL_HANDLE;
 	VkQueue queue = VK_NULL_HANDLE;
 	uint32_t queue_family = 0;
+	//! The device has VK_ANDROID_external_memory_android_hardware_buffer + Y'CbCr
+	//! conversion enabled (Review's clips are then imported, not copied).
+	bool ahb_import = false;
 };
 
 uint32_t

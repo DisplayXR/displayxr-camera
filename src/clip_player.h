@@ -15,10 +15,13 @@
  * between the wall clock and the audio device stays far below a frame.
  * Control calls (play, pause, seek) and frame() come from the render thread.
  *
- * Decode path: ByteBuffer output (no Surface), the decoder's NV12 / I420 /
- * flexible semi-planar layout repacked into a tight NV12 frame. Simple and
- * device-independent; a hardware-buffer import (no CPU copy) is the later
- * optimisation if the tablet's measurement asks for it.
+ * Decode paths. Hardware (when the device imports Android hardware buffers):
+ * the decoder renders into an AImageReader and each frame is its buffer,
+ * sampled by the GPU where it lies (no copy). The tablet measured why: a
+ * 3840x1440 clip decodes at 13-14 fps through ByteBuffers (the copy out of the
+ * decoder's tiled layout) against its own 25-30. CPU (the fallback): ByteBuffer
+ * output, the decoder's NV12 / I420 / flexible semi-planar layout repacked into
+ * a tight NV12 frame.
  */
 #pragma once
 
@@ -50,7 +53,12 @@ public:
 	 * shortly). @p static_conv: the clip's XMP convergence (the fallback).
 	 */
 	bool
-	open(int fd, bool has_static_conv, float static_conv, std::string *error);
+	open(int fd, bool has_static_conv, float static_conv, bool hardware, std::string *error);
+	bool
+	hardware() const
+	{
+		return hardware_;
+	}
 	//! Stop the threads and release everything (blocking, bounded).
 	void
 	close();
@@ -94,6 +102,16 @@ public:
 		return timeline_;
 	}
 
+	//! Measurements since the last call (log lines).
+	struct Stats
+	{
+		uint32_t shown = 0, decoded = 0, dropped = 0;
+		float av_ms = 0;       //!< the sound ahead (+) of the clock, last measured (minus the output latency)
+		float residual_ms = 0; //!< the sound ahead (+) of the PICTURE (which follows the sound), last measured
+	};
+	Stats
+	take_stats();
+
 	//! Render thread, every frame: advance the clock and return the frame to
 	//! show now (the latest decoded one due), or null before the first.
 	std::shared_ptr<const ClipFrame>
@@ -114,6 +132,7 @@ private:
 	double duration_s_ = 0;
 	uint32_t frame_w_ = 0, frame_h_ = 0;
 	bool has_audio_ = false;
+	bool hardware_ = false;
 	ClipTimeline timeline_;
 
 	mutable std::mutex mutex_;
@@ -127,6 +146,12 @@ private:
 	bool seek_exact_ = true;                            //!< mutex_
 	uint64_t serial_ = 0;                               //!< mutex_
 	std::atomic<bool> quit_{false};
+	Stats stats_;                                       //!< mutex_
+	double seek_t_ = 0;                                 //!< mutex_: when the last seek was asked
+	bool seek_logged_ = true;                           //!< mutex_
+	//! mutex_: the picture follows the sound: frames are picked at clock + this
+	//! (the audio output's latency, measured on the device's timestamps, <= 0).
+	int64_t av_follow_us_ = 0;
 	std::thread video_thread_, audio_thread_;
 };
 

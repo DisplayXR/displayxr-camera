@@ -5,6 +5,7 @@
  * @brief  The 3D viewfinder renderer, see preview_renderer.h.
  */
 
+#include <ctime>
 #include "preview_renderer.h"
 
 #include "log.h"
@@ -22,6 +23,16 @@
 #include <thread>
 
 namespace dxrcam {
+
+namespace {
+int64_t
+os_now_ns()
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+} // namespace
 
 namespace {
 
@@ -102,6 +113,20 @@ PreviewRenderer::init(const VkCtx &ctx, VkFormat target_format, bool mutable_for
 	cai.commandBufferCount = frames_;
 	if (vkAllocateCommandBuffers(ctx.device, &cai, cmds_) != VK_SUCCESS) {
 		return false;
+	}
+	{
+		VkPhysicalDeviceProperties pp;
+		vkGetPhysicalDeviceProperties(ctx.phys, &pp);
+		ts_period_ns_ = pp.limits.timestampPeriod;
+		VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+		qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		qi.queryCount = 2 * kMaxFrames;
+		if (ts_period_ns_ <= 0 || vkCreateQueryPool(ctx.device, &qi, nullptr, &queries_) != VK_SUCCESS) {
+			queries_ = VK_NULL_HANDLE;
+		}
+		for (bool &w : ts_written_) {
+			w = false;
+		}
 	}
 	for (uint32_t i = 0; i < frames_; i++) {
 		VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
@@ -193,6 +218,15 @@ PreviewRenderer::create_pipelines()
 		}
 	}
 
+	eye_pipe_ = build_eye_pipeline(eye_pl_);
+	return eye_pipe_ != VK_NULL_HANDLE;
+}
+
+VkPipeline
+PreviewRenderer::build_eye_pipeline(VkPipelineLayout layout)
+{
+	VkDevice d = ctx_.device;
+	VkPipeline pipe = VK_NULL_HANDLE;
 	VkShaderModule vs = vk_shader(d, fullscreen_vert_data, sizeof(fullscreen_vert_data));
 	VkShaderModule fs = vk_shader(d, preview_frag_data, sizeof(preview_frag_data));
 	VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
@@ -234,16 +268,111 @@ PreviewRenderer::create_pipelines()
 	gp.pMultisampleState = &ms;
 	gp.pColorBlendState = &cb;
 	gp.pDynamicState = &ds;
-	gp.layout = eye_pl_;
+	gp.layout = layout;
 	gp.renderPass = render_pass_;
-	const VkResult r = vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gp, nullptr, &eye_pipe_);
+	const VkResult r = vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gp, nullptr, &pipe);
 	vkDestroyShaderModule(d, vs, nullptr);
 	vkDestroyShaderModule(d, fs, nullptr);
 	if (r != VK_SUCCESS) {
 		LOGE("preview: pipeline creation failed (%d)", (int)r);
+		return VK_NULL_HANDLE;
+	}
+	return pipe;
+}
+
+bool
+PreviewRenderer::ensure_external(VkSampler ycbcr)
+{
+	if (ycbcr == ext_sampler_ && ext_pipe_ != VK_NULL_HANDLE) {
+		return true;
+	}
+	VkDevice d = ctx_.device;
+	if (ext_pipe_ != VK_NULL_HANDLE || ext_pool_ != VK_NULL_HANDLE) {
+		vkDeviceWaitIdle(d); // a new conversion (another clip's format): frames in flight used the old one
+	}
+	destroy_external();
+	// Bindings 0 and 1 read the imported buffer through the conversion's
+	// sampler, which must be immutable in the layout; 2 as the main layout.
+	VkSampler imm[1] = {ycbcr};
+	VkDescriptorSetLayoutBinding eb[3] = {};
+	for (uint32_t i = 0; i < 3; i++) {
+		eb[i].binding = i;
+		eb[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+		eb[i].descriptorCount = 1;
+		eb[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+		eb[i].pImmutableSamplers = i < 2 ? imm : nullptr;
+	}
+	VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+	dl.bindingCount = 3;
+	dl.pBindings = eb;
+	if (vkCreateDescriptorSetLayout(d, &dl, nullptr, &ext_layout_) != VK_SUCCESS) {
+		ext_layout_ = VK_NULL_HANDLE;
 		return false;
 	}
+	VkPushConstantRange pr = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(EyePush)};
+	VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	pli.setLayoutCount = 1;
+	pli.pSetLayouts = &ext_layout_;
+	pli.pushConstantRangeCount = 1;
+	pli.pPushConstantRanges = &pr;
+	if (vkCreatePipelineLayout(d, &pli, nullptr, &ext_pl_) != VK_SUCCESS) {
+		ext_pl_ = VK_NULL_HANDLE;
+		destroy_external();
+		return false;
+	}
+	// A Y'CbCr sampler may take several descriptors (multi-planar): room for 3 each.
+	VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxFrames * 4 * 3},
+	                              {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kMaxFrames * 2}};
+	VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+	dpi.maxSets = kMaxFrames * 2;
+	dpi.poolSizeCount = 2;
+	dpi.pPoolSizes = ps;
+	if (vkCreateDescriptorPool(d, &dpi, nullptr, &ext_pool_) != VK_SUCCESS) {
+		ext_pool_ = VK_NULL_HANDLE;
+		destroy_external();
+		return false;
+	}
+	for (uint32_t f = 0; f < frames_; f++) {
+		VkDescriptorSetLayout layouts[2] = {ext_layout_, ext_layout_};
+		VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+		ai.descriptorPool = ext_pool_;
+		ai.descriptorSetCount = 2;
+		ai.pSetLayouts = layouts;
+		if (vkAllocateDescriptorSets(d, &ai, ext_sets_[f]) != VK_SUCCESS) {
+			destroy_external();
+			return false;
+		}
+	}
+	ext_pipe_ = build_eye_pipeline(ext_pl_);
+	if (ext_pipe_ == VK_NULL_HANDLE) {
+		destroy_external();
+		return false;
+	}
+	ext_sampler_ = ycbcr;
 	return true;
+}
+
+void
+PreviewRenderer::destroy_external()
+{
+	VkDevice d = ctx_.device;
+	if (ext_pipe_ != VK_NULL_HANDLE) {
+		vkDestroyPipeline(d, ext_pipe_, nullptr);
+	}
+	if (ext_pool_ != VK_NULL_HANDLE) {
+		vkDestroyDescriptorPool(d, ext_pool_, nullptr);
+	}
+	if (ext_pl_ != VK_NULL_HANDLE) {
+		vkDestroyPipelineLayout(d, ext_pl_, nullptr);
+	}
+	if (ext_layout_ != VK_NULL_HANDLE) {
+		vkDestroyDescriptorSetLayout(d, ext_layout_, nullptr);
+	}
+	ext_pipe_ = VK_NULL_HANDLE;
+	ext_pool_ = VK_NULL_HANDLE;
+	ext_pl_ = VK_NULL_HANDLE;
+	ext_layout_ = VK_NULL_HANDLE;
+	ext_sampler_ = VK_NULL_HANDLE;
 }
 
 void
@@ -278,6 +407,7 @@ PreviewRenderer::destroy()
 	for (auto &b : rect_ubo_) {
 		vk_destroy_buffer(ctx_, &b);
 	}
+	destroy_external();
 	vkDestroyPipeline(d, eye_pipe_, nullptr);
 	vkDestroyPipelineLayout(d, eye_pl_, nullptr);
 	vkDestroyDescriptorPool(d, desc_pool_, nullptr);
@@ -289,6 +419,10 @@ PreviewRenderer::destroy()
 	}
 	for (uint32_t i = 0; i < frames_; i++) {
 		vkDestroyFence(d, fences_[i], nullptr);
+	}
+	if (queries_ != VK_NULL_HANDLE) {
+		vkDestroyQueryPool(d, queries_, nullptr);
+		queries_ = VK_NULL_HANDLE;
 	}
 	vkDestroyCommandPool(d, pool_, nullptr);
 	// Back to the constructed state: a rebuilt session calls init() again.
@@ -346,6 +480,20 @@ PreviewRenderer::begin_frame(VkCommandBuffer *out_cmd)
 	VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
 	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	vkBeginCommandBuffer(cmds_[slot], &bi);
+	if (queries_ != VK_NULL_HANDLE) {
+		if (ts_written_[slot]) {
+			uint64_t t[2] = {};
+			if (vkGetQueryPoolResults(ctx_.device, queries_, 2 * slot, 2, sizeof t, t, sizeof(uint64_t),
+			                          VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+			    t[1] > t[0]) {
+				prof_gpu_ns_ += (int64_t)((double)(t[1] - t[0]) * ts_period_ns_);
+				prof_gpu_n_++;
+			}
+		}
+		ts_written_[slot] = false;
+		vkCmdResetQueryPool(cmds_[slot], queries_, 2 * slot, 2);
+		vkCmdWriteTimestamp(cmds_[slot], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries_, 2 * slot);
+	}
 	*out_cmd = cmds_[slot];
 	return slot;
 }
@@ -404,15 +552,26 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
                                    const char *dump_path)
 {
 	VkDevice d = ctx_.device;
+	const int64_t to0 = os_now_ns();
 	for (EyeOverlay *o : overlays_) {
 		o->prepare(cmd, slot); // uploads: outside any render pass
 	}
+	prof_overlay_ns_ += os_now_ns() - to0;
 	const Target *t = target_for(image, image_w, image_h);
 	if (t == nullptr) {
 		vkEndCommandBuffer(cmd);
 		extra_wait_ = extra_signal_ = VK_NULL_HANDLE; // not submitted: the caller handles its own sync
 		return false;
 	}
+
+	// An imported hardware buffer: the layout with its conversion's sampler.
+	const bool ext = pair != nullptr && pair->kind == PixelKind::External;
+	if (ext && !ensure_external(pair->ycbcr_sampler)) {
+		pair = nullptr; // nothing drawable: black this frame, the caller falls back
+	}
+	VkDescriptorSet(*sets)[2] = ext ? ext_sets_ : eye_sets_;
+	const VkPipeline pipe = ext ? ext_pipe_ : eye_pipe_;
+	const VkPipelineLayout pl = ext ? ext_pl_ : eye_pl_;
 
 	// Eye descriptor sets of this slot (its previous use finished: begin_frame waited).
 	if (pair != nullptr) {
@@ -424,7 +583,7 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		uint32_t nw = 0;
 		for (uint32_t e = 0; e < 2; e++) {
 			w[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-			w[nw].dstSet = eye_sets_[slot][e];
+			w[nw].dstSet = sets[slot][e];
 			w[nw].dstBinding = 2;
 			w[nw].descriptorCount = 1;
 			w[nw].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -438,9 +597,9 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 				if (v == VK_NULL_HANDLE) {
 					v = pair->eye[e].plane0; // RGBA: binding 1 unused but must be valid
 				}
-				infos[ni] = {sampler_, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+				infos[ni] = {ext ? VK_NULL_HANDLE : sampler_, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
 				w[nw] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-				w[nw].dstSet = eye_sets_[slot][e];
+				w[nw].dstSet = sets[slot][e];
 				w[nw].dstBinding = b;
 				w[nw].descriptorCount = 1;
 				w[nw].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -488,15 +647,15 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		p.rect[1] = src.uv_offset[1];
 		p.rect[2] = src.uv_scale[0];
 		p.rect[3] = src.uv_scale[1];
-		p.flags[0] = pair->kind == PixelKind::Rgba        ? 1
+		p.flags[0] = pair->kind == PixelKind::Rgba || pair->kind == PixelKind::External ? 1
 		             : pair->kind == PixelKind::Nv12Raw   ? 2
 		             : pair->kind == PixelKind::Nv12Video ? 3
 		                                                  : 0;
 		p.flags[1] = srgb_ ? 1 : 0;
-		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eye_pipe_);
-		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eye_pl_, 0, 1, &eye_sets_[slot][es.source_half],
-		                        0, nullptr);
-		vkCmdPushConstants(cmd, eye_pl_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(p), &p);
+		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[slot][es.source_half], 0,
+		                        nullptr);
+		vkCmdPushConstants(cmd, pl, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(p), &p);
 		vkCmdDraw(cmd, 3, 1, 0, 0);
 	}
 	const bool overlay_in_own_pass = overlay_pass_ != VK_NULL_HANDLE && t->unorm_fb != VK_NULL_HANDLE;
@@ -551,8 +710,13 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		}
 	}
 
+	if (queries_ != VK_NULL_HANDLE) {
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries_, 2 * slot + 1);
+		ts_written_[slot] = true;
+	}
 	vkEndCommandBuffer(cmd);
 	vkResetFences(d, 1, &fences_[slot]);
+	const int64_t tq0 = os_now_ns();
 	VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &cmd;
@@ -566,12 +730,23 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		si.pSignalSemaphores = &extra_signal_;
 	}
 	const VkResult r = vkQueueSubmit(ctx_.queue, 1, &si, fences_[slot]);
+	prof_queue_ns_ += os_now_ns() - tq0;
 	extra_wait_ = extra_signal_ = VK_NULL_HANDLE;
 	if (r != VK_SUCCESS) {
 		LOGE("preview: vkQueueSubmit -> %d", (int)r); // (extra sync was cleared above: not signalled)
 		return false;
 	}
 	return true;
+}
+
+void
+PreviewRenderer::take_profile(float *gpu_ms, float *overlay_ms, float *queue_ms, uint32_t frames)
+{
+	*gpu_ms = prof_gpu_n_ ? (float)(prof_gpu_ns_ / 1e6 / prof_gpu_n_) : 0.0f;
+	*overlay_ms = frames ? (float)(prof_overlay_ns_ / 1e6 / frames) : 0.0f;
+	*queue_ms = frames ? (float)(prof_queue_ns_ / 1e6 / frames) : 0.0f;
+	prof_gpu_ns_ = prof_overlay_ns_ = prof_queue_ns_ = 0;
+	prof_gpu_n_ = 0;
 }
 
 } // namespace dxrcam
