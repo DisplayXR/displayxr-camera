@@ -58,10 +58,11 @@ GpuJobGate::cancel()
 }
 
 void
-StillRequests::requested(uint64_t id, uint64_t stream)
+StillRequests::requested(uint64_t id, uint64_t stream, uint64_t generation)
 {
 	id_ = id;
 	stream_ = stream;
+	gen_ = generation;
 }
 
 StillRequests::OnReady

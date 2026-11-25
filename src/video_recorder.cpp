@@ -100,14 +100,41 @@ VideoRecorder::init(const VkCtx &ctx, const VideoVulkanCaps &caps, const Capture
 }
 
 void
+VideoRecorder::mirror_locked()
+{
+	switch (sm_.state()) {
+	case RecorderStateMachine::State::Idle: state_ = State::Idle; break;
+	case RecorderStateMachine::State::Starting: state_ = State::Starting; break;
+	case RecorderStateMachine::State::Recording: state_ = State::Recording; break;
+	case RecorderStateMachine::State::Paused: state_ = State::Paused; break;
+	case RecorderStateMachine::State::Finishing: state_ = State::Finishing; break;
+	}
+}
+
+void
+VideoRecorder::spawn_finish_locked()
+{
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		stop_requested_ = true;
+	}
+	cv_.notify_all();
+	if (finish_thread_.joinable()) {
+		finish_thread_.join(); // the previous clip's, long done (a clip starts only from Idle)
+	}
+	finish_thread_ = std::thread(&VideoRecorder::finish, this);
+}
+
+void
 VideoRecorder::destroy()
 {
-	if (state_ == State::Starting || state_ == State::Recording || state_ == State::Paused) {
-		stop("the app closes");
-	}
+	stop("the app closes");
 	if (setup_thread_.joinable()) {
 		setup_thread_.join();
 	}
+	// Review 2 #1: the setup may have reached Recording (or Finishing) after the stop
+	// above: look again now that it is done.
+	stop("the app closes");
 	if (finish_thread_.joinable()) {
 		finish_thread_.join(); // bounded: its waits time out
 	}
@@ -152,7 +179,7 @@ VideoRecorder::reset_session()
 		AMediaFormat_delete(afmt_);
 	}
 	vfmt_ = afmt_ = nullptr;
-	want_audio_ = audio_failed_ = mux_started_ = false;
+	want_audio_ = audio_failed_ = mux_started_ = mux_failed_ = meta_dropped_ = false;
 	vtrack_ = atrack_ = mtrack_ = -1;
 	vfmt_t_ = 0;
 	pending_.clear();
@@ -374,8 +401,10 @@ VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, boo
 		*why = "recording is not available on this device (no Vulkan surface support)";
 		return false;
 	}
-	if (state_ != State::Idle) {
-		*why = state_ == State::Finishing ? "the previous clip is still being saved" : "already recording";
+	std::unique_lock<std::mutex> slk(sm_mutex_);
+	if (sm_.state() != RecorderStateMachine::State::Idle) {
+		*why = sm_.state() == RecorderStateMachine::State::Finishing ? "the previous clip is still being saved"
+		                                                             : "already recording";
 		return false;
 	}
 	if (swapchain_ != VK_NULL_HANDLE) {
@@ -416,14 +445,14 @@ VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, boo
 	last_frame_index_ = 0;
 	ticks_since_present_ = 0;
 	cut_latch_ = SceneCutLatch();
-	cancel_start_ = false;
 	codec_error_ = false;
 	quit_ = false;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		stop_notice_.clear();
 	}
-	state_ = State::Starting;
+	sm_.start();
+	mirror_locked();
 	setup_thread_ = std::thread(&VideoRecorder::setup, this);
 	return true;
 }
@@ -433,6 +462,11 @@ VideoRecorder::setup()
 {
 	const int64_t t0 = now_ns();
 	auto fail = [&](const std::string &w) {
+		bool cancelled;
+		{
+			std::lock_guard<std::mutex> slk(sm_mutex_);
+			cancelled = sm_.cancelled();
+		}
 		LOGW("video: NOT started: %s", w.c_str());
 		release_codecs();
 		if (mux_ != nullptr) {
@@ -447,10 +481,14 @@ VideoRecorder::setup()
 			unlink(sidecar_path(path_).c_str());
 		}
 		ctx0_.frame.reset();
-		if (host_->feedback && !cancel_start_) {
+		if (host_->feedback && !cancelled) {
 			host_->feedback(CaptureFeedback::Failed);
 		}
-		state_ = State::Idle;
+		std::lock_guard<std::mutex> slk(sm_mutex_);
+		if (!sm_.abort_if_cancelled()) {
+			sm_.setup_done(false);
+		}
+		mirror_locked();
 	};
 
 	// The thumbnail now (the frame is let go after the setup: no pool entry pinned, review #19).
@@ -489,7 +527,9 @@ VideoRecorder::setup()
 	geo_ = stored_geometry(app_rect_ ? &rect0_ : nullptr, cal0_, eye_w_, eye_h_, layout_.window, turn180_);
 	const StoredGeometry src = stored_geometry(app_rect_ ? &rect0_ : nullptr, cal0_, eye_w_, eye_h_,
 	                                           full_window(eye_w_, eye_h_), false);
-	disparity_k_ = (layout_.window.scale == 1.0 && !layout_.cropped) ? 1.0 : disparity_scale(src.source, geo_.stored);
+	(void)src;
+	// Review 2 #7: from the window alone (a pure scale is 1; no pinhole needed).
+	disparity_k_ = window_disparity_scale(layout_.window, eye_w_);
 
 	// The file, in app-private storage, and its sidecar.
 	for (uint32_t n = 0; n < 100; n++) {
@@ -580,9 +620,14 @@ VideoRecorder::setup()
 	} else {
 		LOGW("video: RECORD_AUDIO not granted: recording without sound");
 	}
-	if (cancel_start_) {
-		fail("stopped before it started");
-		return;
+	{
+		std::unique_lock<std::mutex> slk(sm_mutex_);
+		const bool cancelled = sm_.cancelled();
+		slk.unlock();
+		if (cancelled) {
+			fail("stopped before it started"); // no thread started yet: a clean abort
+			return;
+		}
 	}
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
@@ -600,7 +645,15 @@ VideoRecorder::setup()
 	     (unsigned long long)generation_, app_rect_ ? "RAW pair rectified by the app" : "the runtime's rectified pair",
 	     disparity_k_, (now_ns() - t0) / 1e6);
 	guard_.start(generation_, now_ns());
-	state_ = State::Recording; // the render thread may use the swapchain from here
+	// The render thread may use the swapchain from here. A stop that came after the
+	// check above is not lost (review 2 #1): the clip goes straight to its finish.
+	std::lock_guard<std::mutex> slk(sm_mutex_);
+	const RecorderStateMachine::Ready r = sm_.setup_done(true);
+	mirror_locked();
+	if (r == RecorderStateMachine::Ready::Finish) {
+		LOGW("video: stopped during the setup: finishing the clip");
+		spawn_finish_locked();
+	}
 }
 
 void
@@ -610,38 +663,34 @@ VideoRecorder::pause_resume(int64_t t)
 		LOGW("video: pause needs VK_GOOGLE_display_timing (frame timestamps): not offered on this device");
 		return;
 	}
+	std::lock_guard<std::mutex> slk(sm_mutex_);
 	std::lock_guard<std::mutex> lk(mutex_);
-	if (state_ == State::Recording && timeline_.started()) {
+	if (sm_.state() == RecorderStateMachine::State::Recording && timeline_.started() && sm_.pause()) {
 		timeline_.pause(t);
-		state_ = State::Paused;
 		LOGW("video: paused at %.2f s", timeline_.elapsed_s(t));
-	} else if (state_ == State::Paused) {
+	} else if (sm_.resume()) {
 		timeline_.resume(t);
-		state_ = State::Recording;
 		LOGW("video: resumed");
 	}
+	mirror_locked();
 }
 
-void
+bool
 VideoRecorder::stop(const char *reason)
 {
-	if (state_ == State::Starting) {
-		cancel_start_ = true; // the setup thread gives up (and cleans up)
-		LOGW("video: stopped while starting (%s)", reason);
-		return;
+	std::lock_guard<std::mutex> slk(sm_mutex_);
+	switch (sm_.stop()) {
+	case RecorderStateMachine::Stop::Ignored: return false;
+	case RecorderStateMachine::Stop::CancelStart:
+		LOGW("video: stopped while starting (%s): the setup ends the clip", reason);
+		return true;
+	case RecorderStateMachine::Stop::Finish: break;
 	}
-	if (state_ != State::Recording && state_ != State::Paused) {
-		return;
-	}
-	state_ = State::Finishing;
-	{
-		std::lock_guard<std::mutex> lk(mutex_);
-		stop_requested_ = true;
-	}
-	cv_.notify_all();
+	mirror_locked();
 	LOGW("video: stop (%s)", reason);
 	// The presents already went out (present() runs right after each submission).
-	finish_thread_ = std::thread(&VideoRecorder::finish, this);
+	spawn_finish_locked();
+	return true;
 }
 
 void
@@ -829,7 +878,7 @@ VideoRecorder::present(bool submitted)
 bool
 VideoRecorder::maybe_start_muxer_locked()
 {
-	if (mux_started_ || vfmt_ == nullptr) {
+	if (mux_started_ || mux_failed_ || vfmt_ == nullptr) {
 		return mux_started_;
 	}
 	if (want_audio_ && !audio_failed_ && afmt_ == nullptr) {
@@ -839,22 +888,51 @@ VideoRecorder::maybe_start_muxer_locked()
 		LOGW("video: no audio format 2 s after the video's: the clip goes on without sound");
 		audio_failed_ = true;
 	}
-	vtrack_ = (int)AMediaMuxer_addTrack(mux_, vfmt_);
-	if (want_audio_ && !audio_failed_) {
-		atrack_ = (int)AMediaMuxer_addTrack(mux_, afmt_);
-	}
-	AMediaFormat *mf = AMediaFormat_new();
-	AMediaFormat_setString(mf, AMEDIAFORMAT_KEY_MIME, dxrmedia::kMetadataMime);
-	mtrack_ = (int)AMediaMuxer_addTrack(mux_, mf);
-	AMediaFormat_delete(mf);
-	if (mtrack_ < 0) {
-		LOGW("video: MediaMuxer refused the timed metadata track (%s): per-frame metadata is NOT in this clip",
-		     dxrmedia::kMetadataMime);
-	}
-	if (vtrack_ < 0 || AMediaMuxer_start(mux_) != AMEDIA_OK) {
-		LOGE("video: the muxer did not start (video track %d)", vtrack_);
-		codec_error_ = true;
-		return false;
+	for (bool retry : {false, true}) {
+		vtrack_ = (int)AMediaMuxer_addTrack(mux_, vfmt_);
+		atrack_ = -1;
+		if (want_audio_ && !audio_failed_) {
+			atrack_ = (int)AMediaMuxer_addTrack(mux_, afmt_);
+		}
+		mtrack_ = -1;
+		if (!meta_dropped_) {
+			AMediaFormat *mf = AMediaFormat_new();
+			AMediaFormat_setString(mf, AMEDIAFORMAT_KEY_MIME, dxrmedia::kMetadataMime);
+			mtrack_ = (int)AMediaMuxer_addTrack(mux_, mf);
+			AMediaFormat_delete(mf);
+			if (mtrack_ < 0) {
+				LOGW("video: MediaMuxer refused the timed metadata track (%s): per-frame metadata is NOT in this "
+				     "clip",
+				     dxrmedia::kMetadataMime);
+			}
+		}
+		const bool ok = vtrack_ >= 0 && AMediaMuxer_start(mux_) == AMEDIA_OK;
+		const MuxerNext next = muxer_after_start(ok, mtrack_ >= 0, retry);
+		if (next == MuxerNext::Started) {
+			break;
+		}
+		if (next == MuxerNext::Failed) {
+			// Once (review 2 #3): no re-adding tracks every drain tick.
+			LOGE("video: the muxer did not start (video track %d)%s", vtrack_,
+			     retry ? " even without the metadata track" : "");
+			mux_failed_ = true;
+			codec_error_ = true;
+			return false;
+		}
+		// The start failed WITH the metadata track: a new muxer on the same (empty)
+		// file without it; the clip keeps its static XMP (sidecar + finalisation).
+		LOGW("video: the muxer refused to start with the metadata track: retrying without it (per-frame metadata "
+		     "is NOT in this clip)");
+		AMediaMuxer_delete(mux_);
+		mux_ = nullptr;
+		if (ftruncate(fd_, 0) != 0 || lseek(fd_, 0, SEEK_SET) != 0 ||
+		    (mux_ = AMediaMuxer_new(fd_, AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4)) == nullptr) {
+			LOGE("video: a new muxer could not be made");
+			mux_failed_ = true;
+			codec_error_ = true;
+			return false;
+		}
+		meta_dropped_ = true;
 	}
 	mux_started_ = true;
 	LOGW("video: muxer started (tracks: video %d, audio %d, metadata %d)", vtrack_, atrack_, mtrack_);
@@ -1150,7 +1228,9 @@ VideoRecorder::finish()
 			host_->feedback(CaptureFeedback::Failed);
 		}
 		reset_session();
-		state_ = State::Idle;
+		std::lock_guard<std::mutex> slk(sm_mutex_);
+		sm_.finished();
+		mirror_locked();
 		return;
 	}
 	const int64_t t_mux = now_ns();
@@ -1214,7 +1294,9 @@ VideoRecorder::finish()
 		     path_.c_str());
 	}
 	reset_session();
-	state_ = State::Idle;
+	std::lock_guard<std::mutex> slk(sm_mutex_);
+	sm_.finished();
+	mirror_locked();
 }
 
 } // namespace dxrcam

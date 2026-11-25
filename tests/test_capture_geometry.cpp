@@ -199,6 +199,32 @@ test_disparity_scale()
 	CHECK(disparity_scale(gv.source, Pinhole()) == 0);
 }
 
+// Review 2 #7: a video eye's disparity scale comes from its window alone: a
+// pure scale is 1 with no pinhole at all; a crop widens it.
+static void
+test_window_scale()
+{
+	std::printf("review 2 #7: window disparity scale needs no pinhole\n");
+	VideoLimits lim;
+	lim.max_w = 2 * 1280;
+	const SbsLayout l = choose_sbs_layout(1920, 1440, lim); // pure scale (2/3)
+	CHECK(l.scaled);
+	CHECK_NEAR(window_disparity_scale(l.window, 1920), 1.0, 2e-3); // within the alignment's sub-pixel crop
+	CHECK_NEAR(window_disparity_scale(full_window(1920, 1440), 1920), 1.0, 0);
+	StoredWindow crop = full_window(1800, 1440);
+	crop.crop_x = 60;
+	CHECK_NEAR(window_disparity_scale(crop, 1920), 1920.0 / 1800.0, 1e-12);
+	// Consistent with the pinhole route when the pinhole is known.
+	const RawCalibration c = synth::make_rig(LensModel::Radtan5);
+	Rectification r;
+	std::string why;
+	CHECK(compute_rectification(c, c.width, c.height, RectifyOptions(), &r, &why));
+	const double kp = disparity_scale(stored_pinhole(r, full_window(1920, 1440), false), stored_pinhole(r, l.window, false));
+	CHECK_NEAR(window_disparity_scale(l.window, 1920), kp, 1e-12);
+	// The bug: with no pinhole the old route gave 0 and dropped every convergence.
+	CHECK(disparity_scale(Pinhole(), Pinhole()) == 0 && window_disparity_scale(l.window, 1920) > 0.9);
+}
+
 // Review #11: no runtime calibration -> the stored pinhole and baseline are UNKNOWN.
 static void
 test_unknown_pinhole()
@@ -345,6 +371,7 @@ main()
 	test_still();
 	test_identity();
 	test_disparity_scale();
+	test_window_scale();
 	test_unknown_pinhole();
 	test_layout();
 	test_stored_map();

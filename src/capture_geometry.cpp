@@ -294,6 +294,15 @@ stored_geometry(const Rectification *app_rect,
 }
 
 double
+window_disparity_scale(const StoredWindow &w, uint32_t rect_w)
+{
+	if (w.out_w == 0 || rect_w == 0 || !(w.scale > 0)) {
+		return 0;
+	}
+	return w.scale * (double)rect_w / (double)w.out_w;
+}
+
+double
 disparity_scale(const Pinhole &from, const Pinhole &to)
 {
 	if (!from.valid || !to.valid || from.w == 0 || to.w == 0 || !(from.fx > 0) || !(to.fx > 0)) {

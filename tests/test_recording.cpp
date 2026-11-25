@@ -169,9 +169,54 @@ test_review()
 	}
 }
 
+static void
+test_review2()
+{
+	using S = RecorderStateMachine::State;
+	std::printf("review 2 #1: a stop during the setup is never lost\n");
+	{
+		RecorderStateMachine m;
+		CHECK(m.start() && m.state() == S::Starting && !m.start());
+		// The window the review found: the setup checked the flag, started its
+		// threads, then the stop came, then the setup reported done.
+		CHECK(!m.abort_if_cancelled());                                  // checked before the threads: no stop yet
+		CHECK(m.stop() == RecorderStateMachine::Stop::CancelStart);      // the stop lands now
+		CHECK(m.stop() == RecorderStateMachine::Stop::Ignored);          // review 2 #6: once, not every tick
+		CHECK(m.setup_done(true) == RecorderStateMachine::Ready::Finish); // -> the caller runs the finish
+		CHECK(m.state() == S::Finishing);
+		CHECK(m.stop() == RecorderStateMachine::Stop::Ignored && !m.start());
+		m.finished();
+		CHECK(m.state() == S::Idle && m.start()); // the next clip can start
+	}
+	{
+		RecorderStateMachine m; // a stop before the threads start: abort cleanly
+		m.start();
+		m.stop();
+		CHECK(m.abort_if_cancelled() && m.state() == S::Idle);
+		CHECK(m.setup_done(true) == RecorderStateMachine::Ready::Abort);
+	}
+	{
+		RecorderStateMachine m; // the ordinary path
+		m.start();
+		CHECK(m.setup_done(true) == RecorderStateMachine::Ready::Run && m.state() == S::Recording);
+		CHECK(m.pause() && m.state() == S::Paused && m.resume());
+		CHECK(m.stop() == RecorderStateMachine::Stop::Finish && m.stop() == RecorderStateMachine::Stop::Ignored);
+		RecorderStateMachine f;
+		f.start();
+		CHECK(f.setup_done(false) == RecorderStateMachine::Ready::Abort && f.state() == S::Idle);
+	}
+	std::printf("review 2 #3: a muxer start that fails with the metadata track gets one retry without it\n");
+	CHECK(muxer_after_start(true, true, false) == MuxerNext::Started);
+	CHECK(muxer_after_start(false, true, false) == MuxerNext::RetryWithoutMetadata);
+	CHECK(muxer_after_start(false, false, true) == MuxerNext::Failed);
+	CHECK(muxer_after_start(false, true, true) == MuxerNext::Failed);  // one retry only
+	CHECK(muxer_after_start(false, false, false) == MuxerNext::Failed);
+}
+
 int
 main()
 {
+	test_review2();
 	test_review();
 	test_timeline();
 	test_queue();

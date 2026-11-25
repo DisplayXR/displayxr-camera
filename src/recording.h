@@ -234,6 +234,79 @@ private:
 	bool stop_ = false;
 };
 
+/*!
+ * The recorder's states (review 2 #1), driven under the recorder's lock. A
+ * stop that arrives while the setup runs is never lost: the setup either
+ * aborts before any thread starts, or, once the encoders run, goes straight to
+ * Finishing (the caller then runs the finish exactly once).
+ */
+class RecorderStateMachine
+{
+public:
+	enum class State
+	{
+		Idle,
+		Starting,
+		Recording,
+		Paused,
+		Finishing,
+	};
+	State
+	state() const
+	{
+		return s_;
+	}
+	//! Idle -> Starting.
+	bool
+	start();
+	enum class Stop
+	{
+		Ignored,     //!< nothing to stop, or already stopping
+		CancelStart, //!< noted: the setup ends the clip
+		Finish,      //!< Recording / Paused -> Finishing: the caller runs the finish
+	};
+	Stop
+	stop();
+	bool
+	cancelled() const
+	{
+		return cancel_;
+	}
+	//! The setup, before starting any thread: Starting + cancelled -> Idle (true).
+	bool
+	abort_if_cancelled();
+	enum class Ready
+	{
+		Run,    //!< -> Recording
+		Finish, //!< a stop came during the setup: -> Finishing; the caller runs the finish
+		Abort,  //!< the setup failed: -> Idle
+	};
+	Ready
+	setup_done(bool ok);
+	bool
+	pause();
+	bool
+	resume();
+	//! Finishing -> Idle.
+	void
+	finished();
+
+private:
+	State s_ = State::Idle;
+	bool cancel_ = false;
+};
+
+//! What follows AMediaMuxer_start (review 2 #3): a start that fails with the
+//! timed-metadata track gets ONE retry on a new muxer without it.
+enum class MuxerNext
+{
+	Started,
+	RetryWithoutMetadata,
+	Failed, //!< give up (once: never re-tried every drain tick)
+};
+MuxerNext
+muxer_after_start(bool start_ok, bool had_metadata_track, bool is_retry);
+
 //! A scene cut seen on a render frame waits for the next RECORDED frame (review #12).
 struct SceneCutLatch
 {

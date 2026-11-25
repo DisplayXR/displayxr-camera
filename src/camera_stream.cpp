@@ -1320,7 +1320,7 @@ CameraStream::request_still(std::string *why)
 		return 0;
 	}
 	still_ticket_ = still_next_ticket_++;
-	still_gen_ = ctl_.stream_generation();
+	still_gen_ = 0; // stamped at the runtime request (review 2 #4)
 	still_asked_ = false;
 	still_have_result_ = false;
 	still_result_ = StillResult();
@@ -1402,6 +1402,25 @@ CameraStream::service_still()
 		still_done(std::move(r));
 		return;
 	}
+	// Review 2 #4: the still comes from the stream open NOW, whose frames carry the
+	// generation stamped here; a flip since the shutter makes it another stream's
+	// (rejected by the capture as "another stream"). A stream with no frame yet has
+	// no generation of its own: no still from it.
+	uint64_t gen;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		gen = ctl_.streaming() ? ctl_.stream_generation() : 0;
+	}
+	if (gen == 0) {
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			still_asked_ = true;
+		}
+		StillResult res;
+		res.error = "the stream has not delivered a frame yet";
+		still_done(std::move(res));
+		return;
+	}
 	XrStereoCameraStillRequestDXR req = {XR_TYPE_STEREO_CAMERA_STILL_REQUEST_DXR};
 	req.eyeExtent = {0, 0}; // the largest STILL mode
 	req.output = raw_ ? XR_STEREO_CAMERA_OUTPUT_RAW_DXR : XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
@@ -1427,7 +1446,8 @@ CameraStream::service_still()
 		return;
 	}
 	still_asked_ = true;
-	still_req_.requested(id, (uint64_t)stream_);
+	still_gen_ = gen;
+	still_req_.requested(id, (uint64_t)stream_, gen);
 }
 
 void

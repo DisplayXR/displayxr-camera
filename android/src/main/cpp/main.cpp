@@ -125,6 +125,7 @@ std::atomic<int> g_feedback{0};                 //!< CaptureFeedback, latest win
 std::atomic<bool> g_audio_request{false};      //!< native asks the activity for RECORD_AUDIO
 std::atomic<bool> g_audio_granted{false};
 std::atomic<bool> g_audio_decided{false};      //!< asked once (this install), answered
+std::atomic<bool> g_debuggable{false};          //!< ApplicationInfo.FLAG_DEBUGGABLE (the debug trigger)
 std::mutex g_device_mutex;
 std::string g_make, g_model, g_app_version;
 struct WinRect
@@ -1353,9 +1354,11 @@ struct Run
 		    st != VideoRecorder::State::Starting) {
 			return;
 		}
+		if (!g_video.stop(why)) {
+			return; // already stopping (review 2 #6: once, not every tick)
+		}
 		LOGW("video: stop (%s); viewfinder %.1f fps before recording, %.1f fps while recording (mean of %u windows)",
 		     why, rec_fps_before, rec_fps_n ? rec_fps_sum / rec_fps_n : 0.0f, rec_fps_n);
-		g_video.stop(why);
 		g_feedback = (int)CaptureFeedback::RecordingStopped;
 	}
 
@@ -1408,7 +1411,8 @@ struct Run
 	void
 	poll_capture_trigger()
 	{
-		if (++capture_trigger_frame % 15 != 0 || g_files_dir.empty()) {
+		// Debuggable builds only (review 2 #8): a release build ignores the file.
+		if (!g_debuggable.load() || ++capture_trigger_frame % 15 != 0 || g_files_dir.empty()) {
 			return;
 		}
 		const std::string trig = g_files_dir + "/capture_trigger";
@@ -1672,7 +1676,7 @@ struct Run
 						// The capture stage's GPU work goes into this frame's own command
 						// buffer (the queue is the runtime's too: only this thread submits).
 						const int64_t tc0 = mono_ns();
-						g_still.record(cmd, slot);
+						g_still.submit(); // its own command buffer + fence, before the frame's
 						CaptureResult res;
 						if (have_pair) {
 							auto lf = g_camera->latest();
@@ -1693,7 +1697,6 @@ struct Run
 					    cmd, slot, g_atlas.images[idx].image, g_atlas.w, g_atlas.h, tl, have_pair ? &pair : nullptr,
 					    mapping, dump ? dump_path.c_str() : nullptr);
 					if (g_capture_ready) {
-						g_still.submitted(submitted); // not submitted: its GPU work is recorded again
 						g_video.present(submitted);
 					}
 					prof_submit += mono_ns() - ts0;
@@ -1817,22 +1820,33 @@ struct Run
 		mkdir(g_capture_host.dir.c_str(), 0755);
 		// What a crash or a killed process left behind (review #2): once per process,
 		// before any capture of this process writes there.
+		// The directory's entries are taken HERE (one readdir), before any capture of
+		// this process can start; the sweep then runs on its own thread over exactly
+		// those (review 2 #10): it never sees a file a capture is writing, and the
+		// render thread never waits for a finalisation.
 		static std::once_flag swept;
 		std::call_once(swept, [this] {
-			const SweepResult r = sweep_captures(g_capture_host.dir);
-			for (const SweepItem &i : r.items) {
-				LOGW("capture: start-up sweep: %s -> %s (%s)", i.name.c_str(), i.action.c_str(), i.why.c_str());
+			const std::string dir = g_capture_host.dir;
+			std::vector<std::string> snapshot = capture_dir_snapshot(dir);
+			if (snapshot.empty()) {
+				return;
 			}
-			for (const SweepItem &i : r.to_publish()) {
-				PublishRequest pr;
-				pr.path = g_capture_host.dir + "/" + i.name;
-				pr.display_name = i.name;
-				pr.mime = i.video ? "video/mp4" : "image/jpeg";
-				pr.video = i.video;
-				pr.date_taken_ms = i.mtime_ms;
-				std::lock_guard<std::mutex> lk(g_publish_mutex);
-				g_publish_queue.push_back(pr);
-			}
+			std::thread([dir, snapshot = std::move(snapshot)]() {
+				const SweepResult r = sweep_captures(dir, snapshot);
+				for (const SweepItem &i : r.items) {
+					LOGW("capture: start-up sweep: %s -> %s (%s)", i.name.c_str(), i.action.c_str(), i.why.c_str());
+				}
+				for (const SweepItem &i : r.to_publish()) {
+					PublishRequest pr;
+					pr.path = dir + "/" + i.name;
+					pr.display_name = i.name;
+					pr.mime = i.video ? "video/mp4" : "image/jpeg";
+					pr.video = i.video;
+					pr.date_taken_ms = i.mtime_ms;
+					std::lock_guard<std::mutex> lk(g_publish_mutex);
+					g_publish_queue.push_back(pr);
+				}
+			}).detach(); // process-lifetime data only (dir copy, the global queue)
 		});
 		{
 			std::lock_guard<std::mutex> lk(g_device_mutex);
@@ -2358,6 +2372,12 @@ Java_com_displayxr_camera_MainActivity_nativeTakeSettingsRequest(JNIEnv *, jobje
 }
 
 // ---- capture (stage 3) ----
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_displayxr_camera_MainActivity_nativeSetDebuggable(JNIEnv *, jobject, jboolean debuggable)
+{
+	g_debuggable = debuggable == JNI_TRUE;
+}
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_displayxr_camera_MainActivity_nativeSetDeviceInfo(JNIEnv *env, jobject, jstring make, jstring model,

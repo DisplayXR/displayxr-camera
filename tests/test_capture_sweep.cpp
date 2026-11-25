@@ -95,7 +95,13 @@ main()
 	put_text(dir + "/DXR_20261124_100005_sbs.mp4.xmp", packet);
 	put_text(dir + "/junk.tmp", "x");
 
-	const SweepResult res = sweep_captures(dir);
+	// Review 2 #10: the sweep runs on a snapshot taken before any capture starts;
+	// a file a capture creates afterwards (here: a clip being recorded) is untouched.
+	const std::vector<std::string> snap = capture_dir_snapshot(dir);
+	put(dir + "/DXR_20261124_100009_sbs.mp4", mp4b::box("mdat", std::vector<uint8_t>(64, 1))); // "in progress"
+	const SweepResult res = sweep_captures(dir, snap);
+	CHECK(there(dir + "/DXR_20261124_100009_sbs.mp4") && find(res, "DXR_20261124_100009_sbs.mp4") == nullptr);
+	std::remove((dir + "/DXR_20261124_100009_sbs.mp4").c_str());
 	for (const SweepItem &i : res.items) {
 		std::printf("  %-38s %-18s %s\n", i.name.c_str(), i.action.c_str(), i.why.c_str());
 	}
@@ -122,6 +128,21 @@ main()
 	CHECK(a && a->action == "removed" && !there(dir + "/DXR_20261124_100005_sbs.mp4.xmp"));
 	CHECK(find(res, "junk.tmp") && find(res, "junk.tmp")->action == "quarantined");
 	CHECK(res.to_publish().size() == 2);
+
+	// Review 2 #10: a clip finished WITHOUT st3d (already tagged / untaggable entry) but
+	// with its XMP is finished: published, never quarantined once its sidecar is gone.
+	{
+		dxrmedia::Mp4FinalizeOptions xo;
+		xo.addSt3d = false;
+		xo.xmp = &xm;
+		const std::string p = dir + "/DXR_20261124_100006_sbs.mp4";
+		put(p, mp4);
+		CHECK(dxrmedia::mp4_finalize(p, xo));
+		const SweepResult r2 = sweep_captures(dir);
+		const SweepItem *x = find(r2, "DXR_20261124_100006_sbs.mp4");
+		CHECK(x && x->action == "publish");
+		std::remove(p.c_str());
+	}
 
 	// A second sweep: the published files are still there (the host deletes them
 	// after the copy), finished now, and published again; nothing else moves.

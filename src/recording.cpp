@@ -120,6 +120,101 @@ FrameMetaQueue::take(int64_t pts_us, bool *matched)
 }
 
 bool
+RecorderStateMachine::start()
+{
+	if (s_ != State::Idle) {
+		return false;
+	}
+	s_ = State::Starting;
+	cancel_ = false;
+	return true;
+}
+
+RecorderStateMachine::Stop
+RecorderStateMachine::stop()
+{
+	switch (s_) {
+	case State::Starting:
+		if (cancel_) {
+			return Stop::Ignored;
+		}
+		cancel_ = true;
+		return Stop::CancelStart;
+	case State::Recording:
+	case State::Paused: s_ = State::Finishing; return Stop::Finish;
+	default: return Stop::Ignored;
+	}
+}
+
+bool
+RecorderStateMachine::abort_if_cancelled()
+{
+	if (s_ == State::Starting && cancel_) {
+		s_ = State::Idle;
+		cancel_ = false;
+		return true;
+	}
+	return false;
+}
+
+RecorderStateMachine::Ready
+RecorderStateMachine::setup_done(bool ok)
+{
+	if (s_ != State::Starting) {
+		return Ready::Abort;
+	}
+	if (!ok) {
+		s_ = State::Idle;
+		cancel_ = false;
+		return Ready::Abort;
+	}
+	if (cancel_) {
+		s_ = State::Finishing; // the encoders run: finish what (little) there is
+		cancel_ = false;
+		return Ready::Finish;
+	}
+	s_ = State::Recording;
+	return Ready::Run;
+}
+
+bool
+RecorderStateMachine::pause()
+{
+	if (s_ != State::Recording) {
+		return false;
+	}
+	s_ = State::Paused;
+	return true;
+}
+
+bool
+RecorderStateMachine::resume()
+{
+	if (s_ != State::Paused) {
+		return false;
+	}
+	s_ = State::Recording;
+	return true;
+}
+
+void
+RecorderStateMachine::finished()
+{
+	if (s_ == State::Finishing) {
+		s_ = State::Idle;
+	}
+}
+
+MuxerNext
+muxer_after_start(bool start_ok, bool had_metadata_track, bool is_retry)
+{
+	if (start_ok) {
+		return MuxerNext::Started;
+	}
+	return had_metadata_track && !is_retry ? MuxerNext::RetryWithoutMetadata : MuxerNext::Failed;
+}
+
+bool
 AudioClock::anchor(int64_t frame_pos, int64_t time_ns, int32_t rate)
 {
 	if (anchored_ || rate <= 0) {

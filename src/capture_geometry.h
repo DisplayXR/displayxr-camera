@@ -179,6 +179,15 @@ stored_geometry(const Rectification *app_rect,
 double
 disparity_scale(const Pinhole &from, const Pinhole &to);
 
+/*!
+ * The same for a stored window of ONE rectified image (a video eye, review 2
+ * #7): a disparity of d rectified pixels is d * scale stored pixels, so the
+ * fraction changes by scale * rect_w / out_w. It needs no pinhole: a pure
+ * scale is exactly 1, a crop widens it.
+ */
+double
+window_disparity_scale(const StoredWindow &win, uint32_t rect_w);
+
 //! True when @p rotation_cw (view_math.h upright_rotation) can be stored as a
 //! stereo pair (0 or 180), and whether it needs the half turn.
 inline bool

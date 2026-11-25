@@ -121,7 +121,9 @@ public:
 	//! the rectified pair's eye. False (with @p why) when it cannot even begin.
 	bool
 	start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, bool with_audio, std::string *why);
-	void
+	//! True when it did something (a stop already under way, or nothing to
+	//! stop, returns false: callers log / give feedback once, review 2 #6).
+	bool
 	stop(const char *reason);
 	void
 	pause_resume(int64_t now_ns);
@@ -177,6 +179,10 @@ private:
 	void
 	reset_session();
 	void
+	mirror_locked();
+	void
+	spawn_finish_locked();
+	void
 	release_codecs();
 	bool
 	write_sidecar(const dxrmedia::StereoMeta &m);
@@ -191,8 +197,9 @@ private:
 	VkFormat pass_format_ = VK_FORMAT_UNDEFINED;
 	bool ok_ = false;
 	uint32_t slots_ = 0;
-	std::atomic<State> state_{State::Idle};
-	std::atomic<bool> cancel_start_{false};
+	std::atomic<State> state_{State::Idle}; //!< mirror of sm_ (lock-free reads)
+	std::mutex sm_mutex_;                   //!< sm_, and who spawns the finish thread
+	RecorderStateMachine sm_;
 	std::atomic<bool> codec_error_{false};
 
 	// The clip (fixed at start; render thread reads them once Recording).
@@ -254,6 +261,8 @@ private:
 	bool audio_failed_ = false;
 	bool mux_started_ = false;
 	int vtrack_ = -1, atrack_ = -1, mtrack_ = -1;
+	bool mux_failed_ = false;  //!< gave up starting it (once; no retry every drain tick)
+	bool meta_dropped_ = false; //!< the muxer was rebuilt without the metadata track
 	int64_t vfmt_t_ = 0;
 	struct Pending
 	{

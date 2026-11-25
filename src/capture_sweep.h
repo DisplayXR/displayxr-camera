@@ -53,8 +53,21 @@ sidecar_path(const std::string &clip_path)
 	return clip_path + ".xmp";
 }
 
-//! @p skip: names currently being written (none at start-up; for safety).
+//! The directory's entries now (cheap: one readdir). Take it BEFORE any capture
+//! can start, then sweep exactly these on any thread (review 2 #10): a file a
+//! capture creates afterwards is never looked at.
+std::vector<std::string>
+capture_dir_snapshot(const std::string &dir);
+
+//! Sweep the entries @p names of @p dir (a snapshot).
 SweepResult
-sweep_captures(const std::string &dir, const std::vector<std::string> &skip = {});
+sweep_captures(const std::string &dir, const std::vector<std::string> &names);
+
+//! Snapshot + sweep (tests, tools).
+inline SweepResult
+sweep_captures(const std::string &dir)
+{
+	return sweep_captures(dir, capture_dir_snapshot(dir));
+}
 
 } // namespace dxrcam

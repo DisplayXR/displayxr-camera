@@ -71,18 +71,14 @@ quarantine(const std::string &dir, const std::string &name)
 	return std::rename((dir + "/" + name).c_str(), (bdir + "/" + name).c_str()) == 0;
 }
 
+// Finished = carries its XMP. mp4_finalize_fd with an XMP returns OK only after
+// that box is written and synced (dxrmedia video.cpp, execute(): xmpWritten is set
+// after the appended write + sync); st3d is a SHOULD (FORMAT.md 3.2) and an entry
+// already tagged, or one the post-pass cannot tag, legitimately has no new one.
 bool
 finalised(const dxrmedia::Mp4Info &info)
 {
-	if (!info.hasXmp) {
-		return false;
-	}
-	for (const dxrmedia::Mp4Track &t : info.tracks) {
-		if (t.handler == "vide" && !t.hasSt3d) {
-			return false;
-		}
-	}
-	return true;
+	return info.hasXmp;
 }
 
 } // namespace
@@ -99,32 +95,38 @@ SweepResult::to_publish() const
 	return v;
 }
 
-SweepResult
-sweep_captures(const std::string &dir, const std::vector<std::string> &skip)
+std::vector<std::string>
+capture_dir_snapshot(const std::string &dir)
 {
-	SweepResult r;
 	std::vector<std::string> names;
 	if (DIR *d = opendir(dir.c_str())) {
 		while (struct dirent *e = readdir(d)) {
 			const std::string n = e->d_name;
-			if (n == "." || n == ".." || n == "broken") {
-				continue;
+			if (n != "." && n != ".." && n != "broken") {
+				names.push_back(n);
 			}
-			if (std::find(skip.begin(), skip.end(), n) != skip.end()) {
-				continue;
-			}
-			names.push_back(n);
 		}
 		closedir(d);
 	}
+	return names;
+}
+
+SweepResult
+sweep_captures(const std::string &dir, const std::vector<std::string> &snapshot)
+{
+	SweepResult r;
+	std::vector<std::string> names = snapshot;
 	std::sort(names.begin(), names.end());
 	for (const std::string &n : names) {
 		const std::string p = dir + "/" + n;
 		SweepItem it;
 		it.name = n;
 		it.mtime_ms = mtime_ms(p);
+		if (!exists(p)) {
+			continue; // gone since the snapshot (moved with its clip)
+		}
 		if (ends_with(n, ".mp4.xmp")) {
-			if (exists(p) && !exists(p.substr(0, p.size() - 4))) { // (gone already: moved with its clip)
+			if (!exists(p.substr(0, p.size() - 4))) {
 				std::remove(p.c_str());
 				it.action = "removed";
 				it.why = "a sidecar whose clip is gone";
@@ -174,10 +176,17 @@ sweep_captures(const std::string &dir, const std::vector<std::string> &skip)
 					opt.addSt3d = true;
 					opt.xmp = &meta;
 					dxrmedia::Mp4FinalizeResult res;
-					if (dxrmedia::mp4_finalize(p, opt, &res, &err)) {
-						std::remove(side.c_str());
+					dxrmedia::Mp4Info after;
+					const bool ok = dxrmedia::mp4_finalize(p, opt, &res, &err);
+					if (ok && dxrmedia::mp4_probe(p, after, &err) && finalised(after)) {
+						std::remove(side.c_str()); // only once the XMP is really in the file
 						it.action = "finalized+publish";
 						it.why = "finalisation completed at start-up";
+					} else if (ok) {
+						// OK without the XMP readable (not expected, see finalised()): keep the
+						// clip and its sidecar where they are for the next start, never broken/.
+						it.action = "kept";
+						it.why = "finalised but its XMP does not read back: left for the next start";
 					} else {
 						quarantine(dir, n);
 						quarantine(dir, n + ".xmp");

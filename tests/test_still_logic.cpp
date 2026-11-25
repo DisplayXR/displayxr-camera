@@ -46,6 +46,9 @@ main()
 		r.requested(7, 100);
 		CHECK(r.on_ready(7, 200) == StillRequests::OnReady::Ignore); // another stream's id 7
 		CHECK(r.on_ready(7, 100) == StillRequests::OnReady::Acquire && r.stream() == 100);
+		CHECK(r.generation() == 0);
+		r.requested(8, 300, 42); // review 2 #4: the generation of the stream it was REQUESTED on
+		CHECK(r.generation() == 42 && r.stream() == 300);
 		r.done();
 		CHECK(!r.outstanding());
 	}

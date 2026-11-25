@@ -106,7 +106,19 @@ StillCapture::init(const VkCtx &ctx, CameraStream *camera, const CaptureHost *ho
 	VkPhysicalDeviceProperties props;
 	vkGetPhysicalDeviceProperties(ctx.phys, &props);
 	max_dim_ = props.limits.maxImageDimension2D;
-	pass_ok_ = pass_.init(ctx, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slots);
+	(void)slots; // one job at a time: one command buffer, descriptor slot 0
+	pass_ok_ = pass_.init(ctx, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1);
+	VkCommandPoolCreateInfo pi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+	pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+	pi.queueFamilyIndex = ctx.queue_family;
+	VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+	ai.commandBufferCount = 1;
+	ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+	pass_ok_ = pass_ok_ && vkCreateCommandPool(ctx.device, &pi, nullptr, &pool_) == VK_SUCCESS &&
+	           ((ai.commandPool = pool_), vkAllocateCommandBuffers(ctx.device, &ai, &cmd_) == VK_SUCCESS) &&
+	           vkCreateFence(ctx.device, &fi, nullptr, &fence_) == VK_SUCCESS;
+	gpu_broken_ = false;
 	if (!pass_ok_) {
 		LOGW("still: the GPU pass could not be created: stills are rectified on the CPU");
 	}
@@ -131,6 +143,17 @@ StillCapture::destroy()
 		pass_.destroy();
 	}
 	pass_ok_ = false;
+	if (!gpu_broken_) { // (a submission that never completed keeps them: leaked, never freed under the GPU)
+		if (fence_ != VK_NULL_HANDLE) {
+			vkDestroyFence(ctx_.device, fence_, nullptr);
+		}
+		if (pool_ != VK_NULL_HANDLE) {
+			vkDestroyCommandPool(ctx_.device, pool_, nullptr);
+		}
+	}
+	fence_ = VK_NULL_HANDLE;
+	pool_ = VK_NULL_HANDLE;
+	cmd_ = VK_NULL_HANDLE;
 	std::lock_guard<std::mutex> lk(mutex_);
 	gate_.reset();
 	busy_ = false;
@@ -172,59 +195,61 @@ StillCapture::free_gpu()
 	vk_destroy_image(ctx_, &uv_);
 	vk_destroy_buffer(ctx_, &staging_);
 	vk_destroy_buffer(ctx_, &readback_);
-	if (done_event_ != VK_NULL_HANDLE) {
-		vkDestroyEvent(ctx_.device, done_event_, nullptr);
-		done_event_ = VK_NULL_HANDLE;
-	}
 }
 
 void
-StillCapture::record(VkCommandBuffer cmd, uint32_t slot)
+StillCapture::submit()
 {
 	std::lock_guard<std::mutex> lk(mutex_);
-	recorded_now_ = false;
 	if (!gate_.begin_record()) {
 		return;
 	}
-	vkResetEvent(ctx_.device, done_event_); // a re-record after an unsubmitted frame
-	vk_record_upload(cmd, staging_.buffer, 0, y_row_, &y_);
-	vk_record_upload(cmd, staging_.buffer, uv_off_, uv_row_, &uv_);
-	if (!pass_.record(cmd, slot, draw_)) {
-		LOGW("still: the GPU pass could not be recorded: the CPU rectifies it");
+	auto give_back = [&](const char *why) {
+		// Nothing was submitted: nothing is pending on the job's memory (review 2 #2).
+		vkResetCommandBuffer(cmd_, 0);
 		gate_.submitted(false);
 		gate_.cancel();
+		LOGW("still: %s: the CPU rectifies it", why);
 		cv_.notify_all();
+	};
+	VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+	bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	if (vkResetCommandBuffer(cmd_, 0) != VK_SUCCESS || vkBeginCommandBuffer(cmd_, &bi) != VK_SUCCESS) {
+		give_back("its command buffer could not be begun");
+		return;
+	}
+	vk_record_upload(cmd_, staging_.buffer, 0, y_row_, &y_);
+	vk_record_upload(cmd_, staging_.buffer, uv_off_, uv_row_, &uv_);
+	if (!pass_.record(cmd_, 0, draw_)) {
+		vkEndCommandBuffer(cmd_);
+		give_back("the GPU pass could not be recorded");
 		return;
 	}
 	VkBufferImageCopy r = {};
 	r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
 	r.imageExtent = {draw_.target_w, draw_.target_h, 1};
-	vkCmdCopyImageToBuffer(cmd, target_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_.buffer, 1, &r);
+	vkCmdCopyImageToBuffer(cmd_, target_, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback_.buffer, 1, &r);
 	VkBufferMemoryBarrier b = {VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
 	b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
 	b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	b.buffer = readback_.buffer;
 	b.size = VK_WHOLE_SIZE;
-	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &b, 0,
+	vkCmdPipelineBarrier(cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &b, 0,
 	                     nullptr);
-	// The worker watches this, not the frame loop: done even if no frame follows.
-	vkCmdSetEvent(cmd, done_event_, VK_PIPELINE_STAGE_TRANSFER_BIT);
-	recorded_now_ = true;
-}
-
-void
-StillCapture::submitted(bool ok)
-{
-	std::lock_guard<std::mutex> lk(mutex_);
-	if (!recorded_now_) {
+	if (vkEndCommandBuffer(cmd_) != VK_SUCCESS) {
+		give_back("its command buffer could not be ended");
 		return;
 	}
-	recorded_now_ = false;
-	gate_.submitted(ok); // not submitted: Ready again, recorded into a later frame
-	if (!ok) {
-		LOGW("still: the frame carrying the GPU work was not submitted: it is recorded again");
+	vkResetFences(ctx_.device, 1, &fence_);
+	VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
+	si.commandBufferCount = 1;
+	si.pCommandBuffers = &cmd_;
+	if (vkQueueSubmit(ctx_.queue, 1, &si, fence_) != VK_SUCCESS) {
+		give_back("its submission failed");
+		return;
 	}
+	gate_.submitted(true);
 	cv_.notify_all();
 }
 
@@ -243,10 +268,12 @@ StillCapture::prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, bo
 	const size_t ysz = (size_t)f.y_pitch * H;
 	const size_t uvsz = (size_t)f.uv_pitch * ((H + 1) / 2);
 	const size_t uv_off = (ysz + 255) & ~(size_t)255;
+	if (gpu_broken_) {
+		*why = "an earlier GPU job never completed";
+		return false;
+	}
 	free_gpu();
-	VkEventCreateInfo ei = {VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
-	if (vkCreateEvent(ctx_.device, &ei, nullptr, &done_event_) != VK_SUCCESS ||
-	    !vk_create_host_buffer(ctx_, uv_off + uvsz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &staging_) ||
+	if (!vk_create_host_buffer(ctx_, uv_off + uvsz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &staging_) ||
 	    !vk_create_readback_buffer(ctx_, (VkDeviceSize)f.width * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_) ||
 	    !vk_create_sampled_image(ctx_, f.width, H, VK_FORMAT_R8_UNORM, &y_) ||
 	    !vk_create_sampled_image(ctx_, W, (H + 1) / 2, VK_FORMAT_R8G8_UNORM, &uv_) ||
@@ -300,43 +327,38 @@ StillCapture::render(const CpuStereoFrame &f, const Rectification &rect, bool tu
 			}
 		}
 		if (!cancelled) {
-			int ready_polls = 0;
-			for (int i = 0; i < 2500; i++) { // the GPU runs it whether frames continue or not
-				// InFlight (recorded, about to be submitted) waits for submitted(); then the event.
-				GpuJobGate::State s;
-				{
-					std::lock_guard<std::mutex> lk(mutex_);
-					s = gate_.state();
+			// Submitted (the render thread submits right after taking it): wait on
+			// the job's own fence. The GPU runs it whether frames continue or not.
+			{
+				std::unique_lock<std::mutex> lk(mutex_);
+				cv_.wait_for(lk, std::chrono::milliseconds(500), [this] {
+					return gate_.state() == GpuJobGate::State::Submitted ||
+					       gate_.state() == GpuJobGate::State::Cancelled;
+				});
+				if (gate_.state() != GpuJobGate::State::Submitted) {
+					cancelled = gate_.state() == GpuJobGate::State::Cancelled || gate_.cancel();
+					gwhy = "the GPU job was not submitted";
 				}
-				// Back to Ready: its frame was not submitted; a later frame records it
-				// again. Only when none does within 1 s (or the app closes), the CPU.
-				if (s == GpuJobGate::State::Ready && (++ready_polls > 500 || quit_)) {
-					std::lock_guard<std::mutex> lk(mutex_);
-					if (gate_.cancel()) {
-						gwhy = "the frame carrying it was not submitted, and no later frame took it";
-						cancelled = true;
-						break;
-					}
-				}
-				if (s == GpuJobGate::State::Submitted && vkGetEventStatus(ctx_.device, done_event_) == VK_EVENT_SET) {
+			}
+			if (!cancelled) {
+				const VkResult w = vkWaitForFences(ctx_.device, 1, &fence_, VK_TRUE, 5000000000ULL);
+				if (w == VK_SUCCESS) {
 					std::lock_guard<std::mutex> lk(mutex_);
 					done = gate_.gpu_done();
-					break;
+				} else {
+					// Submitted but never finished (a GPU fault): its objects are still
+					// pending; leak them, and never use this command buffer again.
+					LOGW("still: the GPU work did not finish within 5 s (%d): its memory is not freed; the CPU "
+					     "rectifies this and every later still", (int)w);
+					gpu_broken_ = true;
+					staging_ = VkBufferMem();
+					readback_ = VkBufferMem();
+					y_ = uv_ = VkImageMem();
+					target_ = VK_NULL_HANDLE;
+					target_mem_ = VK_NULL_HANDLE;
+					target_view_ = VK_NULL_HANDLE;
+					gwhy = "the GPU work did not finish";
 				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(2));
-			}
-			if (!done && !cancelled) {
-				// Submitted but never finished (a GPU fault): its objects may still be in
-				// use; leak them rather than free them under the GPU.
-				LOGW("still: the GPU work did not finish within 5 s: its memory is not freed; the CPU rectifies it");
-				done_event_ = VK_NULL_HANDLE;
-				staging_ = VkBufferMem();
-				readback_ = VkBufferMem();
-				y_ = uv_ = VkImageMem();
-				target_ = VK_NULL_HANDLE;
-				target_mem_ = VK_NULL_HANDLE;
-				target_view_ = VK_NULL_HANDLE;
-				gwhy = "the GPU work did not finish";
 			}
 		}
 		if (done) {

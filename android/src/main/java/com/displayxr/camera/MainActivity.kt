@@ -90,6 +90,29 @@ class MainActivity : NativeActivity() {
             }, "dxrcam-publisher").apply { isDaemon = true }.start()
         }
 
+        // Is `name` taken in `dir`, pending rows included (review 2 #9): an earlier
+        // publish cut short leaves an IS_PENDING row the provider still counts, and a
+        // query that misses it lets the insert be renamed "... (1)", breaking "_sbs.mp4".
+        private fun nameTaken(
+            resolver: android.content.ContentResolver, collection: android.net.Uri, dir: String, name: String,
+        ): Boolean {
+            val sel = "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?"
+            val args = arrayOf(dir, name)
+            val cols = arrayOf(MediaStore.MediaColumns._ID)
+            val c = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val q = Bundle().apply {
+                    putString(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION, sel)
+                    putStringArray(android.content.ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
+                    putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+                }
+                resolver.query(collection, cols, q, null)
+            } else {
+                @Suppress("DEPRECATION")
+                resolver.query(MediaStore.setIncludePending(collection), cols, sel, args, null)
+            }
+            return c?.use { it.count > 0 } ?: false
+        }
+
         // "path\nname\nmime\nvideo\ndate_ms" from native. The file is complete and
         // finalised in app-private storage; it reaches the gallery only whole
         // (IS_PENDING until the copy is done), under a name not taken there (the
@@ -113,11 +136,7 @@ class MainActivity : NativeActivity() {
                 val dir = Environment.DIRECTORY_DCIM + "/DisplayXR/"
                 for (n in 0 until 1000) {
                     name = if (n == 0) name0 else nativeNameVariant(name0, n)
-                    val taken = resolver.query(
-                        collection, arrayOf(MediaStore.MediaColumns._ID),
-                        "${MediaStore.MediaColumns.RELATIVE_PATH}=? AND ${MediaStore.MediaColumns.DISPLAY_NAME}=?",
-                        arrayOf(dir, name), null,
-                    )?.use { it.count > 0 } ?: false
+                    val taken = nameTaken(resolver, collection, dir, name)
                     if (!taken) break
                 }
                 val values = ContentValues().apply {
@@ -160,6 +179,7 @@ class MainActivity : NativeActivity() {
     private external fun nativeTakePermissionRequest(): Boolean
     private external fun nativeTakeSettingsRequest(): Boolean
     private external fun nativeSetDeviceInfo(make: String, model: String, version: String)
+    private external fun nativeSetDebuggable(debuggable: Boolean)
     private external fun nativeTakeFeedback(): Int
     private external fun nativeTakeAudioPermissionRequest(): Boolean
     private external fun nativeSetAudioPermission(granted: Boolean, decided: Boolean)
@@ -425,6 +445,8 @@ class MainActivity : NativeActivity() {
         try {
             val version = packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
             nativeSetDeviceInfo(Build.MANUFACTURER ?: "", Build.MODEL ?: "", version)
+            // The capture debug trigger (tools/device_capture_check.sh) works in debuggable builds only.
+            nativeSetDebuggable((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0)
         } catch (_: Throwable) {}
         sound.load(MediaActionSound.SHUTTER_CLICK)
         sound.load(MediaActionSound.START_VIDEO_RECORDING)

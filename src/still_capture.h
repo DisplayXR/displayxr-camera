@@ -14,13 +14,15 @@
  *    refused or failed request, none within 2.5 s, another stream) or it
  *    cannot be rectified, the stream frame that was on screen at the shutter
  *    (dxr:PixelSource="stream", the reason logged) (still_logic.h);
- *  - rectification: on the GPU, recorded into a frame's command buffer (the
- *    queue is the runtime's too: only the render thread submits), its
- *    completion seen through a VkEvent, so it does not depend on later frames;
- *    a frame that was not submitted records it again (GpuJobGate). When no
- *    frame takes it within 1.5 s (the app left the foreground, the tear-down)
- *    or the GPU objects cannot be had, the same map runs on the CPU
- *    (thumbnail.h rectify_to_rgba): slower, same pixels.
+ *  - rectification: on the GPU, in this object's OWN command buffer with its
+ *    OWN fence, submitted by the render thread just before its frame (the
+ *    queue is the runtime's too: only the render thread submits). A recording
+ *    that fails submits nothing, so nothing is pending on the memory it frees
+ *    (review 2 #2); the worker waits on the fence, which nothing else resets,
+ *    before reading back and before freeing (spec-clean, review 2 #5), and it
+ *    does not depend on later frames. When no frame takes the job within 1.5 s
+ *    (the app left the foreground, the tear-down) or the GPU objects cannot be
+ *    had, the same map runs on the CPU (thumbnail.h rectify_to_rgba).
  *
  * Threads. shoot / record / submitted: the render thread. Everything else
  * (the runtime wait, the copies, the CPU fallback, JPEG, the file) runs on
@@ -63,13 +65,10 @@ public:
 	bool
 	shoot(const ShotContext &ctx);
 
-	//! Record this frame's share of the GPU work, if any (render thread, outside
-	//! a render pass, after the viewfinder's source was prepared).
+	//! Render thread, once per frame, where it may use the queue (inside the
+	//! frame, before its own submission): submit the still's GPU work, if any.
 	void
-	record(VkCommandBuffer cmd, uint32_t slot);
-	//! The frame recorded above was submitted (or not: it is recorded again later).
-	void
-	submitted(bool ok);
+	submit();
 
 private:
 	struct Rendered
@@ -108,8 +107,10 @@ private:
 
 	// GPU job (mutex_ for the gate and draw_; the objects are the worker's).
 	GpuJobGate gate_;
-	bool recorded_now_ = false; //!< render thread: record() recorded it into this frame
-	VkEvent done_event_ = VK_NULL_HANDLE;
+	VkCommandPool pool_ = VK_NULL_HANDLE;
+	VkCommandBuffer cmd_ = VK_NULL_HANDLE;
+	VkFence fence_ = VK_NULL_HANDLE;       //!< signalled when the still's submission completed
+	bool gpu_broken_ = false;              //!< a submission never completed: the CPU from now on
 	VkBufferMem staging_;
 	VkBufferMem readback_;
 	VkImageMem y_, uv_;

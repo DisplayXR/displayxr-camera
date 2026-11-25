@@ -79,8 +79,10 @@ private:
 class StillRequests
 {
 public:
+	//! @p generation: the stream generation of the frames that stream delivers,
+	//! stamped HERE, at the request (review 2 #4), not at the shutter.
 	void
-	requested(uint64_t id, uint64_t stream);
+	requested(uint64_t id, uint64_t stream, uint64_t generation = 0);
 	enum class OnReady
 	{
 		Acquire, //!< ours: acquire on stream(), then release once
@@ -115,9 +117,14 @@ public:
 	{
 		return id_;
 	}
+	uint64_t
+	generation() const
+	{
+		return gen_;
+	}
 
 private:
-	uint64_t id_ = 0, stream_ = 0;
+	uint64_t id_ = 0, stream_ = 0, gen_ = 0;
 	uint64_t cancelled_id_ = 0, cancelled_stream_ = 0;
 };
 

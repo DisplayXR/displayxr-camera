@@ -16,6 +16,7 @@
 #    (take it first: pad-lock.sh take capture-agent "<reason>"); it never takes or releases it;
 #  - it installs, starts, stops, grants and revokes ONLY com.displayxr.camera;
 #  - it changes no setting, no rotation, no refresh rate; it wakes the screen with a key event;
+#  - needs a DEBUGGABLE build (assembleDebug): the trigger file is ignored in release builds;
 #  - the shutter is pressed through the app's debug file trigger
 #    (files/capture_trigger: photo | video | pause | front | rear), the same path as a tap;
 #  - the test captures it published are removed from the gallery afterwards (KEEP=1 keeps them);
