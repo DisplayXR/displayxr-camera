@@ -12,8 +12,8 @@
 #
 #   ANDROID_SERIAL=327343950099 tools/device_review_check.sh [app.apk]
 #
-# NOT RUN YET (written with the Review stage, host-only); expect to adjust log
-# patterns on its first run.
+# First run on the tablet 2026-11-25: 18 PASS, 1 SKIP (the installed player had
+# no VIEW filter), after the pause-timing fix below.
 #
 # Rules it keeps (CLAUDE.md "Devices"):
 #  - it REFUSES to run unless the pad lock is held by "review-agent"
@@ -36,6 +36,7 @@ FILES=/sdcard/Android/data/$PKG/files
 DCIM=/sdcard/DCIM/DisplayXR
 OUT=${OUT:-$(mktemp -d "${TMPDIR:-/tmp}/dxrcam-review-check.XXXXXX")}
 CLIP_S=${CLIP_S:-4}
+mkdir -p "$OUT"
 NPASS=0 NFAIL=0 NSKIP=0
 
 say() { printf '%-5s %-46s %s\n' "$1" "$2" "${3:-}"; }
@@ -115,8 +116,11 @@ step "Review opens on the newest capture" open "review: open on .*_sbs.mp4" 10
 L=$(wait_log "$T" "review: clip [0-9]+x[0-9]+" 15) && pass "clip opens in the player" "${L##*review: }" || fail "clip opens in the player"
 sleep 2; dump review_clip_paused
 step "play" play "review: play" 5
-sleep 2; dump review_clip_playing
+# Pause well inside the short test clip (a dump takes seconds: at its end the
+# clip has stopped by itself and pause has nothing to do).
+sleep 1.5
 step "pause" pause "review: pause" 5
+dump review_clip_paused_midway
 step "scrub to the middle" "scrub 0.5" "review: scrub to " 5
 sleep 1; dump review_clip_scrubbed
 step "older capture (the still)" next "review: older: " 5
