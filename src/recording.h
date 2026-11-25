@@ -307,6 +307,44 @@ enum class MuxerNext
 MuxerNext
 muxer_after_start(bool start_ok, bool had_metadata_track, bool is_retry);
 
+/*!
+ * Sound captured before the clip's timeline starts (device run 2026-11-25): the
+ * timeline starts when the first frame reaches the render thread, one camera
+ * latency (~150 ms) after that frame was captured, and the microphone runs
+ * from the setup. Chunks read meanwhile are held (at most @p hold_ns, the
+ * newest) and, once the timeline starts, those captured at or after its start
+ * go in first: the clip's sound starts with its picture, not ~150 ms later.
+ */
+struct AudioChunk
+{
+	int64_t capture_ns = 0;     //!< the first sample's capture time
+	std::vector<int16_t> mono;
+};
+
+class AudioPreroll
+{
+public:
+	explicit AudioPreroll(int64_t hold_ns = 1000000000LL) : hold_(hold_ns) {}
+	void
+	push(AudioChunk c);
+	/*!
+	 * The chunks to encode now, in capture order, each with its media time; the
+	 * ones the timeline excludes (before its start, in a pause) are dropped.
+	 * Before the timeline starts: nothing (the newest @p hold_ns are kept).
+	 */
+	std::vector<std::pair<int64_t, AudioChunk>>
+	take(const RecordingTimeline &t);
+	size_t
+	held() const
+	{
+		return q_.size();
+	}
+
+private:
+	int64_t hold_;
+	std::deque<AudioChunk> q_;
+};
+
 //! A scene cut seen on a render frame waits for the next RECORDED frame (review #12).
 struct SceneCutLatch
 {

@@ -214,6 +214,32 @@ muxer_after_start(bool start_ok, bool had_metadata_track, bool is_retry)
 	return had_metadata_track && !is_retry ? MuxerNext::RetryWithoutMetadata : MuxerNext::Failed;
 }
 
+void
+AudioPreroll::push(AudioChunk c)
+{
+	q_.push_back(std::move(c));
+}
+
+std::vector<std::pair<int64_t, AudioChunk>>
+AudioPreroll::take(const RecordingTimeline &t)
+{
+	std::vector<std::pair<int64_t, AudioChunk>> out;
+	if (!t.started()) {
+		while (!q_.empty() && q_.back().capture_ns - q_.front().capture_ns > hold_) {
+			q_.pop_front();
+		}
+		return out;
+	}
+	for (AudioChunk &c : q_) {
+		int64_t media = 0;
+		if (t.media_ns(c.capture_ns, &media)) {
+			out.emplace_back(media, std::move(c));
+		}
+	}
+	q_.clear();
+	return out;
+}
+
 bool
 AudioClock::anchor(int64_t frame_pos, int64_t time_ns, int32_t rate)
 {

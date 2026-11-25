@@ -41,7 +41,9 @@ info() { say INFO "$1" "${2:-}"; }
 check() { if [ "$2" = 1 ]; then pass "$1" "${3:-}"; else fail "$1" "${3:-}"; fi; }
 
 ad() { adb "$@" 2>/dev/null | tr -d '\r'; }
-now_dev() { ad shell date +'%m-%d %H:%M:%S.000'; }
+# Quoted for the REMOTE shell: adb joins its arguments, and an unquoted format
+# with a space reaches `date` as two words (logcat -T then rejects '11-25').
+now_dev() { ad shell "date +'%m-%d %H:%M:%S.000'"; }
 applog() { adb logcat -d -T "$1" -s displayxr_camera:V 2>/dev/null | tr -d '\r'; }
 # wait_log <since> <regex> <seconds>: prints the first matching line, status 0 when found.
 wait_log() {
@@ -54,7 +56,10 @@ wait_log() {
 	return 1
 }
 trigger() { ad shell "echo $1 > $FILES/capture_trigger" >/dev/null; }
-wake() { ad shell input keyevent KEYCODE_WAKEUP >/dev/null; }
+# Wake the screen and dismiss a NON-secure keyguard (transient, no setting written):
+# a locked device withholds the camera (the runtime sees the session not visible).
+# The app keeps the screen on while it is in front.
+wake() { ad shell input keyevent KEYCODE_WAKEUP >/dev/null; ad shell wm dismiss-keyguard >/dev/null; }
 launch() { ad shell am start -n "$PKG/.MainActivity" --es facing "$1" >/dev/null; }
 
 echo "capture check -> $OUT"
@@ -85,6 +90,10 @@ ad shell pm grant "$PKG" android.permission.RECORD_AUDIO >/dev/null
 ad shell pm clear-permission-flags "$PKG" android.permission.RECORD_AUDIO user-fixed >/dev/null
 BEFORE=$(ad shell ls "$DCIM" | sort)
 wake
+sleep 1
+if ad shell dumpsys window | grep -q "isKeyguardShowing=true"; then
+	echo "REFUSING: the device is locked with a secure keyguard (nobody may unlock it)"; exit 99
+fi
 launch rear
 if L=$(wait_log "$T0" "camera: first frame" 40); then pass "rear camera streams" "${L##*: first frame }"; else fail "rear camera streams" "no first frame in 40 s"; fi
 wait_log "$T0" "capture: ready" 5 | sed 's/^/      /'
@@ -191,7 +200,8 @@ for f in $NEW; do
 			check "$f: dxrmedia-info: ours" "$([ $rc = 0 ] && echo 1 || echo 0)" "exit $rc"
 			check "$f: MPF pair (left + right)" "$(grep -q '\] .*right' "$p.info.txt" && echo 1 || echo 0)"
 			check "$f: dxr:Layout mpf-pair, Rectified true" "$(grep -qE 'Layout +mpf-pair' "$p.info.txt" && grep -qE 'Rectified +true' "$p.info.txt" && echo 1 || echo 0)"
-			check "$f: dxr:Convergence present" "$(grep -qE '^ +Convergence ' "$p.info.txt" && echo 1 || echo 0)" "$(grep -E '^ +(Convergence|EyeWidth|EyeHeight|PixelSource|SourceLossy|CameraName|Facing) ' "$p.info.txt" | awk '{print $1"="$2}' | tr '\n' ' ')"
+			if grep -qE '^ +Convergence ' "$p.info.txt"; then pass "$f: dxr:Convergence present"; else info "$f: dxr:Convergence absent" "the viewfinder had no estimate then (unknown = absent, FORMAT.md 0)"; fi
+			info "$f: XMP fields" "$(grep -E '^ +(Convergence|EyeWidth|EyeHeight|PixelSource|SourceLossy|CameraName|Facing) ' "$p.info.txt" | awk '{print $1"="$2}' | tr '\n' ' ')"
 			check "$f: calibration JSON present" "$(grep -qE '^ +Calibration +\{' "$p.info.txt" && echo 1 || echo 0)" "$(grep -o 'vertical_[a-z]*":[-0-9.e]*' "$p.info.txt" | tr '\n' ' ')"
 		fi
 		if command -v exiftool >/dev/null; then

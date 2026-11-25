@@ -446,6 +446,7 @@ VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, boo
 	ticks_since_present_ = 0;
 	cut_latch_ = SceneCutLatch();
 	codec_error_ = false;
+	av_start_ns_ = 0;
 	quit_ = false;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
@@ -501,6 +502,62 @@ VideoRecorder::setup()
 		}
 	}
 
+	// The microphone FIRST (device run 2026-11-25: opened last, it started ~150 ms after
+	// the clip's first frame was captured, and every clip began silent).
+	// Audio: AAC-LC 48 kHz stereo from the microphone (mono duplicated).
+	bool audio = false;
+	if (with_audio_) {
+		AAudioStreamBuilder *b = nullptr;
+		if (AAudio_createStreamBuilder(&b) == AAUDIO_OK) {
+			AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
+			AAudioStreamBuilder_setSampleRate(b, kAudioRate);
+			AAudioStreamBuilder_setChannelCount(b, 1);
+			AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+			AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_CAMCORDER);
+			AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
+			AAudioStream *s = nullptr;
+			if (AAudioStreamBuilder_openStream(b, &s) == AAUDIO_OK) {
+				if (AAudioStream_getSampleRate(s) == kAudioRate && AAudioStream_getChannelCount(s) == 1 &&
+				    AAudioStream_requestStart(s) == AAUDIO_OK) {
+					astream_ = s;
+				} else {
+					LOGW("video: the microphone offers %d Hz x %d: recording without sound",
+					     AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s));
+					AAudioStream_close(s);
+				}
+			} else {
+				LOGW("video: the microphone could not be opened: recording without sound");
+			}
+			AAudioStreamBuilder_delete(b);
+		}
+		if (astream_ != nullptr) {
+			av_start_ns_ = now_ns(); // no sound exists before this: the clip's first frame comes after it
+			aenc_ = AMediaCodec_createEncoderByType("audio/mp4a-latm");
+			AMediaFormat *af = AMediaFormat_new();
+			AMediaFormat_setString(af, AMEDIAFORMAT_KEY_MIME, "audio/mp4a-latm");
+			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_SAMPLE_RATE, kAudioRate);
+			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_CHANNEL_COUNT, 2);
+			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_BIT_RATE, 192000);
+			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_AAC_PROFILE, 2); // AAC-LC
+			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 16384);
+			if (aenc_ == nullptr ||
+			    AMediaCodec_configure(aenc_, af, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE) != AMEDIA_OK ||
+			    AMediaCodec_start(aenc_) != AMEDIA_OK) {
+				LOGW("video: no AAC encoder: recording without sound");
+				if (aenc_ != nullptr) {
+					AMediaCodec_delete(aenc_);
+					aenc_ = nullptr;
+				}
+				AAudioStream_close(astream_);
+				astream_ = nullptr;
+			} else {
+				audio = true;
+			}
+			AMediaFormat_delete(af);
+		}
+	} else {
+		LOGW("video: RECORD_AUDIO not granted: recording without sound");
+	}
 	// Layout: full resolution, 4:2:0 alignment (2); an encoder that refuses it gets
 	// a 16-aligned crop (never a one-axis resample, review #8).
 	media_status_t ms = AMEDIA_OK;
@@ -567,59 +624,6 @@ VideoRecorder::setup()
 		return;
 	}
 
-	// Audio: AAC-LC 48 kHz stereo from the microphone (mono duplicated).
-	bool audio = false;
-	if (with_audio_) {
-		AAudioStreamBuilder *b = nullptr;
-		if (AAudio_createStreamBuilder(&b) == AAUDIO_OK) {
-			AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
-			AAudioStreamBuilder_setSampleRate(b, kAudioRate);
-			AAudioStreamBuilder_setChannelCount(b, 1);
-			AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-			AAudioStreamBuilder_setInputPreset(b, AAUDIO_INPUT_PRESET_CAMCORDER);
-			AAudioStreamBuilder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
-			AAudioStream *s = nullptr;
-			if (AAudioStreamBuilder_openStream(b, &s) == AAUDIO_OK) {
-				if (AAudioStream_getSampleRate(s) == kAudioRate && AAudioStream_getChannelCount(s) == 1 &&
-				    AAudioStream_requestStart(s) == AAUDIO_OK) {
-					astream_ = s;
-				} else {
-					LOGW("video: the microphone offers %d Hz x %d: recording without sound",
-					     AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s));
-					AAudioStream_close(s);
-				}
-			} else {
-				LOGW("video: the microphone could not be opened: recording without sound");
-			}
-			AAudioStreamBuilder_delete(b);
-		}
-		if (astream_ != nullptr) {
-			aenc_ = AMediaCodec_createEncoderByType("audio/mp4a-latm");
-			AMediaFormat *af = AMediaFormat_new();
-			AMediaFormat_setString(af, AMEDIAFORMAT_KEY_MIME, "audio/mp4a-latm");
-			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_SAMPLE_RATE, kAudioRate);
-			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_CHANNEL_COUNT, 2);
-			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_BIT_RATE, 192000);
-			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_AAC_PROFILE, 2); // AAC-LC
-			AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 16384);
-			if (aenc_ == nullptr ||
-			    AMediaCodec_configure(aenc_, af, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE) != AMEDIA_OK ||
-			    AMediaCodec_start(aenc_) != AMEDIA_OK) {
-				LOGW("video: no AAC encoder: recording without sound");
-				if (aenc_ != nullptr) {
-					AMediaCodec_delete(aenc_);
-					aenc_ = nullptr;
-				}
-				AAudioStream_close(astream_);
-				astream_ = nullptr;
-			} else {
-				audio = true;
-			}
-			AMediaFormat_delete(af);
-		}
-	} else {
-		LOGW("video: RECORD_AUDIO not granted: recording without sound");
-	}
 	{
 		std::unique_lock<std::mutex> slk(sm_mutex_);
 		const bool cancelled = sm_.cancelled();
@@ -769,6 +773,10 @@ VideoRecorder::frame(VkCommandBuffer cmd,
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
 		if (first_frame_) {
+			if (cap < av_start_ns_.load()) {
+				last_frame_index_ = pair->time.frame_index;
+				return; // captured before the microphone started: the clip starts with sound
+			}
 			timeline_.start(cap); // the clip (and its timer) starts at its first recorded frame
 			first_frame_ = false;
 		}
@@ -1094,6 +1102,9 @@ VideoRecorder::audio_loop()
 		}
 	};
 	int64_t last_pts_us = -1;
+	AudioPreroll preroll;
+	std::vector<int16_t> stereo;
+	uint64_t dropped_chunks = 0;
 	for (;;) {
 		bool stop;
 		{
@@ -1119,41 +1130,57 @@ VideoRecorder::audio_loop()
 				if (AAudioStream_getTimestamp(astream_, CLOCK_MONOTONIC, &pos, &t) == AAUDIO_OK) {
 					clock.anchor(pos, t, kAudioRate);
 				} else {
-					clock.anchor(frames_read + n, now_ns(), kAudioRate); // the end of this chunk is now
+					clock.anchor(AAudioStream_getFramesRead(astream_), now_ns(), kAudioRate); // the end of this chunk is now
 				}
 			}
-			if (n > 0 || stop) {
-				const int64_t pts_ns = clock.anchored() ? clock.time_of(frames_read) : now_ns();
+			if (n > 0) {
+				AudioChunk c;
+				// The chunk's first frame, in the stream's own frame count (the same as
+				// getTimestamp's): an overrun before the first read cannot shift it.
+				const int64_t first = AAudioStream_getFramesRead(astream_) - n;
+				c.capture_ns = clock.anchored() ? clock.time_of(first >= 0 ? first : frames_read) : now_ns();
+				c.mono.assign(buf.begin(), buf.begin() + n);
 				frames_read += n;
-				int64_t media = 0;
-				bool keep;
-				{
-					std::lock_guard<std::mutex> lk(mutex_);
-					keep = n > 0 && timeline_.media_ns(pts_ns, &media) && media / 1000 > last_pts_us;
+				preroll.push(std::move(c));
+			}
+			// Held until the timeline starts, then everything captured from its start on
+			// (device run: the sound used to begin ~150 ms after the picture).
+			std::vector<std::pair<int64_t, AudioChunk>> ready;
+			{
+				std::lock_guard<std::mutex> lk(mutex_);
+				ready = preroll.take(timeline_);
+			}
+			for (auto &r : ready) {
+				const int64_t pts_us = r.first / 1000;
+				if (pts_us <= last_pts_us) {
+					continue; // never backwards
 				}
-				if (keep || stop) {
-					const ssize_t in = AMediaCodec_dequeueInputBuffer(aenc_, 20000);
-					if (in >= 0) {
-						size_t cap = 0;
-						uint8_t *dst = AMediaCodec_getInputBuffer(aenc_, (size_t)in, &cap);
-						size_t bytes = 0;
-						if (keep && dst != nullptr) {
-							const size_t frames = std::min((size_t)n, cap / 4);
-							mono_to_stereo(buf.data(), frames, buf.data());
-							std::memcpy(dst, buf.data(), frames * 4);
-							bytes = frames * 4;
-							last_pts_us = media / 1000;
-						}
-						AMediaCodec_queueInputBuffer(aenc_, (size_t)in, 0, bytes, keep ? media / 1000 : last_pts_us + 1,
-						                             stop ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0);
-						if (stop) {
-							eos_sent = true;
-						}
-						if (keep) {
-							std::lock_guard<std::mutex> lk(mutex_);
-							audio_frames_ += (uint64_t)n;
-						}
-					}
+				const ssize_t in = AMediaCodec_dequeueInputBuffer(aenc_, 20000);
+				if (in < 0) {
+					dropped_chunks++;
+					continue;
+				}
+				size_t cap = 0;
+				uint8_t *dst = AMediaCodec_getInputBuffer(aenc_, (size_t)in, &cap);
+				size_t bytes = 0;
+				if (dst != nullptr) {
+					const size_t frames = std::min(r.second.mono.size(), cap / 4);
+					stereo.resize(2 * frames);
+					mono_to_stereo(r.second.mono.data(), frames, stereo.data());
+					std::memcpy(dst, stereo.data(), frames * 4);
+					bytes = frames * 4;
+				}
+				AMediaCodec_queueInputBuffer(aenc_, (size_t)in, 0, bytes, pts_us, 0);
+				last_pts_us = pts_us;
+				std::lock_guard<std::mutex> lk(mutex_);
+				audio_frames_ += (uint64_t)r.second.mono.size();
+			}
+			if (stop) {
+				const ssize_t in = AMediaCodec_dequeueInputBuffer(aenc_, 20000);
+				if (in >= 0) {
+					AMediaCodec_queueInputBuffer(aenc_, (size_t)in, 0, 0, last_pts_us + 1,
+					                             AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM);
+					eos_sent = true;
 				}
 			}
 		}

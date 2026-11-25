@@ -29,6 +29,12 @@ namespace dxrcam {
 
 namespace {
 
+// The runtime's full-resolution still can take a while: on the tablet's rear pair a
+// 4096x3072 still is two per-lens JPEGs decoded to NV12 (measured 2.1-2.3 s before it
+// is ready, 2026-11-25). The shutter's sound and tap fire at the press; this only
+// bounds how long the worker waits before falling back to the stream frame.
+constexpr int64_t kStillWaitNs = 6000000000LL;
+
 int64_t
 now_ns()
 {
@@ -432,13 +438,13 @@ StillCapture::take(const ShotContext &ctx)
 		return;
 	}
 
-	// 1. The full-resolution still (2.5 s at most).
+	// 1. The full-resolution still (6 s at most).
 	StillResult still;
 	std::string why;
 	const uint64_t ticket = camera_->request_still(&why);
 	bool got = false;
 	if (ticket != 0) {
-		const int64_t deadline = now_ns() + 2500000000LL;
+		const int64_t deadline = now_ns() + kStillWaitNs;
 		while (now_ns() < deadline) {
 			if (camera_->take_still(ticket, &still)) {
 				got = true;
@@ -448,7 +454,7 @@ StillCapture::take(const ShotContext &ctx)
 		}
 		if (!got) {
 			camera_->cancel_still(ticket);
-			why = "no still within 2.5 s";
+			why = "no still within 6 s";
 		} else if (!still.ok) {
 			why = still.error;
 		}

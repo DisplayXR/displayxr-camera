@@ -213,9 +213,45 @@ test_review2()
 	CHECK(muxer_after_start(false, false, false) == MuxerNext::Failed);
 }
 
+static void
+test_preroll()
+{
+	std::printf("device run: sound captured before the timeline starts goes in (no ~150 ms silent lead)\n");
+	AudioPreroll p(1000 * MS);
+	RecordingTimeline t;
+	// The microphone runs from the setup; chunks of 20 ms from t = 0.
+	for (int i = 0; i < 100; i++) {
+		AudioChunk c;
+		c.capture_ns = i * 20 * MS;
+		c.mono.assign(960, (int16_t)i);
+		p.push(std::move(c));
+		CHECK(p.take(t).empty()); // not started: nothing yet ...
+	}
+	CHECK(p.held() <= 51); // ... and at most 1 s held
+	// The first frame was captured at 1.85 s, rendered (timeline start) ~150 ms later.
+	t.start(1850 * MS);
+	const auto out = p.take(t);
+	CHECK(!out.empty() && p.held() == 0);
+	CHECK(out.front().second.capture_ns == 1860 * MS); // the first chunk at or after the start
+	CHECK(out.front().first == 1860 * MS);
+	CHECK(out.back().second.capture_ns == 1980 * MS);
+	bool mono = true;
+	for (size_t i = 1; i < out.size(); i++) {
+		mono = mono && out[i].first > out[i - 1].first;
+	}
+	CHECK(mono);
+	// Paused: what is captured during the pause is dropped.
+	t.pause(2100 * MS);
+	AudioChunk c;
+	c.capture_ns = 2120 * MS;
+	p.push(c);
+	CHECK(p.take(t).empty() && p.held() == 0);
+}
+
 int
 main()
 {
+	test_preroll();
 	test_review2();
 	test_review();
 	test_timeline();

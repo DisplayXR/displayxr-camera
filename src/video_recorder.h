@@ -201,6 +201,7 @@ private:
 	std::mutex sm_mutex_;                   //!< sm_, and who spawns the finish thread
 	RecorderStateMachine sm_;
 	std::atomic<bool> codec_error_{false};
+	std::atomic<int64_t> av_start_ns_{0}; //!< the microphone's start: the clip's first frame is captured after it
 
 	// The clip (fixed at start; render thread reads them once Recording).
 	ShotContext ctx0_;               //!< its frame is released after the setup (no pool entry pinned)

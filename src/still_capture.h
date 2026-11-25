@@ -11,7 +11,7 @@
  * A shutter that was pressed gives a correct file or a reported failure,
  * never a file from an unwritten buffer (review #1):
  *  - pixels: the full-resolution still; when there is none (a v7 runtime, a
- *    refused or failed request, none within 2.5 s, another stream) or it
+ *    refused or failed request, none within 6 s, another stream) or it
  *    cannot be rectified, the stream frame that was on screen at the shutter
  *    (dxr:PixelSource="stream", the reason logged) (still_logic.h);
  *  - rectification: on the GPU, in this object's OWN command buffer with its
