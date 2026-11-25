@@ -71,6 +71,8 @@ const std::vector<std::vector<Element>> &icon_sources()
 		 {Element::CircleEl, nullptr, 6.7f, 17.3f, 0, 0, 1.7f, 0, true},
 		 {Element::CircleEl, nullptr, 4.5f, 12.0f, 0, 0, 1.7f, 0, true},
 		 {Element::CircleEl, nullptr, 6.7f, 6.7f, 0, 0, 1.7f, 0, true}},
+		// Forward chevron (Review: the older capture) — the Back chevron mirrored
+		{{Element::Path, "M9 5l7 7-7 7", 0, 0, 0, 0, 0, 2.2f, false}},
 	};
 	return src;
 }

@@ -174,7 +174,7 @@ private:
 // ─── Icons (vector strokes from the mock-ups' SVG, rasterized to the atlas) ─
 
 enum class Icon {
-	Sliders, Flip, Close, Warning, Lock, Pause, Play, Back, Trash, Player, Upload, Missing, Count
+	Sliders, Flip, Close, Warning, Lock, Pause, Play, Back, Trash, Player, Upload, Missing, Forward, Count
 };
 
 class Icons {
@@ -222,6 +222,7 @@ public:
 	float ox = 0, oy = 0;        // dp offset added to every position
 	bool atlas_full = false;
 	bool dry = false;            // measure only: draws and registers nothing
+	bool controls_off = false;   // draw, but register no control (a modal card is up); absorbs still count
 	int owner = 0;               // owner tag of the text drawn next (TextRunRec)
 	bool in_scroll = false;      // hits registered now are inside a scroll view
 	static float text_gamma_light, text_gamma_dark;

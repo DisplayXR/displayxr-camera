@@ -488,7 +488,10 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		p.rect[1] = src.uv_offset[1];
 		p.rect[2] = src.uv_scale[0];
 		p.rect[3] = src.uv_scale[1];
-		p.flags[0] = pair->kind == PixelKind::Rgba ? 1 : (pair->kind == PixelKind::Nv12Raw ? 2 : 0);
+		p.flags[0] = pair->kind == PixelKind::Rgba        ? 1
+		             : pair->kind == PixelKind::Nv12Raw   ? 2
+		             : pair->kind == PixelKind::Nv12Video ? 3
+		                                                  : 0;
 		p.flags[1] = srgb_ ? 1 : 0;
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eye_pipe_);
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, eye_pl_, 0, 1, &eye_sets_[slot][es.source_half],

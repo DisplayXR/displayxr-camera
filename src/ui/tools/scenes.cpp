@@ -198,6 +198,57 @@ std::vector<Scene> scenes()
 		s.review.info = "R\xC3\xBC" "ckw\xC3\xA4rtige Kamera \xC2\xB7 4096 \xC3\x97 3072 pro Auge \xC2\xB7 Tiefenkarte";
 		v.push_back({"ReviewLongStrings", "", "Review", s});
 	}
+	// ── Review as the app's first stage draws it (no blur slider: no depth map
+	// yet; "Post to Gallery" coming soon), and its states ──
+	auto app_review = [] {
+		State s;
+		s.screen = Screen::Review;
+		s.review.has_depth_map = false;
+		s.review.post_available = false;
+		s.review.has_prev = true;
+		s.review.has_next = true;
+		s.review.hint_visible = false;
+		return s;
+	};
+	{
+		State s = app_review();
+		v.push_back({"ReviewStill", "", "Review", s});
+	}
+	{
+		State s = app_review();
+		s.review.is_video = true;
+		s.review.playing = true;
+		s.review.position = 0.33f;
+		s.review.duration_s = 12;
+		s.review.info = "Rear camera \xC2\xB7 1920 \xC3\x97 1080 per eye";
+		v.push_back({"ReviewClip", "", "Review", s});
+	}
+	{
+		State s = app_review();
+		s.review.confirm_delete = true;
+		v.push_back({"ReviewDelete", "", "Review", s});
+	}
+	{
+		State s = app_review();
+		s.review.has_prev = false;
+		s.review.can_open_in_player = false;
+		s.review.notice = "Posting to the DisplayXR Gallery is coming soon.";
+		s.review.depth_plane_has_distance = false;
+		s.review.depth_plane = 0.7f;
+		v.push_back({"ReviewNotice", "", "Review", s});
+	}
+	{
+		State s = app_review();
+		s.review.has_next = false;
+		s.review.loading = true;
+		s.review.info.clear();
+		v.push_back({"ReviewLoading", "", "Review", s});
+	}
+	{
+		State s = app_review();
+		s.review.error = "This capture cannot be opened.";
+		v.push_back({"ReviewError", "", "Review", s});
+	}
 	return v;
 }
 

@@ -89,7 +89,9 @@ Intents (`IntentKind`): `Shutter`, `PhotoWhileRecording`, `PauseResume`,
 `SetDepthPlaneMode`, `SetExposure`, `SetGrid`, `SetKeepOriginals`,
 `SetDepthGuide`, `TapPicture`, `DoubleTapPicture`, `OpenReview`, `Back`,
 `Toggle2D`, `Delete`, `OpenInPlayer`, `PostToGallery`, `SetBlur`,
-`SetReviewDepthPlane`, `Scrub`, `WarningAction`, `CameraCardAction`.
+`SetReviewDepthPlane`, `Scrub`, `WarningAction`, `CameraCardAction`, and for
+the app's Review stage `ReviewPrev` / `ReviewNext` (value 1 = a swipe),
+`PlayPause`, `ConfirmDelete`, `CancelDelete`.
 Slider intents carry `phase` (`Begin`/`Change`/`End`/`Cancel`): preview on
 `Change`, commit on `End`; on `Cancel` (the system cancelled the touch, or the
 host called `reset_input()`) restore the intent's `value`, which is the value
@@ -269,6 +271,22 @@ own **fallback mark**: an x-height dotted circle (eight dots, the
 typographic placeholder of U+25CC), 0.6 em wide, in the text's colour. It is
 rasterized by camui like an icon, so it never depends on system fonts, and
 it reads as "a character we cannot show" rather than a box or a "?".
+
+## Review stage additions
+
+`ReviewState` gained fields whose defaults draw the approved mock-up unchanged
+(asserted: the mock-up sheet is pixel-identical, and the Review rects still
+match Chrome): `depth_plane_has_distance` (false: the value reads "As shot" /
+"Adjusted"), `playing` (clips: a 48 dp play / pause button before the
+scrubber), `can_open_in_player` (false hides the button; Post takes its room),
+`post_available` (false: Post drawn at 45 % and still tappable, the host says
+why), `has_prev` / `has_next` (48 dp scrim arrows at the picture's edges, and
+horizontal swipes of at least 64 dp on the picture: right to left = older),
+`confirm_delete` (a modal panel-style card, Cancel outlined + Delete white;
+while it is up the only controls are its two buttons), `notice` (a pill above
+the bottom bar), `loading` ("Loading…" pill), `error` (a card, no action).
+Scenes `ReviewStill`, `ReviewClip`, `ReviewDelete`, `ReviewNotice`,
+`ReviewLoading`, `ReviewError` render them and join the layout grid test.
 
 ## Motion (docs/UI.md: 120–180 ms, ease-out)
 

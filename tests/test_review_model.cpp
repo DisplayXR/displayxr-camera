@@ -1,0 +1,404 @@
+// Copyright 2026, The DisplayXR Project and its contributors
+// SPDX-License-Identifier: Apache-2.0
+// The Review screen's logic: state machine, intents, slider mapping,
+// convergence sign, clip timeline and clock, formatting.
+#include "check.h"
+
+#include "review_model.h"
+#include "view_math.h"
+
+#include <cmath>
+
+using namespace dxrcam;
+using camui::Intent;
+using camui::IntentKind;
+using camui::Phase;
+
+static Intent
+in(IntentKind k, float v = 0, Phase ph = Phase::None)
+{
+	Intent i{};
+	i.kind = k;
+	i.value = v;
+	i.phase = ph;
+	return i;
+}
+
+static ReviewMedia
+still_media(float conv = 0.05f)
+{
+	ReviewMedia m;
+	m.eye_w = 4096;
+	m.eye_h = 3072;
+	m.has_convergence = true;
+	m.as_shot = conv;
+	m.has_scale = true;
+	m.focal_frac = 0.8f;
+	m.baseline_mm = 50.0f;
+	m.camera_label = "Rear camera";
+	return m;
+}
+
+// Three captures: c (newest, a published still), b (a clip being published), a (oldest, queued).
+static void
+three(CaptureList &l, uint64_t *a, uint64_t *b, uint64_t *c)
+{
+	*a = l.add("/p/a.jpg", "a.jpg", false, 1000);
+	*b = l.add("/p/b_sbs.mp4", "b_sbs.mp4", true, 2000);
+	*c = l.add("/p/c.jpg", "c.jpg", false, 3000);
+	l.publish_started("/p/c.jpg");
+	l.published("/p/c.jpg", "c.jpg", "content://media/c", true);
+	l.publish_started("/p/b_sbs.mp4");
+}
+
+static void
+test_open_and_step()
+{
+	uint64_t a, b, c;
+	CaptureList l;
+	three(l, &a, &b, &c);
+	ReviewModel m;
+	auto list = l.newest_first();
+	ReviewCommands k = m.open(list, 10.0);
+	CHECK(m.is_open() && k.load == c && m.current() == c && m.load_state() == ReviewLoad::Loading);
+	auto ui = m.ui_state(list, 0, 0);
+	CHECK(ui.loading && !ui.has_prev && ui.has_next);
+	m.loaded(c, true, still_media(), "");
+	CHECK(m.load_state() == ReviewLoad::Ready);
+	// Older (swipe left / right arrow), then past the end: nothing.
+	k = m.on_intents({in(IntentKind::ReviewNext, 1)}, list, 11);
+	CHECK(k.load == b && k.unload && m.current() == b);
+	ui = m.ui_state(list, 0, 0);
+	CHECK(ui.has_prev && ui.has_next && ui.is_video);
+	k = m.step(1, list);
+	CHECK(k.load == a);
+	k = m.step(1, list);
+	CHECK(k.load == 0 && m.current() == a);
+	ui = m.ui_state(list, 0, 0);
+	CHECK(ui.has_prev && !ui.has_next);
+	k = m.on_intents({in(IntentKind::ReviewPrev)}, list, 12);
+	CHECK(k.load == b);
+	// A late loader answer for a capture already left is ignored.
+	m.loaded(a, true, still_media(0.2f), "");
+	CHECK(m.load_state() == ReviewLoad::Loading && m.current() == b);
+	// Back: close, the loaded capture unloaded.
+	k = m.on_intents({in(IntentKind::Back)}, list, 13);
+	CHECK(k.close && k.unload && !m.is_open());
+}
+
+static void
+test_waiting_for_the_capture()
+{
+	CaptureList l;
+	ReviewModel m;
+	ReviewCommands k = m.open(l.newest_first(), 1.0);
+	CHECK(m.is_open() && k.load == 0 && m.load_state() == ReviewLoad::Waiting);
+	CHECK(m.ui_state(l.newest_first(), 0, 0).loading);
+	k = m.tick(l.newest_first(), 2.0);
+	CHECK(k.load == 0 && !k.close);
+	const uint64_t id = l.add("/p/x.jpg", "x.jpg", false, 5);
+	k = m.tick(l.newest_first(), 3.0);
+	CHECK(k.load == id && m.current() == id);
+	// Nothing arrives in time: back to the viewfinder.
+	ReviewModel m2;
+	CaptureList empty;
+	m2.open(empty.newest_first(), 0.0);
+	k = m2.tick(empty.newest_first(), ReviewModel::kWaitSeconds + 0.5);
+	CHECK(k.close && !m2.is_open());
+}
+
+static void
+test_delete_flow()
+{
+	uint64_t a, b, c;
+	CaptureList l;
+	three(l, &a, &b, &c);
+	ReviewModel m;
+	auto list = l.newest_first();
+	m.open(list, 0);
+	m.loaded(c, true, still_media(), "");
+	// Delete asks first; the card is modal.
+	ReviewCommands k = m.on_intents({in(IntentKind::Delete)}, list, 1);
+	CHECK(k.delete_id == 0 && m.ui_state(list, 0, 0).confirm_delete);
+	k = m.on_intents({in(IntentKind::ReviewNext), in(IntentKind::Toggle2D, 1)}, list, 1);
+	CHECK(k.load == 0 && !m.show_2d()); // ignored under the card
+	k = m.on_intents({in(IntentKind::CancelDelete)}, list, 1);
+	CHECK(k.delete_id == 0 && !m.ui_state(list, 0, 0).confirm_delete);
+	// Back under the card cancels it (does not leave the screen).
+	m.on_intents({in(IntentKind::Delete)}, list, 1);
+	k = m.on_intents({in(IntentKind::Back)}, list, 1);
+	CHECK(!k.close && m.is_open() && !m.ui_state(list, 0, 0).confirm_delete);
+	// Confirm: delete c (the newest), show the next older, the rail thumbnail follows.
+	m.on_intents({in(IntentKind::Delete)}, list, 2);
+	k = m.on_intents({in(IntentKind::ConfirmDelete)}, list, 2);
+	CHECK(k.delete_id == c && k.load == b && k.unload && k.thumbnail_from == b);
+	l.remove(c);
+	list = l.newest_first();
+	CHECK(m.current() == b);
+	// Delete an older one: no thumbnail change.
+	m.step(1, list); // a
+	m.loaded(a, true, still_media(), "");
+	m.on_intents({in(IntentKind::Delete)}, list, 3);
+	k = m.on_intents({in(IntentKind::ConfirmDelete)}, list, 3);
+	CHECK(k.delete_id == a && k.load == b && k.thumbnail_from == 0);
+	l.remove(a);
+	list = l.newest_first();
+	// The last one: close, and the thumbnail is cleared.
+	m.on_intents({in(IntentKind::Delete)}, list, 4);
+	k = m.on_intents({in(IntentKind::ConfirmDelete)}, list, 4);
+	CHECK(k.delete_id == b && k.close && k.thumbnail_from == UINT64_MAX && !m.is_open());
+}
+
+static void
+test_player_and_gallery()
+{
+	uint64_t a, b, c;
+	CaptureList l;
+	three(l, &a, &b, &c);
+	auto list = l.newest_first();
+	ReviewModel m;
+	m.open(list, 0);
+	m.loaded(c, true, still_media(), "");
+	// No player installed: the button is hidden; a tap (debug) explains.
+	auto ui = m.ui_state(list, 0, 0);
+	CHECK(!ui.can_open_in_player);
+	ReviewCommands k = m.on_intents({in(IntentKind::OpenInPlayer)}, list, 1);
+	CHECK(!k.open_player && m.ui_state(list, 0, 0).notice == ReviewModel::kNoPlayer);
+	m.set_player_available(true, true);
+	CHECK(m.ui_state(list, 0, 0).can_open_in_player);
+	k = m.on_intents({in(IntentKind::OpenInPlayer)}, list, 5);
+	CHECK(k.open_player && k.player_uri == "content://media/c" && k.player_mime == "image/jpeg");
+	// The clip is still being published: no URI yet.
+	m.step(1, list);
+	k = m.on_intents({in(IntentKind::OpenInPlayer)}, list, 6);
+	CHECK(!k.open_player && m.ui_state(list, 0, 0).notice == ReviewModel::kNotPublished);
+	// Post to Gallery: coming soon (the button is drawn, dimmed), never an upload.
+	ui = m.ui_state(list, 0, 0);
+	CHECK(!ui.post_available);
+	k = m.on_intents({in(IntentKind::PostToGallery)}, list, 7);
+	CHECK(m.ui_state(list, 0, 0).notice == ReviewModel::kComingSoon);
+	m.tick(list, 7 + ReviewModel::kNoticeSeconds + 0.1);
+	CHECK(m.ui_state(list, 0, 0).notice.empty());
+	// No blur slider in this stage.
+	CHECK(!m.ui_state(list, 0, 0).has_depth_map);
+}
+
+static void
+test_depth_plane()
+{
+	// Mapping: round trip, the as-shot mark, a range that always contains it.
+	for (float as : {-0.04f, 0.0f, 0.05f, 0.29f, 0.4f}) {
+		for (float t = 0; t <= 1.0001f; t += 0.125f) {
+			CHECK_NEAR(plane_to_slider(slider_to_plane(t, as), as), t, 1e-5);
+		}
+		const float ta = plane_to_slider(as, as);
+		CHECK(ta > 0.0f && ta < 1.0f);
+		CHECK_NEAR(slider_to_plane(ta, as), as, 1e-6);
+	}
+	// Distance: Z = f B / d (eye widths cancel); 0.8 x 50 mm / 0.02 = 2 m.
+	CHECK_NEAR(plane_distance_m(0.02f, 0.8f, 50.0f), 2.0, 1e-5);
+	CHECK(std::isinf(plane_distance_m(0.0f, 0.8f, 50.0f)));
+	CHECK(std::isinf(plane_distance_m(-0.01f, 0.8f, 50.0f)));
+	CHECK(plane_distance_m(0.02f, 0.0f, 50.0f) == 0.0f);
+
+	CaptureList l;
+	const uint64_t s = l.add("/p/s.jpg", "s.jpg", false, 1);
+	const uint64_t t2 = l.add("/p/t.jpg", "t.jpg", false, 2);
+	auto list = l.newest_first();
+	ReviewModel m;
+	m.open(list, 0);
+	m.loaded(t2, true, still_media(0.05f), "");
+	CHECK_NEAR(m.display_convergence(0, false), 0.05, 1e-6); // as shot
+	auto ui = m.ui_state(list, 0, 0);
+	CHECK_NEAR(ui.depth_plane, ui.depth_plane_as_shot, 1e-6);
+	CHECK_NEAR(ui.depth_plane_m, 0.8 * 50.0 / 1000.0 / 0.05, 1e-4);
+	CHECK(ui.depth_plane_has_distance);
+	// Drag to 0.10: the screen shows 0.10, the file is untouched (view only).
+	const float t10 = plane_to_slider(0.10f, 0.05f);
+	m.on_intents({in(IntentKind::SetReviewDepthPlane, t10, Phase::Begin)}, list, 1);
+	m.on_intents({in(IntentKind::SetReviewDepthPlane, t10, Phase::End)}, list, 1);
+	CHECK_NEAR(m.display_convergence(0, false), 0.10, 1e-5);
+	CHECK_NEAR(m.plane_offset(), 0.05, 1e-5);
+	// Cancel restores the value from before the drag.
+	m.on_intents({in(IntentKind::SetReviewDepthPlane, 0.0f, Phase::Begin)}, list, 2);
+	CHECK_NEAR(m.display_convergence(0, false), slider_to_plane(0.0f, 0.05f), 1e-5);
+	m.on_intents({in(IntentKind::SetReviewDepthPlane, 0.0f, Phase::Cancel)}, list, 2);
+	CHECK_NEAR(m.display_convergence(0, false), 0.10, 1e-5);
+	// Kept per capture: away and back.
+	m.step(1, list);
+	m.loaded(s, true, still_media(0.02f), "");
+	CHECK_NEAR(m.display_convergence(0, false), 0.02, 1e-6);
+	m.step(-1, list);
+	m.loaded(t2, true, still_media(0.05f), "");
+	CHECK_NEAR(m.display_convergence(0, false), 0.10, 1e-5);
+	// 2D shows no shift at all.
+	m.on_intents({in(IntentKind::Toggle2D, 1)}, list, 3);
+	CHECK(m.show_2d() && m.display_convergence(0, false) == 0.0f);
+	// A file without scale: no distance shown.
+	ReviewMedia ns = still_media(0.05f);
+	ns.has_scale = false;
+	m.step(1, list);
+	m.loaded(s, true, ns, "");
+	ui = m.ui_state(list, 0, 0);
+	CHECK(!ui.depth_plane_has_distance && ui.depth_plane_m == 0.0f);
+}
+
+// The file's convergence c, shown by view_math, puts a scene point of
+// disparity d = c (FORMAT.md sign: x_left - x_right) on the glass: the same
+// tile x in both eyes. No sign conversion between the file and the preview.
+static void
+test_convergence_sign()
+{
+	for (bool fit : {false, true}) {
+		ViewParams p;
+		p.eye_w = 1000;
+		p.eye_h = 750;
+		p.canvas_aspect = 16.0f / 10.0f;
+		p.fit = fit;
+		p.convergence = 0.04f;
+		const ViewMapping vm = compute_view_mapping(p);
+		const float uL = 0.6f, uR = uL - 0.04f; // d = uL - uR = c
+		// rotation 0: s = a0 x + a2 (both eyes); solve for the tile x of each.
+		const float xL = (uL - vm.eye[0].a[2]) / vm.eye[0].a[0];
+		const float xR = (uR - vm.eye[1].a[2]) / vm.eye[1].a[0];
+		CHECK_NEAR(xL, xR, 1e-5);
+		CHECK(vm.eye[0].source_half == 0 && vm.eye[1].source_half == 1);
+		// A farther point (smaller d) appears behind: the left eye sees it further left.
+		const float uR2 = uL - 0.01f;
+		const float xR2 = (uR2 - vm.eye[1].a[2]) / vm.eye[1].a[0];
+		CHECK(xL < xR2);
+	}
+	// Fit (Review): the whole picture shows, letterboxed: visible fractions >= 1.
+	ViewParams p;
+	p.eye_w = 4096;
+	p.eye_h = 3072;
+	p.canvas_aspect = 16.0f / 10.0f;
+	p.fit = true;
+	const ViewMapping vm = compute_view_mapping(p);
+	CHECK(vm.visible_u >= 1.0f - 1e-6f && vm.visible_v >= 1.0f - 1e-6f);
+	CHECK_NEAR(vm.visible_u, (16.0 / 10.0) / (4096.0 / 3072.0), 1e-4);
+	float s, t;
+	CHECK(!sample_source(vm.eye[0], 0.01f, 0.5f, &s, &t)); // the pillarbox is black
+	CHECK(sample_source(vm.eye[0], 0.5f, 0.5f, &s, &t));
+}
+
+static void
+test_clip_timeline()
+{
+	ClipTimeline tl;
+	float c = 0;
+	CHECK(!tl.at(0, &c)); // nothing at all
+	tl.set_static(0.03f);
+	CHECK(tl.at(5, &c) && c == 0.03f); // the static fallback
+	auto fm = [](bool valid, float v) {
+		dxrmedia::FrameMeta m;
+		m.convergenceValid = valid;
+		m.convergence = v;
+		return m;
+	};
+	// Out of order on purpose (B-frames), one invalid sample.
+	tl.add(66666, fm(true, 0.06f));
+	tl.add(0, fm(true, 0.04f));
+	tl.add(33333, fm(false, 0.0f));
+	tl.add(100000, fm(true, NAN));
+	tl.finish();
+	CHECK(tl.samples() == 4);
+	CHECK(tl.at(0, &c) && c == 0.04f);
+	CHECK(tl.at(40000, &c) && c == 0.04f);   // the invalid frame keeps the last valid value
+	CHECK(tl.at(70000, &c) && c == 0.06f);
+	CHECK(tl.at(5000000, &c) && c == 0.06f); // a non-finite value counts as invalid
+	CHECK(tl.at(-10, &c) && c == 0.04f);     // before the first frame: the first valid one
+	// The model shows the frame's convergence plus the user's offset.
+	ReviewModel m;
+	CaptureList l;
+	const uint64_t id = l.add("/v_sbs.mp4", "v_sbs.mp4", true, 1);
+	auto list = l.newest_first();
+	m.open(list, 0);
+	ReviewMedia vm = still_media(0.05f);
+	vm.video = true;
+	vm.duration_s = 12;
+	m.loaded(id, true, vm, "");
+	CHECK_NEAR(m.display_convergence(0.07f, true), 0.07, 1e-6);
+	CHECK_NEAR(m.display_convergence(0, false), 0.05, 1e-6); // no frame value: the static one
+	// Play / pause (button and picture tap), scrub (pauses; exact on release).
+	ReviewCommands k = m.on_intents({in(IntentKind::PlayPause)}, list, 1);
+	CHECK(k.play == 1);
+	m.set_playback(true, 3.0);
+	k = m.on_intents({in(IntentKind::Scrub, 0.5f, Phase::Begin)}, list, 2);
+	CHECK(k.seek && !k.seek_exact && k.play == 0 && std::fabs(k.seek_s - 6.0) < 1e-6);
+	k = m.on_intents({in(IntentKind::Scrub, 0.25f, Phase::End)}, list, 2);
+	CHECK(k.seek && k.seek_exact && std::fabs(k.seek_s - 3.0) < 1e-6);
+	m.set_playback(false, 3.0);
+	k = m.on_intents({in(IntentKind::TapPicture)}, list, 3);
+	CHECK(k.play == 1);
+	auto ui = m.ui_state(list, 0, 0);
+	CHECK(ui.is_video && std::fabs(ui.position - 0.25f) < 1e-5 && ui.duration_s == 12);
+}
+
+static void
+test_clock()
+{
+	PlaybackClock c;
+	c.set_duration(10);
+	CHECK(c.position(0) == 0 && !c.playing());
+	c.play(100);
+	CHECK_NEAR(c.position(102.5), 2.5, 1e-9);
+	c.pause(103);
+	CHECK_NEAR(c.position(200), 3.0, 1e-9);
+	c.seek(8, 200);
+	c.play(200);
+	CHECK(!c.tick(201));
+	CHECK(c.tick(203) && !c.playing() && c.position(300) == 10.0); // stops at the end
+	c.play(300); // at the end: from the start
+	CHECK_NEAR(c.position(301), 1.0, 1e-9);
+	c.seek(-5, 302);
+	CHECK(c.position(302) == 0.0);
+}
+
+static void
+test_formatting()
+{
+	// 2026-11-24 10:42 UTC = 1795516920 s.
+	const int64_t t = 1795516920LL * 1000;
+	CHECK(format_review_when(t, t + 3600 * 1000, 0) == "Today, 10:42");
+	CHECK(format_review_when(t, t + 20 * 3600 * 1000LL, 0) == "Yesterday, 10:42");
+	CHECK(format_review_when(t, t + 5 * 86400 * 1000LL, 0) == "24 Nov, 10:42");
+	CHECK(format_review_when(t, t + 400 * 86400 * 1000LL, 0) == "24 Nov 2026, 10:42");
+	CHECK(format_review_when(t, t + 3600 * 1000, -8 * 60) == "Today, 2:42");    // local time
+	CHECK(format_review_when(t, t + 15 * 3600 * 1000LL, 60) == "Yesterday, 11:42"); // the local day turned
+	CHECK(format_review_info("Rear camera", 4096, 3072) == "Rear camera \xC2\xB7 4096 \xC3\x97 3072 per eye");
+	CHECK(format_review_info("", 1920, 1080) == "1920 \xC3\x97 1080 per eye");
+}
+
+static void
+test_failure_shown()
+{
+	CaptureList l;
+	const uint64_t id = l.add("/p/x.jpg", "x.jpg", false, 1);
+	auto list = l.newest_first();
+	ReviewModel m;
+	m.open(list, 0);
+	m.loaded(id, false, ReviewMedia(), "");
+	auto ui = m.ui_state(list, 0, 0);
+	CHECK(!ui.loading && ui.error == ReviewModel::kCannotOpen);
+	// The slider and the player do nothing on a capture that did not load.
+	ReviewCommands k = m.on_intents({in(IntentKind::SetReviewDepthPlane, 0.9f, Phase::End),
+	                                 in(IntentKind::PlayPause)}, list, 1);
+	CHECK(k.play == -1 && m.plane_offset() == 0.0f);
+}
+
+int
+main()
+{
+	test_open_and_step();
+	test_waiting_for_the_capture();
+	test_delete_flow();
+	test_player_and_gallery();
+	test_depth_plane();
+	test_convergence_sign();
+	test_clip_timeline();
+	test_clock();
+	test_formatting();
+	test_failure_shown();
+	return CHECK_DONE();
+}

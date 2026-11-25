@@ -44,6 +44,7 @@
 #include <openxr/XR_DXR_stereo_comfort.h>
 
 #include "camera_stream.h"
+#include "capture_list.h"
 #include "capture_sweep.h"
 #include "capture_host.h"
 #include "capture_meta.h"
@@ -59,6 +60,7 @@
 #include "preview_renderer.h"
 #include "rate_limit.h"
 #include "recording.h"
+#include "review_host.h"
 #include "still_capture.h"
 #include "video_recorder.h"
 
@@ -131,6 +133,79 @@ std::atomic<bool> g_audio_decided{false};      //!< asked once (this install), a
 std::atomic<bool> g_debuggable{false};          //!< ApplicationInfo.FLAG_DEBUGGABLE (the debug trigger)
 std::mutex g_device_mutex;
 std::string g_make, g_model, g_app_version;
+// Review (stage 3): the session's captures (process-wide: the publisher reports
+// into it), the activity's hand-offs, and the Java calls the loader makes.
+CaptureList g_captures;
+std::mutex g_player_mutex;
+std::deque<std::string> g_player_requests;     //!< "uri\nmime": ACTION_VIEW, polled by the activity
+std::atomic<bool> g_player_stills{false}, g_player_clips{false};
+std::atomic<bool> g_review_open{false};        //!< the activity's back key goes to Review
+std::atomic<bool> g_review_back{false};
+JavaVM *g_vm = nullptr;
+jclass g_activity_class = nullptr;             //!< global ref, cached on the UI thread
+jmethodID g_open_for_read = nullptr, g_delete_uri = nullptr;
+
+//! The JNIEnv of this thread, attaching it if needed (detached when the thread ends).
+JNIEnv *
+jni_env()
+{
+	if (g_vm == nullptr) {
+		return nullptr;
+	}
+	JNIEnv *env = nullptr;
+	if (g_vm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_OK) {
+		return env;
+	}
+	if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+		return nullptr;
+	}
+	static thread_local struct Detach
+	{
+		~Detach()
+		{
+			if (g_vm != nullptr) {
+				g_vm->DetachCurrentThread();
+			}
+		}
+	} detach;
+	(void)detach;
+	return env;
+}
+
+//! MainActivity.openForRead(uri): a readable fd of a gallery item, or -1.
+int
+java_open_for_read(const std::string &uri)
+{
+	JNIEnv *env = jni_env();
+	if (env == nullptr || g_activity_class == nullptr || g_open_for_read == nullptr) {
+		return -1;
+	}
+	jstring u = env->NewStringUTF(uri.c_str());
+	const jint fd = env->CallStaticIntMethod(g_activity_class, g_open_for_read, u);
+	env->DeleteLocalRef(u);
+	if (env->ExceptionCheck()) {
+		env->ExceptionClear();
+		return -1;
+	}
+	return fd;
+}
+
+//! MainActivity.deleteUri(uri) (the app's own gallery rows need no consent).
+bool
+java_delete_uri(JNIEnv *env, const std::string &uri)
+{
+	if (env == nullptr || g_activity_class == nullptr || g_delete_uri == nullptr) {
+		return false;
+	}
+	jstring u = env->NewStringUTF(uri.c_str());
+	const jboolean ok = env->CallStaticBooleanMethod(g_activity_class, g_delete_uri, u);
+	env->DeleteLocalRef(u);
+	if (env->ExceptionCheck()) {
+		env->ExceptionClear();
+		return false;
+	}
+	return ok == JNI_TRUE;
+}
 struct WinRect
 {
 	int32_t x = 0, y = 0, w = 0, h = 0, pw = 0, ph = 0, id = 0;
@@ -222,6 +297,7 @@ struct Run
 	uint64_t metering_probe = 0;
 	double metering_t = 0;
 	CamuiOverlay g_cam_ui; //!< the camera UI (src/ui), drawn into both eyes at zero disparity
+	ReviewHost g_review;   //!< the Review screen (src/review_host.h); open: the viewfinder is not drawn
 	HostUiState g_host_ui; //!< render thread: the UI choices the host keeps (pro panel, grid, depth plane)
 	#ifdef DXRCAM_DEBUG_HUD
 	DebugHud g_hud; //!< debug readout over the UI (build with -PdxrcamDebugHud=1)
@@ -1145,8 +1221,21 @@ struct Run
 		g_cam_ui.picture_to_canvas(1, 1, &x1, &y1);
 		const PictureRect pic{x0, y0, x1 - x0, y1 - y0};
 		g_host_ui.depth_plane = g_conv.held() ? camui::DepthPlaneMode::Hold : camui::DepthPlaneMode::FollowSubject;
-		const camui::State state = to_camui_state(inputs, g_host_ui, pic);
-		const std::vector<camui::Intent> intents = g_cam_ui.update(state, (double)mono_ns() / 1e9);
+		camui::State state = to_camui_state(inputs, g_host_ui, pic);
+		const double now = (double)mono_ns() / 1e9;
+		if (g_review_back.exchange(false) && g_review.is_open()) {
+			g_review.back(); // the system back key
+		}
+		g_review.set_player_available(g_player_stills.load(), g_player_clips.load());
+		if (g_review.is_open()) {
+			const WallTime wt = wall_time_now();
+			state.screen = camui::Screen::Review;
+			state.review = g_review.ui_state(wt.unix_s * 1000, wt.utc_offset_min);
+			g_review.on_intents(g_cam_ui.update(state, now), now);
+			g_review_open = g_review.is_open();
+			return;
+		}
+		const std::vector<camui::Intent> intents = g_cam_ui.update(state, now);
 		if (intents.empty()) {
 			return;
 		}
@@ -1187,7 +1276,8 @@ struct Run
 			g_video.pause_resume(mono_ns());
 		}
 		if (c.open_review) {
-			LOGW("capture: the Review screen is the next stage");
+			g_review.open(now);
+			g_review_open = g_review.is_open();
 		}
 		if (c.automatic) {
 			g_conv.automatic();
@@ -1449,10 +1539,42 @@ struct Run
 	}
 
 	//! The capture stage's state as the UI shows it (render thread, every frame).
+	//! Debug (no person at the device): `echo <cmd> > files/review_trigger`, a
+	//! ReviewHost::debug command (open, next, prev, play, pause, scrub 0.5,
+	//! plane 0.6, 2d, 3d, player, post, delete, back). Debuggable builds only.
+	uint32_t review_trigger_frame = 0;
+	void
+	poll_review_trigger()
+	{
+		if (!g_debuggable.load() || ++review_trigger_frame % 15 != 0 || g_files_dir.empty()) {
+			return;
+		}
+		const std::string trig = g_files_dir + "/review_trigger";
+		FILE *f = std::fopen(trig.c_str(), "rb");
+		if (f == nullptr) {
+			return;
+		}
+		char buf[64] = {0};
+		const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+		std::fclose(f);
+		unlink(trig.c_str());
+		std::string cmd(buf, n);
+		while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == ' ')) {
+			cmd.pop_back();
+		}
+		if (cmd == "open" && g_video.state() != VideoRecorder::State::Idle) {
+			LOGW("debug: review trigger: not while recording");
+			return;
+		}
+		g_review.debug(cmd, (double)mono_ns() / 1e9);
+		g_review_open = g_review.is_open();
+	}
+
 	void
 	update_capture_ui()
 	{
 		poll_capture_trigger();
+		poll_review_trigger();
 		if (g_record_after_audio_answer && g_audio_decided.load()) {
 			g_record_after_audio_answer = false;
 			start_recording();
@@ -1565,6 +1687,8 @@ struct Run
 
 				// View parameters for this frame.
 				const CameraStats cs = g_camera->stats();
+				// Review open: its picture instead of the viewfinder's (the camera keeps streaming).
+				const bool review = g_review.is_open();
 				const Facing facing = cs.facing;
 				ViewParams vp;
 				RectifiedStereoPair pair;
@@ -1580,7 +1704,7 @@ struct Run
 						g_video.tick(cs.streaming, mono_ns());
 					}
 					const int64_t tb1 = mono_ns();
-					have_pair = g_pairs.prepare(cmd, slot, &pair);
+					have_pair = review ? false : g_pairs.prepare(cmd, slot, &pair);
 					prof_fence += tb1 - tb0;
 					prof_prepare += mono_ns() - tb1;
 				}
@@ -1588,7 +1712,22 @@ struct Run
 				                                                   : (small ? (float)big / (float)small : 16.0f / 10.0f);
 				float c = 0.0f;
 				bool cv = false;
-				if (have_pair && pair.id.valid) {
+				bool review_pair = false;
+				if (review) {
+					g_review.set_display_width(std::max(tl.tile_w, 1280u));
+					ViewParams rvp;
+					if (XR_SUCCEEDED(r)) {
+						review_pair = g_review.frame(cmd, slot, canvas_aspect, (double)mono_ns() / 1e9, &pair, &rvp);
+					}
+					if (review_pair) {
+						vp = rvp;
+					} else {
+						vp.eye_w = 4;
+						vp.eye_h = 3;
+						vp.canvas_aspect = canvas_aspect;
+						vp.fit = true;
+					}
+				} else if (have_pair && pair.id.valid) {
 					// Everything about the picture from the stream that delivered it
 					// (a flip changes facing, turn, size, calibration and the
 					// convergence's stream; the camera's stats already describe the
@@ -1631,7 +1770,7 @@ struct Run
 					std::lock_guard<std::mutex> lk(g_view_mutex);
 					g_view_params = vp;
 				}
-				if (g_has_comfort) {
+				if (g_has_comfort && !review) { // Review's fit mapping is not the viewfinder's
 					// Canvas width in metres: the window's share of the panel's
 					// landscape width.
 					const float long_m = std::max(g_panel_w_m, g_panel_h_m);
@@ -1697,7 +1836,8 @@ struct Run
 					}
 					const int64_t ts0 = mono_ns();
 					const bool submitted = g_renderer.render_and_submit(
-					    cmd, slot, g_atlas.images[idx].image, g_atlas.w, g_atlas.h, tl, have_pair ? &pair : nullptr,
+					    cmd, slot, g_atlas.images[idx].image, g_atlas.w, g_atlas.h, tl,
+					    (have_pair || review_pair) ? &pair : nullptr,
 					    mapping, dump ? dump_path.c_str() : nullptr);
 					if (g_capture_ready) {
 						g_video.present(submitted);
@@ -1812,6 +1952,32 @@ struct Run
 	}
 
 	void
+	init_review()
+	{
+		ReviewPlatform pf;
+		pf.open_uri = [](const std::string &uri) { return java_open_for_read(uri); };
+		pf.delete_uri = [](const std::string &uri) { return java_delete_uri(jni_env(), uri); };
+		pf.dequeue_publish = [](const std::string &path) {
+			std::lock_guard<std::mutex> lk(g_publish_mutex);
+			for (auto it = g_publish_queue.begin(); it != g_publish_queue.end();) {
+				it = it->path == path ? g_publish_queue.erase(it) : it + 1;
+			}
+		};
+		pf.open_player = [](const std::string &uri, const std::string &mime) {
+			std::lock_guard<std::mutex> lk(g_player_mutex);
+			g_player_requests.push_back(uri + "\n" + mime);
+		};
+		pf.set_thumbnail = [this](const std::vector<uint8_t> *px, uint32_t w, uint32_t h) {
+			if (px != nullptr) {
+				g_cam_ui.set_thumbnail(*px, w, h);
+			} else {
+				g_cam_ui.clear_thumbnail();
+			}
+		};
+		g_review.init(g_vk, kFramesInFlight, &g_captures, pf);
+	}
+
+	void
 	init_capture()
 	{
 		g_capture_ready = false;
@@ -1858,10 +2024,12 @@ struct Run
 			g_capture_host.software = "DisplayXR Camera " + g_app_version;
 		}
 		g_capture_host.publish = [](const PublishRequest &r) {
+			g_captures.add(r.path, r.display_name, r.video, r.date_taken_ms); // the session's list (Review)
 			std::lock_guard<std::mutex> lk(g_publish_mutex);
 			g_publish_queue.push_back(r);
 		};
 		g_capture_host.thumbnail = [this](std::vector<uint8_t> px, uint32_t w, uint32_t h) {
+			g_captures.set_pending_thumbnail(px, w, h); // kept with its capture (a delete in Review brings it back)
 			g_cam_ui.set_thumbnail(std::move(px), w, h);
 		};
 		g_capture_host.feedback = [](CaptureFeedback f) { g_feedback = (int)f; };
@@ -1922,6 +2090,7 @@ struct Run
 		const Facing facing = wf == 1 ? Facing::Front : (wf == 0 ? Facing::Rear : g_camera->stats().facing);
 		g_camera->start(facing);
 		init_capture();
+		init_review();
 		if (!g_has_comfort) {
 			LOGW("XR_DXR_stereo_comfort not offered: fixed comfort bounds (front %.3f, behind %.3f eye widths)",
 			     g_conv.status().comfort_front, g_conv.status().comfort_behind);
@@ -1954,6 +2123,8 @@ struct Run
 			g_still.destroy();
 		}
 		g_record_after_audio_answer = false;
+		g_review.destroy(); // after wait_idle: its images
+		g_review_open = false;
 		g_renderer.set_overlays({});
 		g_cam_ui.destroy();
 	#ifdef DXRCAM_DEBUG_HUD
@@ -2395,6 +2566,22 @@ Java_com_displayxr_camera_MainActivity_nativeSetDeviceInfo(JNIEnv *env, jobject,
 		env->ReleaseStringUTFChars(s, c);
 		return r;
 	};
+	// The Review loader's Java calls (ContentResolver) run on its own thread:
+	// the class and methods are looked up here, on the UI thread, where the
+	// app's class loader is the current one.
+	if (g_vm == nullptr) {
+		env->GetJavaVM(&g_vm);
+		jclass c = env->FindClass("com/displayxr/camera/MainActivity");
+		if (c != nullptr) {
+			g_activity_class = (jclass)env->NewGlobalRef(c);
+			g_open_for_read = env->GetStaticMethodID(c, "openForRead", "(Ljava/lang/String;)I");
+			g_delete_uri = env->GetStaticMethodID(c, "deleteUri", "(Ljava/lang/String;)Z");
+			env->DeleteLocalRef(c);
+		}
+		if (env->ExceptionCheck()) {
+			env->ExceptionClear();
+		}
+	}
 	std::lock_guard<std::mutex> lk(g_device_mutex);
 	g_make = str(make);
 	g_model = str(model);
@@ -2406,13 +2593,22 @@ extern "C" JNIEXPORT jstring JNICALL
 Java_com_displayxr_camera_MainActivity_nativeTakePublishRequest(JNIEnv *env, jclass)
 {
 	PublishRequest r;
-	{
-		std::lock_guard<std::mutex> lk(g_publish_mutex);
-		if (g_publish_queue.empty()) {
-			return nullptr;
+	for (;;) {
+		{
+			std::lock_guard<std::mutex> lk(g_publish_mutex);
+			if (g_publish_queue.empty()) {
+				return nullptr;
+			}
+			r = g_publish_queue.front();
+			g_publish_queue.pop_front();
 		}
-		r = g_publish_queue.front();
-		g_publish_queue.pop_front();
+		if (g_captures.publish_started(r.path)) {
+			break;
+		}
+		// Deleted in Review a moment ago (its dequeue lost the race): never published.
+		unlink(r.path.c_str());
+		unlink((r.path + ".xmp").c_str());
+		LOGW("capture: %s was deleted before it was published", r.display_name.c_str());
 	}
 	const std::string s = r.path + "\n" + r.display_name + "\n" + r.mime + "\n" + (r.video ? "1" : "0") + "\n" +
 	                      std::to_string(r.date_taken_ms);
@@ -2462,10 +2658,23 @@ Java_com_displayxr_camera_MainActivity_nativeCopyFastStart(JNIEnv *env, jclass, 
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_com_displayxr_camera_MainActivity_nativeOnPublished(JNIEnv *env, jclass, jstring name, jstring uri, jboolean ok)
+Java_com_displayxr_camera_MainActivity_nativeOnPublished(JNIEnv *env, jclass, jstring path, jstring name, jstring uri,
+                                                        jboolean ok)
 {
 	const char *n = name != nullptr ? env->GetStringUTFChars(name, nullptr) : nullptr;
 	const char *u = uri != nullptr ? env->GetStringUTFChars(uri, nullptr) : nullptr;
+	const char *p = path != nullptr ? env->GetStringUTFChars(path, nullptr) : nullptr;
+	// The session's list follows the file into the gallery (Review reads it there).
+	const std::string gone = g_captures.published(p ? p : "", n ? n : "", u ? u : "", ok == JNI_TRUE);
+	if (p != nullptr) {
+		env->ReleaseStringUTFChars(path, p);
+	}
+	if (!gone.empty()) {
+		// Deleted in Review while it was being copied: its gallery row goes now.
+		const bool del = java_delete_uri(env, gone);
+		LOGW("capture: %s was deleted while it was being published: gallery entry %s", n ? n : "?",
+		     del ? "removed" : "NOT removed");
+	}
 	if (ok == JNI_TRUE) {
 		LOGW("capture: %s published to the gallery: %s", n ? n : "?", u ? u : "?");
 	} else {
@@ -2574,4 +2783,40 @@ android_main(struct android_app *app)
 			return;
 		}
 	}
+}
+
+// ---- Review (stage 3) ----
+
+//! The back key: true when Review is open (the activity then hands the key over).
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_displayxr_camera_MainActivity_nativeReviewOpen(JNIEnv *, jobject)
+{
+	return g_review_open.load() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_displayxr_camera_MainActivity_nativeReviewBack(JNIEnv *, jobject)
+{
+	g_review_back = true; // the render thread closes Review
+}
+
+//! Polled: "uri\nmime" to open in the player app (ACTION_VIEW), or null.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_displayxr_camera_MainActivity_nativeTakePlayerRequest(JNIEnv *env, jobject)
+{
+	std::lock_guard<std::mutex> lk(g_player_mutex);
+	if (g_player_requests.empty()) {
+		return nullptr;
+	}
+	const std::string r = g_player_requests.front();
+	g_player_requests.pop_front();
+	return env->NewStringUTF(r.c_str());
+}
+
+//! The activity resolved the player app for stills / clips (hides "Open in Player" when not).
+extern "C" JNIEXPORT void JNICALL
+Java_com_displayxr_camera_MainActivity_nativeSetPlayerAvailable(JNIEnv *, jobject, jboolean stills, jboolean clips)
+{
+	g_player_stills = stills == JNI_TRUE;
+	g_player_clips = clips == JNI_TRUE;
 }

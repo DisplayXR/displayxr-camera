@@ -114,6 +114,11 @@ const char *kBlurOff = "Off", *kBlurSoft = "Soft", *kBlurMedium = "Medium", *kBl
 const char *kOpenInPlayer = "Open in Player", *kPostToGallery = "Post to Gallery";
 const char *kReviewHintStill = "Saved sharp. Blur and depth are adjustable and never change the original.";
 const char *kReviewHintVideo = "Saved as shot. Depth is adjustable and never changes the original.";
+const char *kReviewHintNoBlur = "Saved as shot. Depth is adjustable and never changes the original.";
+const char *kAdjusted = "Adjusted", *kLoading = "Loading\xE2\x80\xA6";
+const char *kDeletePhoto = "Delete this photo?", *kDeleteClip = "Delete this clip?";
+const char *kDeleteWhere = "It is removed from the camera and from the gallery.";
+const char *kDelete = "Delete", *kCancel = "Cancel";
 }  // namespace str
 
 // ─── Text styles (docs/UI.md "Type") ───────────────────────────────────────
@@ -328,6 +333,7 @@ struct Ui::Impl {
 	void paint(Painter &p, const State &st, double t);
 	void paint_viewfinder(Painter &p, const State &st, double t);
 	void paint_review(Painter &p, const State &st, double t);
+	void review_overlays(Painter &p, const ReviewState &rv, double t, Rect pic);
 
 	RailLayout rail_layout(const State &st) const;
 	void chips(Painter &p, const State &st, float x, float y, float limit);
@@ -386,6 +392,11 @@ void Ui::Impl::fire(int id, const State &st)
 	case kCtlDelete: emit(IntentKind::Delete); break;
 	case kCtlOpenInPlayer: emit(IntentKind::OpenInPlayer); break;
 	case kCtlPostToGallery: emit(IntentKind::PostToGallery); break;
+	case kCtlReviewPrev: emit(IntentKind::ReviewPrev); break;
+	case kCtlReviewNext: emit(IntentKind::ReviewNext); break;
+	case kCtlPlayPause: emit(IntentKind::PlayPause); break;
+	case kCtlDeleteConfirm: emit(IntentKind::ConfirmDelete); break;
+	case kCtlDeleteCancel: emit(IntentKind::CancelDelete); break;
 	default: break;
 	}
 }
@@ -535,6 +546,12 @@ void Ui::Impl::process_touch(const TouchEvent &e, const State &st)
 		// a scroll or a pinch: no tap
 	} else if (pressed && hit_test(e.x, e.y) == pressed) {
 		fire(pressed, st);
+	} else if (g_target == -1 && st.screen == Screen::Review && !st.review.confirm_delete &&
+	           std::abs(dx) >= 64.0f * s && std::abs(dx) > 1.5f * std::abs(dy) && e.t - g_t0 >= 0 && e.t - g_t0 <= 1.0) {
+		// Review: a horizontal swipe on the picture steps through the captures
+		// (right to left = the older one, as in a gallery).
+		if (dx < 0 && st.review.has_next) emit(IntentKind::ReviewNext, 1);
+		if (dx > 0 && st.review.has_prev) emit(IntentKind::ReviewPrev, 1);
 	} else if (g_target == -1 && !g_moved && e.t - g_t0 <= lay::kTapMax && picture.w > 0 && picture.h > 0) {
 		float nx = (e.x - picture.x) / picture.w, ny = (e.y - picture.y) / picture.h;
 		double dt = e.t - last_tap_t;  // negative: the clock went back, "long ago"
@@ -1532,6 +1549,7 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 {
 	const ReviewState &rv = st.review;
 	float W_ = W(), H_ = H();
+	p.controls_off = rv.confirm_delete;  // the delete card is modal: only its buttons are controls
 
 	// Top bar: 72, scrim, padding 0 20, space-between [back][centre][2D, delete].
 	p.rrect({0, 0, W_, lay::kTopBar}, 0, tok::scrim);
@@ -1605,9 +1623,10 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 	// one row; on narrow surfaces the actions take a second row.
 	float col_h = lh(14) + 8 + 28;
 	float bd = border(1.5f);
-	float player_w = bd * 2 + 18 + 20 + 8 + text.measure(str::kOpenInPlayer, ts::action) + 18;
+	const bool player = rv.can_open_in_player;  // hidden when nothing would open it
+	float player_w = player ? bd * 2 + 18 + 20 + 8 + text.measure(str::kOpenInPlayer, ts::action) + 18 : 0;
 	float gallery_w = 20 + 20 + 8 + text.measure(str::kPostToGallery, ts::primary) + 20;
-	float actions_w = player_w + 10 + gallery_w;
+	float actions_w = (player ? player_w + 10 : 0) + gallery_w;
 	bool first_col = rv.is_video || rv.has_depth_map;
 	int ncol = first_col ? 2 : 1;
 	// A slider column needs its label and value side by side (never cut):
@@ -1620,6 +1639,7 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 		for (const char *l : {str::kBlur, str::kDepthPlane, str::kClip})
 			need = std::max(need, text.measure(l, ts::review_section) + 16 + vmax);
 		need = std::max(need, 160.0f);
+		if (rv.is_video) need += 60;  // the play / pause button before the scrubber
 	}
 	float one_row_col = (W_ - 48 - actions_w - 36.0f * (float)ncol) / (float)ncol;
 	float two_row_col = (W_ - 48 - 36.0f * (float)(ncol - 1)) / (float)ncol;
@@ -1645,11 +1665,17 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 	float x = 24;
 	if (first_col) {
 		if (rv.is_video) {
+			// [play / pause][CLIP scrubber]: a 48 round control button centred on the track.
+			const float bcy = ytop + lh(14) + 8 + 14, sx = x + 60, sw = col_w - 60;
+			float pr = press_anim(kCtlPlayPause).value(t);
+			p.circle(x + 24, bcy, lay::kRound, rgb(0xFFFFFF, 0.12f + 0.12f * pr));
+			p.icon(rv.playing ? Icon::Pause : Icon::Play, x + 14, bcy - 10, 20, tok::ink);
+			p.hit(kCtlPlayPause, {x, bcy - 24, 48, 48});
 			double pos = rv.position * rv.duration_s;
 			if (drag_ctl == kCtlScrubSlider) pos = drag_value * rv.duration_s;
 			std::string v = format_clock(pos) + " / " + format_clock(rv.duration_s);
-			slider_header(p, x, ytop, col_w, str::kClip, v, ts::review_section, ts::review_value);
-			slider_ui(p, kCtlScrubSlider, {x, ytop + lh(14) + 8, col_w, 28}, rv.position, true, -1, tok::clear);
+			slider_header(p, sx, ytop, sw, str::kClip, v, ts::review_section, ts::review_value);
+			slider_ui(p, kCtlScrubSlider, {sx, ytop + lh(14) + 8, sw, 28}, rv.position, true, -1, tok::clear);
 		} else {
 			float b = drag_ctl == kCtlBlurSlider ? drag_value : rv.blur;
 			const char *lvl = b <= 0.005f ? str::kBlurOff : b <= 0.5f ? str::kBlurSoft : b <= 0.8f ? str::kBlurMedium : str::kBlurStrong;
@@ -1663,8 +1689,9 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 	{
 		float v = drag_ctl == kCtlReviewPlaneSlider ? drag_value : rv.depth_plane;
 		bool as_shot = std::abs(v - rv.depth_plane_as_shot) < 0.002f;
-		std::string val = as_shot ? std::string(str::kAsShot) + str::kDot + format_distance(rv.depth_plane_m)
-		                          : format_distance(rv.depth_plane_m);
+		std::string val = !rv.depth_plane_has_distance ? std::string(as_shot ? str::kAsShot : str::kAdjusted)
+		                  : as_shot ? std::string(str::kAsShot) + str::kDot + format_distance(rv.depth_plane_m)
+		                            : format_distance(rv.depth_plane_m);
 		slider_header(p, x, ytop, col_w, str::kDepthPlane, val, ts::review_section, ts::review_value);
 		slider_ui(p, kCtlReviewPlaneSlider, {x, ytop + lh(14) + 8, col_w, 28}, rv.depth_plane, false,
 		          rv.depth_plane_as_shot, tok::accent);
@@ -1673,22 +1700,29 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 	{
 		float ax = x, pw = player_w, gw = gallery_w;
 		if (two_rows) {
-			// Two equal buttons across the bar, labels centred (cut if need be).
-			pw = gw = (W_ - 48 - 10) * 0.5f;
+			// Equal buttons across the bar, labels centred (cut if need be).
+			pw = gw = player ? (W_ - 48 - 10) * 0.5f : W_ - 48;
 			ax = 24;
 		}
-		Rect b{ax, acy - 26, pw, 52};
-		float pr = press_anim(kCtlOpenInPlayer).value(t);
-		p.rrect(b, 14, rgb(0xFFFFFF, 0.10f * pr), rgb(0xFFFFFF, 0.55f), 1.5f);
-		std::string pl = fit(str::kOpenInPlayer, ts::action, pw - bd * 2 - 36 - 28);
-		float pcw = 28 + text.measure(pl, ts::action);
-		float px0 = b.x + (two_rows ? (pw - pcw) * 0.5f : bd + 18);
-		p.icon(Icon::Player, px0, acy - 10, 20, tok::ink);
-		p.owner = kCtlOpenInPlayer;
-		p.text(px0 + 28, acy - lh(15) * 0.5f, pl, ts::action);
-		p.owner = 0;
-		p.hit(kCtlOpenInPlayer, b);
-		Rect g{ax + pw + 10, acy - 26, gw, 52};
+		float pr = 0;
+		if (player) {
+			Rect b{ax, acy - 26, pw, 52};
+			pr = press_anim(kCtlOpenInPlayer).value(t);
+			p.rrect(b, 14, rgb(0xFFFFFF, 0.10f * pr), rgb(0xFFFFFF, 0.55f), 1.5f);
+			std::string pl = fit(str::kOpenInPlayer, ts::action, pw - bd * 2 - 36 - 28);
+			float pcw = 28 + text.measure(pl, ts::action);
+			float px0 = b.x + (two_rows ? (pw - pcw) * 0.5f : bd + 18);
+			p.icon(Icon::Player, px0, acy - 10, 20, tok::ink);
+			p.owner = kCtlOpenInPlayer;
+			p.text(px0 + 28, acy - lh(15) * 0.5f, pl, ts::action);
+			p.owner = 0;
+			p.hit(kCtlOpenInPlayer, b);
+		}
+		// Post to Gallery: drawn dimmed while it is not available ("coming
+		// soon"); a tap still reaches the host, which says so.
+		const float pa_g = p.alpha;
+		if (!rv.post_available) p.alpha *= 0.45f;
+		Rect g{player ? ax + pw + 10 : ax, acy - 26, gw, 52};
 		pr = press_anim(kCtlPostToGallery).value(t);
 		p.rrect(g, 14, tok::ink);
 		if (pr > 0) p.rrect(g, 14, rgb(0x0B0C0F, 0.12f * pr));
@@ -1700,13 +1734,15 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 		p.text(gx0 + 28, acy - lh(15) * 0.5f, gl, ts::primary);
 		p.owner = 0;
 		p.hit(kCtlPostToGallery, g);
+		p.alpha = pa_g;
 	}
 
 	picture = {0, lay::kTopBar * s, W_ * s, (by - lay::kTopBar) * s};
 	// "Saved sharp..." pill: left 24, 24 under the top bar.
 	float ha = review_hint_on.value(t);
 	if (ha > 0 && lay::kTopBar + 24 + lh(13) + 16 + 12 <= by) {  // only where it clears the bottom bar
-		std::string h = fit(rv.is_video ? str::kReviewHintVideo : str::kReviewHintStill, ts::hint, W_ - 48 - 28);
+		std::string h = fit(rv.is_video ? str::kReviewHintVideo : rv.has_depth_map ? str::kReviewHintStill : str::kReviewHintNoBlur,
+		                    ts::hint, W_ - 48 - 28);
 		float pa = p.alpha;
 		p.alpha *= ha;
 		float tw = text.measure(h, ts::hint), ph = lh(13) + 16;
@@ -1714,6 +1750,77 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 		p.text(24 + 14, lay::kTopBar + 24 + 8, h, ts::hint);
 		p.alpha = pa;
 	}
+	review_overlays(p, rv, t, {0, lay::kTopBar, W_, by - lay::kTopBar});
+}
+
+// The Review screen's picture overlays: the edge arrows (a newer / an older
+// capture), "Loading…", the cannot-open card, a notice pill above the bottom
+// bar, and the delete confirmation (modal: a dim layer takes every other tap).
+void Ui::Impl::review_overlays(Painter &p, const ReviewState &rv, double t, Rect pic)
+{
+	const float cy = pic.y + pic.h * 0.5f;
+	if (!rv.confirm_delete) {
+		struct Arrow {
+			bool on;
+			int id;
+			float x;
+			Icon icon;
+		} arrows[2] = {{rv.has_prev, kCtlReviewPrev, pic.x + 16, Icon::Back},
+		               {rv.has_next, kCtlReviewNext, pic.x + pic.w - 16 - lay::kRound, Icon::Forward}};
+		for (const Arrow &a : arrows) {
+			if (!a.on || pic.h < lay::kRound + 16) continue;
+			float pr = press_anim(a.id).value(t);
+			p.circle(a.x + 24, cy, lay::kRound, mix(tok::scrim, rgb(0x2A2B30, 0.9f), pr));
+			p.icon(a.icon, a.x + 13, cy - 11, 22, tok::ink);
+			p.hit(a.id, {a.x, cy - 24, lay::kRound, lay::kRound});
+		}
+	}
+	if (!rv.error.empty()) {
+		// Panel-style card, one sentence, no action (Back and the arrows still work).
+		std::string m = fit(rv.error, ts::row_label, pic.w - 32 - 48);
+		float tw = text.measure(m, ts::row_label), cw = tw + 48, ch = 24 + lh(15) + 24;
+		Rect r{pic.x + (pic.w - cw) * 0.5f, cy - ch * 0.5f, cw, ch};
+		p.rrect(r, 20, tok::panel, tok::panel_border, 1);
+		p.text(r.x + 24, r.y + 24, m, ts::row_label);
+	} else if (rv.loading) {
+		pill(p, pic.x + pic.w * 0.5f, cy + (lh(13) + 16) * 0.5f, str::kLoading, 1.0f, pic.w - 32);
+	}
+	if (!rv.notice.empty()) pill(p, pic.x + pic.w * 0.5f, pic.y + pic.h - 16, rv.notice, 1.0f, pic.w - 32);
+	if (!rv.confirm_delete) return;
+
+	// Delete? card: panel style, title 15/600 + one line 13/400, then
+	// [Cancel] (outlined) [Delete] (white, the action), 44 tall, r12.
+	p.rrect({0, 0, W(), H()}, 0, rgb(0x0A0B0E, 0.5f));
+	p.absorb({0, 0, W(), H()});
+	p.controls_off = false;
+	const std::string title = rv.is_video ? str::kDeleteClip : str::kDeletePhoto;
+	const float room = std::min(pic.w, W()) - 32 - 48;
+	const std::string body = fit(str::kDeleteWhere, ts::card_body, room);
+	const float bw_c = text.measure(str::kCancel, ts::action) + 40, bw_d = text.measure(str::kDelete, ts::card_action) + 40;
+	const float bw = std::max(bw_c, bw_d);
+	const float inner = std::max({text.measure(title, ts::card_title), text.measure(body, ts::card_body), 2 * bw + 10});
+	const float cw = inner + 48, ch = 24 + lh(15) + 4 + lh(13) + 20 + 44 + 24;
+	Rect r{(W() - cw) * 0.5f, cy - ch * 0.5f, cw, ch};
+	p.rrect(r, 20, tok::panel, tok::panel_border, 1);
+	p.absorb(r);
+	p.text(r.x + 24, r.y + 24, title, ts::card_title);
+	p.text(r.x + 24, r.y + 24 + lh(15) + 4, body, ts::card_body);
+	const float by2 = r.y + ch - 24 - 44;
+	Rect bc{r.x + cw - 24 - 2 * bw - 10, by2, bw, 44}, bd2{r.x + cw - 24 - bw, by2, bw, 44};
+	float pr = press_anim(kCtlDeleteCancel).value(t);
+	p.rrect(bc, 12, rgb(0xFFFFFF, 0.10f * pr), rgb(0xFFFFFF, 0.55f), 1.5f);
+	p.owner = kCtlDeleteCancel;
+	p.text(bc.x + (bw - text.measure(str::kCancel, ts::action)) * 0.5f, by2 + (44 - lh(15)) * 0.5f, str::kCancel, ts::action);
+	p.owner = 0;
+	p.hit(kCtlDeleteCancel, bc);
+	pr = press_anim(kCtlDeleteConfirm).value(t);
+	p.rrect(bd2, 12, tok::ink);
+	if (pr > 0) p.rrect(bd2, 12, rgb(0x0B0C0F, 0.12f * pr));
+	p.owner = kCtlDeleteConfirm;
+	p.text(bd2.x + (bw - text.measure(str::kDelete, ts::card_action)) * 0.5f, by2 + (44 - lh(15)) * 0.5f, str::kDelete,
+	       ts::card_action);
+	p.owner = 0;
+	p.hit(kCtlDeleteConfirm, bd2);
 }
 
 void Ui::Impl::paint(Painter &p, const State &st, double t)

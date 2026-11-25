@@ -49,6 +49,9 @@ enum class PixelKind : uint32_t
 	//! rectifies as it samples (RectifiedStereoPair::rect, shaders/rectify_map.glsl).
 	//! One resample from the lens pixels to the screen, no intermediate.
 	Nv12Raw = 2,
+	//! plane0 = Y (R8), plane1 = CbCr (R8G8) of a decoded CLIP (the Review
+	//! screen): BT.709 limited range, as the encoder wrote it (FORMAT.md §3.1).
+	Nv12Video = 3,
 };
 
 //! One eye of the pair as something a fragment shader can sample.

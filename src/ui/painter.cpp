@@ -355,6 +355,7 @@ Prim make_image_prim(uint32_t slot, float x0, float y0, float x1, float y1, floa
 void Painter::hit(int id, Rect r, HitKind kind, float tx0, float tx1)
 {
 	if (dry) return;
+	if (controls_off && (kind == HitKind::Button || kind == HitKind::Slider)) return;
 	Rect raw{(r.x + ox) * s_, (r.y + oy) * s_, r.w * s_, r.h * s_};
 	Rect px = raw;
 	bool clipped = false;

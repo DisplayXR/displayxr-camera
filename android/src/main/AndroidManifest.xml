@@ -25,6 +25,8 @@
         <intent>
             <action android:name="org.freedesktop.monado.ipc.CONNECT" />
         </intent>
+        <!-- Review's "Open in Player": the DisplayXR Media Player (hidden when absent). -->
+        <package android:name="com.displayxr.mediaplayer_vk_android" />
     </queries>
 
     <!-- The runtime checks that the APP holds CAMERA before it hands it frames

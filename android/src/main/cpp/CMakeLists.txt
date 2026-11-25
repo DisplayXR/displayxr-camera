@@ -59,6 +59,12 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/capture_meta.cpp
     ${REPO_ROOT}/src/capture_pass.cpp
     ${REPO_ROOT}/src/capture_sweep.cpp
+    ${REPO_ROOT}/src/capture_list.cpp
+    ${REPO_ROOT}/src/clip_player.cpp
+    ${REPO_ROOT}/src/review_host.cpp
+    ${REPO_ROOT}/src/review_media.cpp
+    ${REPO_ROOT}/src/review_model.cpp
+    ${REPO_ROOT}/src/review_source.cpp
     ${REPO_ROOT}/src/camui_overlay.cpp
     ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/convergence.cpp
@@ -106,6 +112,8 @@ set_source_files_properties(
     ${REPO_ROOT}/src/depth_math.cpp
     ${REPO_ROOT}/src/thumbnail.cpp
     ${REPO_ROOT}/src/jpeg_encode.cpp
+    ${REPO_ROOT}/src/review_media.cpp
+    ${REPO_ROOT}/src/clip_player.cpp
     PROPERTIES COMPILE_OPTIONS "-O2")
 target_compile_options(dxr_autoconv PRIVATE -O2)
 
