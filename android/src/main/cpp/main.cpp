@@ -26,6 +26,7 @@
 #include <android/log.h>
 #include <android_native_app_glue.h>
 #include <jni.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <time.h>
@@ -60,6 +61,8 @@
 #include "recording.h"
 #include "still_capture.h"
 #include "video_recorder.h"
+
+#include "dxrmedia/video.h"
 #include "raw_pair_source.h"
 #include "ui_inputs.h"
 #include "view_math.h"
@@ -2425,6 +2428,37 @@ Java_com_displayxr_camera_MainActivity_nativeNameVariant(JNIEnv *env, jclass, js
 	const std::string s = name_variant(c != nullptr ? c : "", (uint32_t)n);
 	env->ReleaseStringUTFChars(name, c);
 	return env->NewStringUTF(s.c_str());
+}
+
+//! The publisher's copy of a clip into MediaStore, made fast start (FORMAT.md 3.2):
+//! moov before mdat, chunk offsets moved, mdat streamed. @p dst_fd is the MediaStore
+//! file, writable and empty. False (logged) on any failure: the caller empties the
+//! destination and falls back to a plain byte copy. The private file is never modified.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_displayxr_camera_MainActivity_nativeCopyFastStart(JNIEnv *env, jclass, jstring src, jint dst_fd)
+{
+	const char *c = env->GetStringUTFChars(src, nullptr);
+	const std::string path = c != nullptr ? c : "";
+	env->ReleaseStringUTFChars(src, c);
+	const int s = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (s < 0) {
+		LOGW("capture: fast-start copy: cannot open %s", path.c_str());
+		return JNI_FALSE;
+	}
+	dxrmedia::Mp4FastStartResult r;
+	std::string err;
+	const int64_t t0 = mono_ns();
+	const bool ok = dxrmedia::mp4_copy_faststart_fd(s, dst_fd, &r, &err);
+	close(s);
+	if (ok) {
+		LOGW("capture: fast-start copy of %s: %.2f MB in %.0f ms, moov %llu B in front%s%s", path.c_str(),
+		     r.bytesWritten / 1048576.0, (mono_ns() - t0) / 1e6, (unsigned long long)r.moovBytes,
+		     r.copiedAsIs ? " (already fast start: copied as is)" : "", r.co64Promoted ? ", stco promoted to co64" : "");
+	} else {
+		LOGW("capture: fast-start copy of %s FAILED (%s): the publisher falls back to a plain copy", path.c_str(),
+		     err.c_str());
+	}
+	return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT void JNICALL

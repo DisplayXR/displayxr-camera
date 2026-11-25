@@ -68,6 +68,7 @@ class MainActivity : NativeActivity() {
         @JvmStatic private external fun nativeTakePublishRequest(): String?
         @JvmStatic private external fun nativeOnPublished(name: String, uri: String, ok: Boolean)
         @JvmStatic private external fun nativeNameVariant(name: String, n: Int): String
+        @JvmStatic private external fun nativeCopyFastStart(src: String, dstFd: Int): Boolean
 
         @Volatile private var publisherStarted = false
 
@@ -147,8 +148,22 @@ class MainActivity : NativeActivity() {
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
                 uri = resolver.insert(collection, values) ?: throw java.io.IOException("MediaStore insert refused")
-                resolver.openOutputStream(uri)!!.use { out ->
-                    File(path).inputStream().use { it.copyTo(out, 1 shl 20) }
+                // A clip goes into the gallery fast start (moov first, FORMAT.md 3.2); the
+                // private original stays as MediaMuxer wrote it. Any failure: the destination
+                // is emptied and the plain byte copy below makes it whole.
+                var copied = false
+                if (video && name.endsWith("_sbs.mp4")) {
+                    copied = try {
+                        resolver.openFileDescriptor(uri, "rw")!!.use { pfd -> nativeCopyFastStart(path, pfd.fd) }
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "fast-start copy of $name failed; a plain copy instead", t)
+                        false
+                    }
+                }
+                if (!copied) {
+                    resolver.openOutputStream(uri, "wt")!!.use { out ->
+                        File(path).inputStream().use { it.copyTo(out, 1 shl 20) }
+                    }
                 }
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)

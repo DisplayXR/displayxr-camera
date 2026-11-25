@@ -27,6 +27,7 @@ endif()
 
 add_library(dxrmedia STATIC
     src/exif.cpp
+    src/faststart.cpp
     src/fileio.cpp
     src/json.cpp
     src/stills.cpp
@@ -41,6 +42,8 @@ endif()
 if(DXRMEDIA_BUILD_TOOLS)
     add_executable(dxrmedia-info tools/dxrmedia_info.cpp)
     target_link_libraries(dxrmedia-info PRIVATE dxrmedia)
+    add_executable(dxrmedia-faststart tools/dxrmedia_faststart.cpp)
+    target_link_libraries(dxrmedia-faststart PRIVATE dxrmedia)
 endif()
 
 if(DXRMEDIA_BUILD_TESTS)
@@ -48,7 +51,7 @@ if(DXRMEDIA_BUILD_TESTS)
     set(DXRMEDIA_STB_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/stb)
     set(DXRMEDIA_TEST_OUT ${CMAKE_CURRENT_BINARY_DIR}/test-out)
     file(MAKE_DIRECTORY ${DXRMEDIA_TEST_OUT})
-    foreach(t xmp_test stills_test video_test fuzz_test)
+    foreach(t xmp_test stills_test video_test fuzz_test faststart_test)
         add_executable(${t} tests/${t}.cpp tests/test_util.cpp)
         target_link_libraries(${t} PRIVATE dxrmedia)
         target_include_directories(${t} PRIVATE ${DXRMEDIA_STB_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -57,6 +60,10 @@ if(DXRMEDIA_BUILD_TESTS)
         add_test(NAME ${t} COMMAND ${t})
     endforeach()
     set_tests_properties(fuzz_test PROPERTIES TIMEOUT 120)
+    # Real clips for the fast-start copy (read only; optional): -DDXRMEDIA_FASTSTART_CLIPS=<dir of *_sbs.mp4>
+    set(DXRMEDIA_FASTSTART_CLIPS "" CACHE PATH "directory of real *_sbs.mp4 clips for faststart_test (optional)")
+    set_tests_properties(faststart_test PROPERTIES ENVIRONMENT "DXRMEDIA_FASTSTART_CLIPS=${DXRMEDIA_FASTSTART_CLIPS}"
+        TIMEOUT 300)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         # stb_image_write uses sprintf and shifts negative ints (UB); not our code, test-only.
         set(_stb_opts -Wno-deprecated-declarations)
@@ -73,5 +80,11 @@ if(DXRMEDIA_BUILD_TESTS)
                     ${DXRMEDIA_TEST_OUT} $<TARGET_FILE:dxrmedia-info>)
         set_tests_properties(third_party_readers PROPERTIES
             DEPENDS "stills_test;video_test" SKIP_RETURN_CODE 77)
+        # ffmpeg / ffprobe on fast-start copies: same packets (stream hashes) in and out.
+        add_test(NAME faststart_ffmpeg
+            COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/faststart_ffmpeg.sh
+                    ${DXRMEDIA_TEST_OUT} $<TARGET_FILE:dxrmedia-faststart> "${DXRMEDIA_FASTSTART_CLIPS}")
+        set_tests_properties(faststart_ffmpeg PROPERTIES DEPENDS "video_test;faststart_test" SKIP_RETURN_CODE 77
+            TIMEOUT 300)
     endif()
 endif()

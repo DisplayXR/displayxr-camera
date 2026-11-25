@@ -128,6 +128,37 @@ bool mp4_write_xmp(const std::string& path, const StereoMeta& meta, std::string*
 bool mp4_write_xmp_packet_fd(int fd, const std::string& packet, std::string* error = nullptr);
 bool mp4_write_xmp_packet(const std::string& path, const std::string& packet, std::string* error = nullptr);
 
+// ------------------------------------------------------------ fast-start copy
+//
+// FORMAT.md 3.2: a published clip is fast start (moov before the media data). Android's
+// MediaMuxer writes moov at the END (it reserves too little room in front), and the
+// in-place post-pass never moves media data, so the reordering happens in the COPY that
+// publishes the file: the private original stays as it is.
+
+struct Mp4FastStartResult {
+	bool copiedAsIs = false;     // moov was already in front: a plain copy
+	bool co64Promoted = false;   // a 32-bit chunk offset table became co64 (offsets past 4 GiB)
+	uint64_t moovBytes = 0;      // the moov written
+	uint64_t bytesWritten = 0;
+};
+
+// Writes a fast-start copy of the finished MP4 `srcFd` (read only; its file offset is not
+// used) into `dstFd` (writable, EMPTY, written by position from 0): top-level boxes in the
+// order [boxes that came before the media data, minus free/skip/wide] (ftyp, ...), moov with
+// every stco / co64 entry moved to where its sample lands (an stco that would overflow
+// becomes co64), [boxes that came after the media data, minus free/skip/wide] (the XMP
+// uuid, ...), then the media data boxes (mdat, 32- or 64-bit size, a size-0 last one) in
+// their source order. Sample bytes are copied unchanged, in 1 MiB chunks; only moov is held
+// in memory; no temporary file. A moov already in front: a plain copy. Fragmented files
+// (moof) and offsets that point outside every mdat are refused.
+// False (with `error`) on ANY failure: the destination then holds a partial file and must
+// not be used; the caller falls back to a plain byte copy. The source is never modified.
+bool mp4_copy_faststart_fd(int srcFd, int dstFd, Mp4FastStartResult* result = nullptr,
+                           std::string* error = nullptr);
+// Path form: `dst` is created (or emptied).
+bool mp4_copy_faststart(const std::string& src, const std::string& dst, Mp4FastStartResult* result = nullptr,
+                        std::string* error = nullptr);
+
 struct Mp4Track {
 	uint32_t trackId = 0;
 	std::string handler;       // 'vide', 'soun', 'meta', ...

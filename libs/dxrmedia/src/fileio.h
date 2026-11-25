@@ -17,6 +17,9 @@ namespace detail {
 // before it. -1 = off. Counts across calls; reset it between scenarios.
 extern long g_failAtOp;
 extern long g_opCount;
+// Tests only: the largest chunk offset an stco keeps in the fast-start copy before it is
+// promoted to co64 (default 0xFFFFFFFF), so the promotion is testable without 4 GiB files.
+extern uint64_t g_stcoLimit;
 
 class Fd {
 public:
