@@ -128,13 +128,33 @@ struct StripReport {
 	int64_t bytesRemoved = 0;         // input size - output size
 };
 
-// FORMAT.md 1.6: the copy that leaves the device (gallery upload). Same file without
-// dxr:Calibration (the per-unit raw intrinsics, distortion and extrinsics); every
+// The same file without dxr:Calibration (the per-unit raw intrinsics, distortion and
+// extrinsics), every image kept; the gallery upload uses make_upload_copy (below),
+// which also drops the images after the pair. Every
 // other XMP field, the EXIF and every image unchanged. An input without
 // dxr:Calibration is copied as is (removedCalibration false). Only files of ours
 // (ReadStatus::Ours) are accepted: a third-party file is not ours to rewrite.
 bool strip_calibration(Bytes in, std::vector<uint8_t>& out, std::string* error = nullptr,
                        StripReport* report = nullptr);
+struct UploadCopyReport {
+	bool removedCalibration = false;
+	int imagesDropped = 0;        // images after the pair (disparity map, raw lens images)
+	int64_t bytesRemoved = 0;
+};
+
+// FORMAT.md 1.6: the copy that is UPLOADED to the gallery. Exactly the rectified pair:
+// an MPF with two images (left primary, right), image 1 byte-identical, image 0's EXIF
+// and other segments kept, its MPF index rewritten for two images. The disparity map
+// and the raw lens images ("keep originals") are dropped, and with them the XMP fields
+// that describe them (dxr:RawIndex, dxr:DisparityMap*) and dxr:Calibration; every other
+// XMP byte is kept. Only our mpf-pair stills are accepted. Read back before returning.
+bool make_upload_copy(Bytes in, std::vector<uint8_t>& out, std::string* error = nullptr,
+                      UploadCopyReport* report = nullptr);
+inline bool make_upload_copy(const std::vector<uint8_t>& in, std::vector<uint8_t>& out,
+                             std::string* error = nullptr, UploadCopyReport* report = nullptr) {
+	return make_upload_copy(Bytes(in.data(), in.size()), out, error, report);
+}
+
 inline bool strip_calibration(const std::vector<uint8_t>& in, std::vector<uint8_t>& out,
                               std::string* error = nullptr, StripReport* report = nullptr) {
 	return strip_calibration(Bytes(in.data(), in.size()), out, error, report);

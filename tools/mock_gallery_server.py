@@ -18,7 +18,9 @@ Test controls (not part of the contract):
                                           unsupported_aspect: exercises the client's notice only; dxr photos are exempt from the
                                           gallery's aspect rule, floor SBS >= 1.0) |
                                           drop_first_upload (the first PUT is answered 200 but not stored, so
-                                          complete says 409 not_uploaded once)
+                                          complete says 409 not_uploaded once) |
+                                          upload_header (the create answer carries uploadHeaders
+                                          {"apikey": <random>} and the PUT is refused 401 without it)
 
 Contract as of displayxr-gallery-pvt#147 (draft). Checks it makes, so a client bug fails loudly: X-DXR-Client present and shaped
 "displayxr-camera/<semver> (android)"; JSON body shape; size limits; the PUT's token,
@@ -43,8 +45,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-STILL_MAX = 40 * 1000 * 1000
-CLIP_MAX = 150 * 1000 * 1000
+STILL_MAX = 40 * 1024 * 1024   # 41,943,040 (binary, as the gallery)
+CLIP_MAX = 100 * 1024 * 1024    # 104,857,600; clips get 415 while video upload is off
 CLIENT_RE = re.compile(r"^displayxr-camera/[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]*)? \(android\)$")
 DXR_NS = b"http://ns.displayxr.org/stereo/1.0/"
 
@@ -85,11 +87,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def error(self, status, code, reason=None, headers=(), message=None):
-        o = {"error": code}
+        o = {"error": code, "message": message or reason or code}  # the gallery always sends a message
         if reason:
             o["reason"] = reason
-        if message:
-            o["message"] = message
         self.send_json(status, o, headers)
 
     def origin(self):
@@ -121,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         if u.path == "/__state":
             with LOCK:
-                self.send_json(200, {k: {kk: vv for kk, vv in d.items() if kk != "data"} for k, d in DRAFTS.items()})
+                self.send_json(200, {k: {kk: vv for kk, vv in d.items() if kk not in ("data", "apikey")} for k, d in DRAFTS.items()})
             return
         if u.path == "/upload":
             q = parse_qs(u.query)
@@ -188,13 +188,19 @@ class Handler(BaseHTTPRequestHandler):
             DRAFTS[draft] = {"status": "created", "bytes": n, "sha256": sha, "contentType": ct, "path": path,
                              "token": token, "claim": claim, "fileName": name, "client": self.headers.get("X-DXR-Client")}
         o = self.origin()
-        self.send_json(201, {
+        answer = {
             "draftId": draft,
             "uploadUrl": "%s/storage/v1/object/upload/sign/%s?token=%s" % (o, path, token),
             "uploadToken": token,
             "claimUrl": "%s/upload?draft=%s#claim=%s" % (o, draft, claim),
             "expiresAt": expires,
-        })
+        }
+        if MODE["mode"] == "upload_header":
+            key = "mock-anon-" + secrets.token_urlsafe(12)
+            with LOCK:
+                DRAFTS[draft]["apikey"] = key
+            answer["uploadHeaders"] = {"apikey": key}
+        self.send_json(201, answer)
 
     def do_PUT(self):
         u = urlsplit(self.path)
@@ -207,6 +213,11 @@ class Handler(BaseHTTPRequestHandler):
             d = DRAFTS.get(draft)
         if not d or d["path"] != path or token != d["token"]:
             return self.error(403, "invalid_signature")
+        if d.get("apikey") is not None:  # the gateway, before storage sees the request
+            if self.headers.get("apikey") != d["apikey"]:
+                return self.error(401, "unauthorized", message="apikey header missing or wrong")
+            with LOCK:
+                d["apikeyChecked"] = True
         if d["status"] != "created":
             return self.error(409, "duplicate")  # x-upsert: false
         if (self.headers.get("x-upsert") or "") != "false":

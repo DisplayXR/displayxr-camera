@@ -3198,9 +3198,10 @@ Java_com_displayxr_camera_MainActivity_nativeOnPostState(JNIEnv *env, jclass, jb
 }
 
 /*!
- * The shareable copy of a still (FORMAT.md 1.6): the gallery item open at
- * @p src_fd (read only, not closed here) written to @p dst without
- * dxr:Calibration. "" on success, else why. The gallery file is never modified.
+ * The upload copy of a still (FORMAT.md 1.6, dxrmedia::make_upload_copy): the
+ * gallery item open at @p src_fd (read only, not closed here) written to @p dst
+ * as the rectified pair only, without dxr:Calibration, the raw lens images or
+ * the disparity map. "" on success, else why. The gallery file is never modified.
  */
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_displayxr_camera_MainActivity_nativeStripForUpload(JNIEnv *env, jclass, jint src_fd, jstring dst)
@@ -3230,9 +3231,9 @@ Java_com_displayxr_camera_MainActivity_nativeStripForUpload(JNIEnv *env, jclass,
 	}
 	std::vector<uint8_t> out;
 	std::string why;
-	dxrmedia::StripReport rep;
+	dxrmedia::UploadCopyReport rep;
 	const int64_t t0 = mono_ns();
-	if (!dxrmedia::strip_calibration(dxrmedia::Bytes(in), out, &why, &rep)) {
+	if (!dxrmedia::make_upload_copy(dxrmedia::Bytes(in), out, &why, &rep)) {
 		return err(why);
 	}
 	const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -3250,7 +3251,8 @@ Java_com_displayxr_camera_MainActivity_nativeStripForUpload(JNIEnv *env, jclass,
 		put += (size_t)k;
 	}
 	close(fd);
-	LOGW("gallery post: shareable copy %.2f MB in %.0f ms (%s)", out.size() / 1048576.0, (mono_ns() - t0) / 1e6,
+	LOGW("gallery post: shareable copy %.2f MB in %.0f ms (the pair only: %d image(s) dropped; %s)",
+	     out.size() / 1048576.0, (mono_ns() - t0) / 1e6, rep.imagesDropped,
 	     rep.removedCalibration ? "dxr:Calibration removed" : "no dxr:Calibration to remove");
 	return env->NewStringUTF("");
 }

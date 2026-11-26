@@ -195,16 +195,22 @@ they do not know. The whole JSON is absent when `dxr:CalibrationSource` is
 ### 1.6 The shareable copy (gallery upload)
 
 `dxr:Calibration` describes one physical unit (raw intrinsics, distortion and
-extrinsics), so it never leaves the device. A still that is posted to the
-DisplayXR Gallery is a copy written for the upload, in the app's cache, without
-that attribute: same MPF images (byte-identical after the first), same EXIF,
-the XMP packet with every other byte kept, `dxr:CalibrationSource` included.
-The MPF index stays valid: image 0's MPEntry size follows the XMP segment's
-change in size, and the other images' offsets move too when the XMP segment
-comes after the MPF segment (MPF offsets are relative to the MPF segment's TIFF
-header, which moves with an XMP segment written before it, as the reference
-writer does). The private original and the gallery file keep the calibration.
-Reference: `dxrmedia::strip_calibration` (`libs/dxrmedia/tests/strip_test.cpp`).
+extrinsics), and the raw lens images ("keep originals") are not for
+publication, so neither leaves the device. A still posted to the DisplayXR
+Gallery is a copy written for the upload, in the app's cache: exactly the
+rectified pair, an MPF with two images (left primary, right; the gallery
+refuses anything else). The disparity map and the raw images are dropped, and
+with them `dxr:RawIndex`, `dxr:DisparityMapIndex`, `dxr:DisparityMapNear`,
+`dxr:DisparityMapFar`, `dxr:DisparityMapEye` and `dxr:Calibration`; every other
+byte of the XMP packet is kept (`dxr:CalibrationSource` included), image 0's
+EXIF and other segments are kept, the right view is byte-identical, and image
+0's MPF index is rewritten for two images. The private original and the gallery
+file keep everything. Reference: `dxrmedia::make_upload_copy`
+(`libs/dxrmedia/tests/strip_test.cpp`); `dxrmedia::strip_calibration` drops the
+calibration alone and keeps every image (MPF offsets move with the XMP
+segment's size: only image 0's size when the XMP segment comes before the MPF
+segment, whose TIFF header is the offsets' origin; the other images' offsets too
+when it comes after).
 
 ## 2. Side-by-side still (export)
 

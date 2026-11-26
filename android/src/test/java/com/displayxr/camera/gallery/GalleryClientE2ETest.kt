@@ -140,7 +140,7 @@ class GalleryClientE2ETest {
     }
 
     @Test fun tooLargeAtTheServer() {
-        // A client that skipped its own gate still gets a plain answer (the draft request says 40 MB + 1).
+        // A client that skipped its own gate still gets a plain answer (the draft request says 40 MiB + 1).
         val big = File.createTempFile("dxr_big", ".jpg").apply { deleteOnExit() }
         java.io.RandomAccessFile(big, "rw").use { it.setLength(GalleryProtocol.STILL_MAX_BYTES + 1) }
         val out = client.post(big, Kind.STILL, "big.jpg", GalleryClient.Cancel()) { _, _ -> }
@@ -177,6 +177,27 @@ class GalleryClientE2ETest {
         val s = state()[(out as Outcome.Posted).draft.draftId] as Map<String, Any?>
         assertEquals("ready", s["status"])
         assertEquals(2.0, s["completes"])
+    }
+
+    @Test fun sendsTheUploadHeadersItIsGiven() {
+        mode("upload_header")
+        val logs = ArrayList<String>()
+        val c = GalleryClient(origin, GalleryProtocol.clientHeader("v0.0.0-1-gabc"), allowLoopbackHttp = true, log = { logs += it })
+        val out = c.post(still(), Kind.STILL, "a.jpg", GalleryClient.Cancel()) { _, _ -> }
+        assertTrue("posted with the apikey header: $out", out is Outcome.Posted)
+        @Suppress("UNCHECKED_CAST")
+        val s = state()[(out as Outcome.Posted).draft.draftId] as Map<String, Any?>
+        assertEquals(true, s["apikeyChecked"])
+        assertTrue(logs.any { it.contains("upload headers: apikey") })
+        assertTrue("header values are never logged", logs.none { it.contains("mock-anon-") })
+        // And the mock really refuses a PUT without it (so the test above means something).
+        val bare = java.net.URL(out.draft.uploadUrl).openConnection() as HttpURLConnection
+        bare.requestMethod = "PUT"
+        bare.doOutput = true
+        bare.setRequestProperty("Content-Type", "image/jpeg")
+        bare.setRequestProperty("x-upsert", "false")
+        bare.outputStream.use { it.write(ByteArray(1)) }
+        assertEquals(401, bare.responseCode)
     }
 
     @Test fun noServerIsNoNetwork() {

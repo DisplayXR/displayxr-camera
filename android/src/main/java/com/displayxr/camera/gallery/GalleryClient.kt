@@ -70,7 +70,8 @@ class GalleryClient(
             is GalleryProtocol.Parsed.Ok -> p.value
             is GalleryProtocol.Parsed.Err -> return fail(p.failure)
         }
-        log("gallery post: draft ${draft.draftId} created (expires ${draft.expiresAt}), ${bytes} B to upload")
+        log("gallery post: draft ${draft.draftId} created (expires ${draft.expiresAt}), ${bytes} B to upload" +
+            if (draft.uploadHeaders.isEmpty()) "" else ", upload headers: ${draft.uploadHeaders.joinToString { it.first }}")
 
         // 2. The bytes, to the signed upload URL. 3. Complete. complete is idempotent
         // (a ready draft answers 200 again), so a dropped answer is asked once more; a

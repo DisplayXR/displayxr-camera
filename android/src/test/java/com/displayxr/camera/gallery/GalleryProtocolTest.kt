@@ -33,8 +33,9 @@ class GalleryProtocolTest {
         assertEquals(Gate.TooLarge(Kind.CLIP), GalleryProtocol.gate("video/mp4", GalleryProtocol.CLIP_MAX_BYTES + 1, videoEnabled = true))
         assertEquals(Gate.Unsupported, GalleryProtocol.gate("image/png", 1000))
         assertEquals(Gate.Unsupported, GalleryProtocol.gate("image/jpeg", 0))
-        assertEquals(40_000_000L, GalleryProtocol.STILL_MAX_BYTES)
-        assertEquals(150_000_000L, GalleryProtocol.CLIP_MAX_BYTES)
+        assertEquals(41_943_040L, GalleryProtocol.STILL_MAX_BYTES)  // 40 MiB
+        assertEquals(104_857_600L, GalleryProtocol.CLIP_MAX_BYTES)  // 100 MiB
+        assertEquals(Gate.Ok(Kind.STILL), GalleryProtocol.gate("image/jpeg", 41_000_000)) // over 40 MB decimal, under 40 MiB
     }
 
     @Test fun clientHeader() {
@@ -96,7 +97,8 @@ class GalleryProtocolTest {
     @Test fun errors() {
         fun f(st: Int, body: String?, ra: String? = null) =
             (GalleryProtocol.parseDraft(st, body, ra, origin, false, 0) as Parsed.Err).failure
-        assertEquals(Why.PROTOCOL, f(400, """{"error":"bad_request"}""").why)
+        assertEquals(Why.PROTOCOL, f(400, """{"error":"bad_request","message":"fields"}""").why)
+        assertEquals("rate_limited", f(429, """{"code":"rate_limited"}""").code) // the `code` fallback
         assertEquals(Why.TOO_LARGE, f(413, """{"error":"too_large"}""").why)
         assertEquals(Why.NOT_ACCEPTED, f(415, """{"error":"unsupported_kind"}""").why)
         val rl = f(429, """{"error":"rate_limited"}""", "120")
@@ -173,6 +175,25 @@ class GalleryProtocolTest {
         assertEquals("https://p.supabase.co/storage/v1/object/upload/sign/b/p.jpg?token=a+b", bare.url)
         val bearer = GalleryProtocol.upload(d, Kind.STILL, GalleryProtocol.UploadAuth.URL_TOKEN_AND_BEARER)
         assertTrue(bearer.headers.contains("Authorization" to "Bearer tok"))
+    }
+
+    @Test fun uploadHeaders() {
+        val body = """{"draftId":"0f8c6b1e-3a3d-4d7e-9b6c-2f5e1d0a9b8c","uploadUrl":"https://p.supabase.co/storage/v1/object/upload/sign/b/x.jpg?token=tok","uploadToken":"tok","claimUrl":"$origin/upload?draft=x#claim=c","expiresAt":"e","uploadHeaders":{"apikey":"anon-123","cache-control":"no-store"}}"""
+        val d = (GalleryProtocol.parseDraft(201, body, null, origin, false, 0) as Parsed.Ok).value
+        assertEquals(listOf("apikey" to "anon-123", "cache-control" to "no-store"), d.uploadHeaders)
+        assertFalse("values never printed", d.toString().contains("anon-123"))
+        val u = GalleryProtocol.upload(d, Kind.STILL)
+        assertTrue(u.headers.contains("apikey" to "anon-123"))
+        assertEquals(listOf("no-store"), u.headers.filter { it.first.equals("cache-control", true) }.map { it.second })
+        assertTrue(u.headers.contains("x-upsert" to "false") && u.headers.contains("Content-Type" to "image/jpeg"))
+        // Absent: none. Malformed, or one of the PUT's own headers, or a header injection: refused.
+        assertEquals(emptyList<Pair<String, String>>(), (GalleryProtocol.parseDraft(201, draftJson(), null, origin, false, 0) as Parsed.Ok).value.uploadHeaders)
+        for (bad in listOf("\"uploadHeaders\":[1]", "\"uploadHeaders\":{\"apikey\":5}", "\"uploadHeaders\":{\"x-upsert\":\"true\"}",
+                "\"uploadHeaders\":{\"Content-Type\":\"text/html\"}", "\"uploadHeaders\":{\"a b\":\"x\"}", "\"uploadHeaders\":{\"k\":\"v\\r\\nX: y\"}")) {
+            val j = draftJson().dropLast(1) + "," + bad + "}"
+            val p = GalleryProtocol.parseDraft(201, j, null, origin, false, 0)
+            assertEquals(bad, "bad_uploadHeaders", (p as Parsed.Err).failure.code)
+        }
     }
 
     @Test fun progressAndRedaction() {

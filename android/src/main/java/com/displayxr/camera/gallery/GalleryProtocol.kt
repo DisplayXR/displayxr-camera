@@ -18,10 +18,10 @@ object GalleryProtocol {
     /** Production origin; a debug build may override it at run time (GalleryPoster). */
     const val DEFAULT_ORIGIN = "https://displayxr-gallery.vercel.app"
 
-    // Limits of the contract, decimal megabytes (the server is the authority:
-    // its 413 is handled the same way).
-    const val STILL_MAX_BYTES = 40L * 1000 * 1000
-    const val CLIP_MAX_BYTES = 150L * 1000 * 1000
+    // Limits of the contract, binary (the server is the authority: its 413 is
+    // handled the same way). Clips get 415 while the gallery's video upload is off.
+    const val STILL_MAX_BYTES = 40L * 1024 * 1024  // 41,943,040
+    const val CLIP_MAX_BYTES = 100L * 1024 * 1024  // 104,857,600
 
     /** v1 posts stills only: the gallery's video upload is off. */
     const val VIDEO_ENABLED = false
@@ -112,6 +112,8 @@ object GalleryProtocol {
         val uploadToken: String,
         val claimUrl: String,
         val expiresAt: String,
+        /** Optional extra headers for the PUT (create answer's `uploadHeaders`), e.g. a gateway's apikey. */
+        val uploadHeaders: List<Pair<String, String>> = emptyList(),
     ) {
         // Never print the token or the claim URL (they are the draft's keys).
         override fun toString() = "Draft($draftId, expires $expiresAt)"
@@ -141,7 +143,18 @@ object GalleryProtocol {
         if (status != 201) return Parsed.Err(failureFor(Step.CREATE, status, body, retryAfter, nowMs))
         val o = Json.obj(body) ?: return Parsed.Err(Failure(Why.PROTOCOL, Step.CREATE, status, "bad_json"))
         fun s(k: String) = o[k] as? String ?: ""
-        val d = Draft(s("draftId"), s("uploadUrl"), s("uploadToken"), s("claimUrl"), s("expiresAt"))
+        val extra = ArrayList<Pair<String, String>>()
+        when (val h = o["uploadHeaders"]) {
+            null -> {}
+            is Map<*, *> -> for ((k, v) in h) {
+                if (k !is String || v !is String || !headerOk(k, v)) {
+                    return Parsed.Err(Failure(Why.PROTOCOL, Step.CREATE, status, "bad_uploadHeaders"))
+                }
+                extra += k to v
+            }
+            else -> return Parsed.Err(Failure(Why.PROTOCOL, Step.CREATE, status, "bad_uploadHeaders"))
+        }
+        val d = Draft(s("draftId"), s("uploadUrl"), s("uploadToken"), s("claimUrl"), s("expiresAt"), extra)
         val bad = when {
             !ID.matches(d.draftId) -> "draftId"
             !urlAllowed(d.uploadUrl, allowLoopbackHttp) -> "uploadUrl"
@@ -171,6 +184,15 @@ object GalleryProtocol {
 
     data class Upload(val url: String, val headers: List<Pair<String, String>>)
 
+    // The PUT's own headers: the answer may add others, never replace these.
+    private val RESERVED = setOf("content-type", "x-upsert", "content-length", "host", "x-dxr-client", "transfer-encoding",
+        "connection")
+    private val TOKEN = Regex("^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$")
+
+    /** An `uploadHeaders` entry the client will send: a valid name, not one it sets itself, a one-line value. */
+    fun headerOk(name: String, value: String) = TOKEN.matches(name) && name.lowercase(Locale.ROOT) !in RESERVED &&
+        value.length <= 4096 && value.none { it == '\r' || it == '\n' || it < ' ' && it != '\t' }
+
     fun upload(d: Draft, kind: Kind, auth: UploadAuth = UploadAuth.URL_TOKEN): Upload {
         var url = d.uploadUrl
         val hasToken = Regex("[?&]token=").containsMatchIn(url)
@@ -179,10 +201,15 @@ object GalleryProtocol {
         }
         val h = mutableListOf("Content-Type" to kind.contentType, "x-upsert" to "false", "cache-control" to "max-age=3600")
         if (auth == UploadAuth.URL_TOKEN_AND_BEARER && d.uploadToken.isNotEmpty()) h += "Authorization" to "Bearer ${d.uploadToken}"
+        // The answer's uploadHeaders (e.g. {"apikey": ...}); a name it gives wins over our cache-control / Authorization.
+        for ((k, v) in d.uploadHeaders) {
+            h.removeAll { it.first.equals(k, ignoreCase = true) }
+            h += k to v
+        }
         return Upload(url, h)
     }
 
-    /** An HTTP error of [step] as a Failure. The body is `{"error": code, "reason"?: text}` (or `code`). */
+    /** An HTTP error of [step] as a Failure. The body is `{"error": code, "message": text, "reason"?: code}` (422 invalid); `code` is accepted too. */
     fun failureFor(step: Step, status: Int, body: String?, retryAfter: String?, nowMs: Long): Failure {
         val o = Json.obj(body)
         val code = (o?.get("error") as? String) ?: (o?.get("code") as? String) ?: ""
@@ -224,7 +251,7 @@ object GalleryProtocol {
     /** The one-line notice for a failure: what happened and what to do. */
     fun notice(f: Failure): String = when (f.why) {
         Why.NO_NETWORK -> "No network. Connect and try again."
-        Why.TOO_LARGE -> "This photo is too large for the gallery (${STILL_MAX_BYTES / 1_000_000} MB at most)."
+        Why.TOO_LARGE -> "This photo is too large for the gallery (${STILL_MAX_BYTES shr 20} MB at most)."
         Why.RATE_LIMITED -> if (f.retryAfterS != null && f.retryAfterS > 0)
             "The gallery is busy. Try again in ${formatWait(f.retryAfterS)}."
         else "The gallery is busy. Try again in a few minutes."

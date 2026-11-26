@@ -223,6 +223,76 @@ void xmp_after_mpf_little_endian() {
 	CHECK(b.images.size() == 2 && b.images[1].offset == a.images[1].offset - (f.size() - out.size()));
 }
 
+// The gallery upload: exactly the rectified pair, whatever the original carries.
+void upload_copy() {
+	const auto L = make_jpeg(W, H, 0), R = make_jpeg(W, H, 8), D = make_jpeg(W / 4, H / 4, 2, 1, 95);
+	const auto RL = make_jpeg(W, H, 3), RR = make_jpeg(W, H, 11);
+	StillInputs in;
+	in.left = L;
+	in.right = R;
+	in.disparityMap = D;
+	in.rawLeft = RL;
+	in.rawRight = RR;
+	std::vector<uint8_t> f, out;
+	std::string err;
+	CHECK_MSG(write_still(in, full_meta(), f, &err), err);
+	const std::vector<uint8_t> keep = f;
+	const StillFile a = read_still(f);
+	CHECK(a.images.size() == 5 && a.meta.stereo.rawIndex && a.meta.stereo.disparityMapIndex);
+	UploadCopyReport rep;
+	CHECK_MSG(make_upload_copy(f, out, &err, &rep), err);
+	CHECK(rep.removedCalibration && rep.imagesDropped == 3 && rep.bytesRemoved == (int64_t)(f.size() - out.size()));
+	CHECK(f == keep);
+	write_file(out_path("upload_copy.jpg"), out);
+	const StillFile b = read_still(out);
+	CHECK_MSG(b.status == ReadStatus::Ours, b.error);
+	CHECK(b.hasMpf && b.hasExif && b.images.size() == 2 && b.warnings.empty());
+	CHECK(b.images[0].offset == 0 && b.images[1].offset + b.images[1].size == out.size());  // no gap, nothing after
+	CHECK(b.images[0].attribute == 0x20020002u && b.images[1].attribute == 0x00020002u);
+	// Both views decode to the original pixels; the right view is the same bytes.
+	for (size_t i = 0; i < 2; ++i) {
+		const auto x = image(f, a.images[i]), y = image(out, b.images[i]);
+		const auto py = decode(y.data(), y.size());
+		CHECK_MSG(!py.empty(), "image " + std::to_string(i) + " does not decode");
+		CHECK(decode(x.data(), x.size()) == py);
+		if (i == 1) CHECK(x == y);
+	}
+	CHECK(!b.disparityMap() && !b.rawLeft() && !b.rawRight());
+	// The dropped fields are gone; every summary field reads as before.
+	const StereoMeta& m = b.meta.stereo;
+	CHECK(!m.calibration && m.calibrationJson.empty());
+	CHECK(!m.rawIndex && !m.disparityMapIndex && !m.disparityMapNear && !m.disparityMapFar && m.disparityMapEye.empty());
+	std::string rest;
+	for (const char* k : {"Calibration", "RawIndex", "DisparityMapIndex", "DisparityMapNear", "DisparityMapFar", "DisparityMapEye"})
+		CHECK(xmp_remove_field(b.xmpPacket, k, rest) == 0);
+	StereoMeta want = without_calibration(a.meta.stereo);
+	want.disparityMapNear.reset();
+	want.disparityMapFar.reset();
+	want.disparityMapEye.clear();
+	check_stereo_equal(want, m);
+	CHECK(m.version == a.meta.stereo.version && m.layout == "mpf-pair");
+	CHECK(m.eyeWidth == 320 && m.eyeHeight == 180 && m.baselineMm == a.meta.stereo.baselineMm);
+	CHECK(m.convergence == a.meta.stereo.convergence && m.calibrationSource == "measured");
+	check_exif_equal(a.meta.exif, b.meta.exif);
+	CHECK(exif_segment(out) == exif_segment(f));
+	// A pair without extras: still two images, Calibration gone.
+	in.disparityMap = Bytes();
+	in.rawLeft = in.rawRight = Bytes();
+	StillMeta pm = full_meta();
+	pm.stereo.disparityMapNear.reset();
+	pm.stereo.disparityMapFar.reset();
+	pm.stereo.disparityMapEye.clear();
+	CHECK(write_still(in, pm, f, &err));
+	CHECK_MSG(make_upload_copy(f, out, &err, &rep), err);
+	CHECK(rep.imagesDropped == 0 && read_still(out).images.size() == 2 && !read_still(out).meta.stereo.calibration);
+	// Refusals: a mono JPEG, a side-by-side still, a third-party file.
+	std::vector<uint8_t> sbsf;
+	const auto S = make_jpeg(2 * W, H, 0);
+	CHECK(write_sbs_still(S, full_meta(), sbsf, &err));
+	CHECK(!make_upload_copy(sbsf, out, &err) && out.empty());
+	CHECK(!make_upload_copy(L, out, &err) && out.empty());
+}
+
 void refusals() {
 	std::vector<uint8_t> out;
 	std::string err;
@@ -265,6 +335,7 @@ int main() {
 	minimal_pair();
 	element_form();
 	xmp_after_mpf_little_endian();
+	upload_copy();
 	refusals();
 	return test_finish("strip_test");
 }

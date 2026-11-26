@@ -639,6 +639,104 @@ bool strip_calibration(Bytes in, std::vector<uint8_t>& out, std::string* error, 
 	return true;
 }
 
+const char* const kUploadDroppedFields[] = {
+	"Calibration",                                                  // per-unit lens data (FORMAT.md 1.6)
+	"RawIndex",                                                     // the raw lens images are not uploaded
+	"DisparityMapIndex", "DisparityMapNear", "DisparityMapFar", "DisparityMapEye",  // nor the disparity map
+};
+
+bool make_upload_copy(Bytes in, std::vector<uint8_t>& out, std::string* error, UploadCopyReport* report) {
+	out.clear();
+	if (report) *report = UploadCopyReport();
+	const StillFile f = read_still(in);
+	if (f.status != ReadStatus::Ours) {
+		fail(error, f.status == ReadStatus::Invalid ? "not a readable still: " + f.error : "not a DisplayXR still");
+		return false;
+	}
+	if (!f.hasMpf || f.images.size() < 2 || f.meta.stereo.layout != "mpf-pair") {
+		fail(error, "not an MPF stereo pair (dxr:Layout mpf-pair with two images)");
+		return false;
+	}
+	// The XMP without the dropped fields; every other byte of the packet kept.
+	std::string packet = f.xmpPacket;
+	int removedCal = 0;
+	for (const char* k : kUploadDroppedFields) {
+		std::string next;
+		const int n = xmp_remove_field(packet, k, next);
+		if (n > 0) packet = std::move(next);
+		if (std::strcmp(k, "Calibration") == 0) removedCal = n;
+	}
+
+	// Image 0's header rebuilt: XMP replaced, MPF index rewritten for two images; the
+	// rest of image 0 (EXIF, other segments, scan data) and image 1 copied as they are.
+	const ImageSpan &s0 = f.images[0], &s1 = f.images[1];
+	const uint8_t* b0 = in.data + s0.offset;
+	std::vector<Segment> segs;
+	size_t sos = 0;
+	std::string err;
+	if (!scanHeader(b0, (size_t)s0.size, segs, sos, err)) { fail(error, err); return false; }
+	std::vector<uint8_t> xmpPayload(kXmpSig, kXmpSig + sizeof(kXmpSig));
+	xmpPayload.insert(xmpPayload.end(), packet.begin(), packet.end());
+	const std::vector<MpEntryW> blank(2, MpEntryW{0, 0, 0});
+	const std::vector<uint8_t> mpfProbe = mpfPayload(0, blank, f.meta.stereo.baselineMm);  // size independent of values
+	std::vector<uint8_t> head = {0xFF, 0xD8};
+	size_t mpfAt = 0;
+	bool xmpDone = false, mpfDone = false;
+	for (const Segment& sg : segs) {
+		if (!xmpDone && sg.marker == 0xE1 && payloadStarts(b0, sg, kXmpSig, sizeof(kXmpSig))) {
+			if (!appendSegment(head, 0xE1, xmpPayload)) { fail(error, "XMP packet over 64 KB"); return false; }
+			xmpDone = true;
+		} else if (!mpfDone && sg.marker == 0xE2 && payloadStarts(b0, sg, kMpfSig, 4)) {
+			mpfAt = head.size();
+			if (!appendSegment(head, 0xE2, mpfProbe)) { fail(error, "MPF segment over 64 KB"); return false; }
+			mpfDone = true;
+		} else if (!(sg.marker == 0xE2 && payloadStarts(b0, sg, kMpfSig, 4))) {
+			head.insert(head.end(), b0 + sg.pos, b0 + sg.end);
+		}
+	}
+	if (!xmpDone || !mpfDone) { fail(error, "image 0 has no XMP or no MPF segment"); return false; }
+	const size_t tail0 = (size_t)s0.size - sos;  // SOS .. EOI
+	const uint64_t size0 = head.size() + tail0;
+	const uint64_t tiffBase = mpfAt + 8;  // FF E2 len len "MPF\0"
+	if (size0 + s1.size > 0xFFFFFFFFull) { fail(error, "file over 4 GB"); return false; }
+	std::vector<MpEntryW> entries = {
+	    MpEntryW{s0.attribute ? s0.attribute : kAttrPrimaryDisparity, (uint32_t)size0, 0},
+	    MpEntryW{s1.attribute ? s1.attribute : kAttrDisparity, (uint32_t)s1.size, (uint32_t)(size0 - tiffBase)},
+	};
+	const std::vector<uint8_t> mpf = mpfPayload(0, entries, f.meta.stereo.baselineMm);
+	if (mpf.size() != mpfProbe.size()) { fail(error, "internal: MPF size changed"); return false; }
+	std::copy(mpf.begin(), mpf.end(), head.begin() + (long)mpfAt + 4);
+
+	out.reserve((size_t)(size0 + s1.size));
+	out.insert(out.end(), head.begin(), head.end());
+	out.insert(out.end(), b0 + sos, b0 + s0.size);
+	out.insert(out.end(), in.data + s1.offset, in.data + s1.offset + s1.size);
+
+	// Read it back: ours, exactly the pair, the right view untouched, nothing dropped left.
+	const StillFile g = read_still(out);
+	StereoMeta m;
+	xmp_parse(g.xmpPacket, m);
+	bool ok = g.status == ReadStatus::Ours && g.hasMpf && g.images.size() == 2 && g.warnings.empty() &&
+	          g.images[1].size == s1.size &&
+	          std::memcmp(out.data() + g.images[1].offset, in.data + s1.offset, (size_t)s1.size) == 0 &&
+	          !m.calibration && m.calibrationJson.empty() && !m.rawIndex && !m.disparityMapIndex;
+	for (const char* k : kUploadDroppedFields) {
+		std::string rest;
+		ok = ok && xmp_remove_field(g.xmpPacket, k, rest) == 0;
+	}
+	if (!ok) {
+		fail(error, "internal: the upload copy does not read back as a clean pair (" + g.error + ")");
+		out.clear();
+		return false;
+	}
+	if (report) {
+		report->removedCalibration = removedCal > 0;
+		report->imagesDropped = (int)f.images.size() - 2;
+		report->bytesRemoved = (int64_t)in.size - (int64_t)out.size();
+	}
+	return true;
+}
+
 StillFile read_still_file(const std::string& path) {
 	std::ifstream in(path, std::ios::binary);
 	if (!in) return invalid(StillFile(), "cannot open " + path);

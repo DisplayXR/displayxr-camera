@@ -111,8 +111,9 @@ draft); the camera side is `android/.../gallery/` (`GalleryProtocol` pure,
 `GalleryClient` HTTP, `GalleryPoster` on the device), host-tested against
 `tools/mock_gallery_server.py`.
 
-1. The shareable copy: the published still without `dxr:Calibration`
-   (FORMAT.md 1.6), in the app's cache, deleted after the post.
+1. The upload copy: the published still as the rectified pair only (MPF with two
+   images), without `dxr:Calibration`, the raw lens images, the disparity map and
+   their XMP fields (FORMAT.md 1.6), in the app's cache, deleted after the post.
 2. `POST {origin}/api/camera-drafts` (`X-DXR-Client: displayxr-camera/<semver>
    (android)`), body `{kind, contentType, bytes, sha256, fileName}` -> 201
    `{draftId, uploadUrl, uploadToken, claimUrl, expiresAt}`.
@@ -122,7 +123,10 @@ draft); the camera side is `android/.../gallery/` (`GalleryProtocol` pure,
    `uploadToSignedUrl` PUTs raw bytes to `/object/upload/sign/<bucket>/<path>?token=`
    with `x-upsert`, `content-type`, `cache-control`). If a URL comes without it, the
    client adds `?token=uploadToken`; `UploadAuth.URL_TOKEN_AND_BEARER` also sends
-   `Authorization: Bearer` should a gateway want it.
+   `Authorization: Bearer` should a gateway want it. An optional `uploadHeaders`
+   object in the create answer (e.g. `{"apikey": "<anon key>"}` if the Supabase
+   gateway turns out to need one) is sent as is on the PUT; no key is built into
+   the app and header values are never logged.
 4. `POST .../<draftId>/complete` -> 200 `{status: "ready"}`. Idempotent: asked once
    more when its answer is lost; 409 `not_uploaded` -> PUT once more, then complete;
    422 `not_ours` / `invalid` (`reason`) -> a plain notice. Photos with dxr
@@ -140,8 +144,8 @@ Origin: a build setting (`BuildConfig.GALLERY_ORIGIN`, default
 `https://displayxr-gallery.vercel.app`, `-PdxrcamGalleryOrigin=`); a debug build
 also reads `debug.dxrcam.gallery_origin` (e.g. `http://localhost:3000` through
 `adb reverse`, `tools/device_post_check.sh`). HTTPS only; cleartext to localhost in
-debug builds only (network security config). Limits: still 40 MB, clip 150 MB
-(decimal). Errors -> one-line notices: no network, too large, rate limited (with
+debug builds only (network security config). Limits: still 40 MiB (41,943,040 B),
+clip 100 MiB (104,857,600 B; clips are refused anyway while video is off). Errors -> one-line notices: no network, too large, rate limited (with
 the Retry-After wait), gallery unavailable (503 / 5xx), not accepted. The post runs
 on its own thread for the process: it outlives Review, a tap on the busy button
 ("Uploading… 42 %") cancels it, and it dies with the process (the stale copy is
