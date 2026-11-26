@@ -69,6 +69,7 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/camui_overlay.cpp
     ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/convergence.cpp
+    ${REPO_ROOT}/src/near_probe.cpp
     ${REPO_ROOT}/src/debug_hud.cpp
     ${REPO_ROOT}/src/depth_math.cpp
     ${REPO_ROOT}/src/focus_controller.cpp
@@ -111,6 +112,7 @@ target_compile_options(displayxr_camera PRIVATE -Wall -Wno-unused-function)
 set_source_files_properties(
     ${REPO_ROOT}/src/stereo_rectify.cpp
     ${REPO_ROOT}/src/convergence.cpp
+    ${REPO_ROOT}/src/near_probe.cpp
     ${REPO_ROOT}/src/depth_math.cpp
     ${REPO_ROOT}/src/thumbnail.cpp
     ${REPO_ROOT}/src/jpeg_encode.cpp

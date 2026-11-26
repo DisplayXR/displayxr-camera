@@ -58,14 +58,20 @@ main()
 		s.conv.far_d = 0.0f;
 		s.applied_convergence = 0.03f;
 		s.convergence_valid = true;
+		CHECK(!build_ui_inputs(s).meter.visible); // the meter shows the meter's range, not the rule's
+		s.conv.meter_valid = true;
+		s.conv.meter_near_d = 0.06f;
+		s.conv.meter_far_d = 0.0f;
 		UiInputs u = build_ui_inputs(s);
 		CHECK(u.meter.visible);
-		// Bar from -1.5*0.08 = -0.12 (far) to +1.5*0.06 = +0.09 (near), span 0.21.
-		CHECK_NEAR(u.meter.screen, 0.12 / 0.21, 1e-5);
-		CHECK_NEAR(u.meter.comfort_far, (0.12 - 0.08) / 0.21, 1e-5);
-		CHECK_NEAR(u.meter.comfort_near, (0.12 + 0.06) / 0.21, 1e-5);
-		CHECK_NEAR(u.meter.scene_near, (0.12 + 0.03) / 0.21, 1e-5); // near - c = +0.03
-		CHECK_NEAR(u.meter.scene_far, (0.12 - 0.03) / 0.21, 1e-5);  // far - c = -0.03
+		// -1.5*0.08 = -0.12 (far end) .. +0.06 (the box's near edge) on 0 .. 0.75,
+		// i.e. 0.75 / 0.18 per eye width; the warn zone 0.06 .. 0.18 on 0.75 .. 1.
+		const double k = 0.75 / 0.18;
+		CHECK_NEAR(u.meter.screen, 0.12 * k, 1e-5);
+		CHECK_NEAR(u.meter.comfort_far, (0.12 - 0.08) * k, 1e-5);
+		CHECK_NEAR(u.meter.comfort_near, 0.75, 1e-5);
+		CHECK_NEAR(u.meter.scene_near, (0.12 + 0.03) * k, 1e-5); // near - c = +0.03
+		CHECK_NEAR(u.meter.scene_far, (0.12 - 0.03) * k, 1e-5);  // far - c = -0.03
 		CHECK(u.meter.comfort_far < u.meter.screen && u.meter.screen < u.meter.comfort_near);
 		CHECK(u.warning.kind == UiWarning::None);
 	}
@@ -73,8 +79,9 @@ main()
 	{
 		UiSources s = base();
 		s.conv.measured = true;
-		s.conv.near_d = 0.20f; // ~0.16 m away at f 1025.6, B 45 mm
-		s.conv.far_d = 0.08f;
+		s.conv.meter_valid = true;
+		s.conv.near_d = s.conv.meter_near_d = 0.20f; // ~0.16 m away at f 1025.6, B 45 mm
+		s.conv.far_d = s.conv.meter_far_d = 0.08f;
 		s.applied_convergence = 0.08f;
 		s.convergence_valid = true;
 		UiInputs u = build_ui_inputs(s);
@@ -91,8 +98,8 @@ main()
 		s.camera.can_flip = true;
 		const double z_now = 1025.6 * 0.04515 / (0.20 * 1280);
 		CHECK_NEAR(u.warning.suggest_m, z_now * 0.20 / (0.08 + 0.06), 1e-4);
-		s.conv.near_d = 0.10f;
-		s.conv.far_d = -0.10f; // span 0.20 > 0.14 budget, near within bounds
+		s.conv.near_d = s.conv.meter_near_d = 0.10f;
+		s.conv.far_d = s.conv.meter_far_d = -0.10f; // span 0.20 > 0.14 budget, near within bounds
 		s.applied_convergence = 0.05f;
 		CHECK(build_ui_inputs(s).warning.kind == UiWarning::TooDeep);
 	}

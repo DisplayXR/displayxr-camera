@@ -10,6 +10,7 @@
 #include "convergence.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -19,9 +20,11 @@ namespace {
 
 constexpr uint32_t kGx = U_STEREO_AUTO_GRID_X;
 constexpr uint32_t kGy = U_STEREO_AUTO_GRID_Y;
+static_assert(kNearGridX == U_STEREO_AUTO_GRID_X && kNearGridY == U_STEREO_AUTO_GRID_Y,
+              "the meter's near search reads the rule's grids");
+static_assert(U_STEREO_AUTO_BLOCKS_X == 32 && U_STEREO_AUTO_BLOCKS_Y == 6, "near_probe.cpp uses the rule's blocks");
 
-//! Disparity search of the estimate, fraction of the eye width (the runtime's default).
-constexpr double kMaxSearchFrac = 0.2;
+constexpr double kMaxSearchFrac = kRuleSearchFrac;
 
 //! Fallback comfort bounds when the runtime does not report XR_DXR_stereo_comfort:
 //! fractions of the eye width (≈ Percival's 1/3 D at 0.5 m on a 0.27 m wide canvas).
@@ -186,6 +189,7 @@ Convergence::reset(uint64_t stream_generation)
 	held_have_ = false;
 	manual_ = false;
 	last_have_ = false;
+	near_env_.reset();
 	const ConvStatus keep = st_;
 	st_ = ConvStatus();
 	st_.comfort_front = keep.comfort_front;
@@ -353,6 +357,9 @@ Convergence::probe(const float *left, const float *right, uint64_t now_ns)
 {
 	struct u_stereo_disparity_estimate e;
 	const bool ok = u_stereo_auto_estimate(left, right, kMaxSearchFrac, &e);
+	const auto w0 = std::chrono::steady_clock::now();
+	const NearEstimate wide = near_probe_estimate(left, right);
+	const float wide_ms = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - w0).count();
 
 	std::lock_guard<std::mutex> lk(mutex_);
 	st_.probes++;
@@ -405,6 +412,8 @@ Convergence::probe(const float *left, const float *right, uint64_t now_ns)
 		st_.near_d = file_from_runtime(e.near_d);
 		st_.far_d = file_from_runtime(e.far_d);
 	}
+	st_.wide_ms = wide_ms;
+	update_meter(wide, now_ns);
 	if (have_target) {
 		st_.screen_d = screen_file;
 		st_.target = target;
@@ -452,6 +461,40 @@ Convergence::probe(const float *left, const float *right, uint64_t now_ns)
 		u_lift_autoconv_filter_measure(&filter_, &fparams_, &le, now_ns);
 	}
 	st_.cuts = filter_.cuts;
+}
+
+void
+Convergence::update_meter(const NearEstimate &wide, uint64_t now_ns)
+{
+	// The near end: the nearer of the rule's p95 and the wide search's nearest
+	// coherent group (the wide search sees what the rule cannot: content
+	// beyond its +-20 % search, and small near objects below its percentile).
+	st_.wide_near_d = wide.valid ? wide.near_d : 0.0f;
+	st_.wide_blocks = wide.blocks;
+	NearSample smp;
+	if (st_.measured) {
+		smp.valid = true;
+		smp.near_d = st_.near_d;
+	}
+	if (wide.valid && (!smp.valid || wide.near_d > smp.near_d)) {
+		smp.valid = true;
+		smp.near_d = wide.near_d;
+		smp.saturated = wide.saturated;
+	}
+	std::copy(wide.near_mask, wide.near_mask + 6, smp.near_mask);
+	std::copy(wide.unmatched_mask, wide.unmatched_mask + 6, smp.unmatched_mask);
+	near_env_.update(smp, now_ns);
+	if (st_.measured) {
+		st_.meter_far_d = st_.far_d;
+	} else if (wide.valid) {
+		st_.meter_far_d = wide.far_d;
+	}
+	st_.meter_valid = near_env_.have();
+	st_.meter_near_d = near_env_.value();
+	st_.near_saturated = near_env_.saturated();
+	if (st_.meter_valid && st_.meter_far_d > st_.meter_near_d) {
+		st_.meter_far_d = st_.meter_near_d;
+	}
 }
 
 bool

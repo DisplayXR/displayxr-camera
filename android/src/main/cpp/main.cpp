@@ -1055,7 +1055,8 @@ struct Run
 				g_conv.probe(gl.data(), gr.data(), (uint64_t)mono_ns());
 				cost_sum += mono_ns() - t0;
 				if (++cost_n == 50) {
-					LOGI("convergence: probe cost %.2f ms (grids + estimate + filter)", cost_sum / 50 / 1e6);
+					LOGI("convergence: probe cost %.2f ms (grids + estimate + meter's wide near search %.2f ms + filter)",
+					     cost_sum / 50 / 1e6, g_conv.status().wide_ms);
 					cost_sum = 0;
 					cost_n = 0;
 				}
@@ -2763,9 +2764,11 @@ struct Run
 		              s.comfort_behind > 100 ? 9999.0f : s.comfort_behind * 100,
 		              s.comfort_from_runtime ? "XR_DXR_stereo_comfort" : "fixed", s.cap * 100);
 		if (ui.meter.visible) {
-			std::snprintf(l[6], sizeof(l[6]), "meter (0 far..1 near): comfort %.2f-%.2f scene %.2f-%.2f screen %.2f",
+			std::snprintf(l[6], sizeof(l[6]),
+			              "meter (0 far..1 near): comfort %.2f-%.2f scene %.2f-%.2f screen %.2f | near %s%s (wide %s, %u blk)",
 			              ui.meter.comfort_far, ui.meter.comfort_near, ui.meter.scene_far, ui.meter.scene_near,
-			              ui.meter.screen);
+			              ui.meter.screen, fmt_d(s.meter_near_d, ew).c_str(), s.near_saturated ? " SAT" : "",
+			              fmt_d(s.wide_near_d, ew).c_str(), s.wide_blocks);
 		} else {
 			std::snprintf(l[6], sizeof(l[6]), "meter hidden (no estimate)");
 		}

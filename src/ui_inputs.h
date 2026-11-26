@@ -24,9 +24,20 @@
  * convert with that rect at integration (same pixels, different origin/scale).
  *
  * Depth meter: fractions of the bar, 0 = FAR end (top), 1 = NEAR end (bottom),
- * on the ON-SCREEN disparity d - c (eye widths): 0 at the screen plane, > 0 in
- * front. The bar spans 1.5x the comfort bounds each way, so the comfort box
- * sits inside it; the scene's range and the screen tick are placed on it.
+ * on the ON-SCREEN disparity x = d - c (eye widths, what the viewer feels):
+ * 0 at the screen plane, > 0 in front. With the runtime's comfort bounds
+ * front f and behind b (meter_fraction):
+ *
+ *   x = -1.5 b .. f   -> 0 .. kMeterBoxEnd (0.75), one linear scale: the far
+ *                        overshoot (half a bound), the comfortable box and the
+ *                        screen tick keep their true proportions;
+ *   x = f .. 3 f      -> 0.75 .. 1: the NEAR warn zone, a quarter of the bar
+ *                        (105 px of 420), so "too near" fills visibly;
+ *   x >= 3 f, or the nearest content beyond the meter's search
+ *   (ConvStatus::near_saturated)  -> pegged at 1.
+ *
+ * Before this the bar was +-1.5 bounds each way: the near warn zone was a
+ * sixth of the bar and pegged at 1.5 f.
  */
 
 #pragma once
@@ -140,7 +151,14 @@ struct UiSources
 UiInputs
 build_ui_inputs(const UiSources &s);
 
-//! Bar position (0 far .. 1 near) of an on-screen disparity, for the given comfort bounds.
+//! Where the comfortable box ends on the bar (its near edge).
+constexpr float kMeterBoxEnd = 0.75f;
+//! The near warn zone spans front .. kMeterNearPeg * front.
+constexpr float kMeterNearPeg = 3.0f;
+//! TOO NEAR when the nearest content is this far past the front bound (a clear margin, not a flicker at the edge).
+constexpr float kTooNearMargin = 1.2f;
+
+//! Bar position (0 far .. 1 near) of an on-screen disparity, for the given comfort bounds (see the file comment).
 float
 meter_fraction(float on_screen_d, float front, float behind);
 
