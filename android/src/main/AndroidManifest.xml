@@ -68,14 +68,17 @@
             android:value="false" />
 
         <!--
-            Landscape first: the activity asks for landscape (either way up).
-            This is the app's own orientation request, not a device rotation
-            setting; nothing here writes system settings.
+            Screen orientation: no fixed lock here. The activity asks, at run
+            time, for the class (sensorLandscape / sensorPortrait, either way
+            up) in which the open camera's stereo baseline is horizontal on
+            the screen (src/view_math.h stereo_screen_class), starting in the
+            class it used last (landscape on a first launch). This is the
+            app's own orientation request, not a device rotation setting;
+            nothing here writes system settings.
         -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|keyboard|keyboardHidden|navigation|touchscreen|screenSize|screenLayout|smallestScreenSize|density|uiMode|fontScale|locale|layoutDirection|colorMode"
             android:resizeableActivity="true"
             android:launchMode="singleTask">

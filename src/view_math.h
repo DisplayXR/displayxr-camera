@@ -49,17 +49,72 @@ struct StreamIdentity
 	int32_t orientation_deg = -1; //!< XrStereoCameraOrientationDXR of that camera, -1 = unknown
 };
 
+/*!
+ * The frame orientation to work with (XrStereoCameraOrientationDXR semantics:
+ * the clockwise turn that makes the frame upright in the device's NATURAL
+ * orientation, 0/90/180/270). The runtime's value when it reports one
+ * (@p reported_deg >= 0, snapped to a quarter turn).
+ *
+ * Unknown (a spec 7 runtime, or a source that did not say): one EYE's long
+ * axis follows the device's long axis (the Android CDD rule for a camera's
+ * long edge, applied to the eye, not to the side-by-side frame). An eye whose
+ * shape matches the natural screen's (portrait eye on a portrait-natural
+ * device, landscape eye on a landscape-natural one) is taken as upright, 0;
+ * otherwise a quarter turn, rear 90 / front 270 (the common sensor mountings).
+ * A square or unknown eye counts as matching (0).
+ *
+ * Measured (docs/DESIGN.md "Screen topology"): a portrait-natural phone whose
+ * runtime delivers 720x1280 eyes with an unknown orientation delivers them
+ * upright in portrait, disparity along the frame's x: 0. A portrait-natural
+ * device delivering landscape eyes (the tablet, were its runtime not to say):
+ * a quarter turn, as before this rule. (The tablet's runtime reports rear 90 /
+ * front 270, which this function returns as they are.)
+ */
+int32_t
+effective_frame_orientation(int32_t reported_deg, uint32_t eye_w, uint32_t eye_h, Facing facing, bool natural_portrait);
+
 //! Clockwise turn (0/90/180/270) that makes the source frame upright on the
 //! screen as the device is held now.
 //! @param frame_orientation_deg XrStereoCameraOrientationDXR (Camera2
-//!        SENSOR_ORIENTATION semantics), or a negative value when unknown.
+//!        SENSOR_ORIENTATION semantics), or a negative value when unknown
+//!        (then effective_frame_orientation() decides from the eye's shape).
 //! @param display_rotation      Surface.ROTATION_* (0..3), counter-clockwise
 //!        turn of the device from its natural orientation.
-//! @param natural_portrait      the device's natural orientation is portrait
-//!        (only used when the frame orientation is unknown: the Android CDD
-//!        rule that a camera's long edge follows the screen's long edge).
+//! @param natural_portrait      the device's natural orientation is portrait.
+//! @param eye_w, eye_h          one eye of the frame, pixels (unknown orientation only).
 uint32_t
-upright_rotation(int32_t frame_orientation_deg, uint32_t display_rotation, Facing facing, bool natural_portrait);
+upright_rotation(int32_t frame_orientation_deg,
+                 uint32_t display_rotation,
+                 Facing facing,
+                 bool natural_portrait,
+                 uint32_t eye_w,
+                 uint32_t eye_h);
+
+//! The two screen orientation classes an activity can ask for (either way up).
+enum class ScreenClass : uint32_t
+{
+	Landscape = 0,
+	Portrait = 1,
+};
+
+//! The class the screen is in at @p display_rotation (Surface.ROTATION_*).
+ScreenClass
+screen_class_of(uint32_t display_rotation, bool natural_portrait);
+
+/*!
+ * The screen topology rule: the orientation class in which a stereo pair's
+ * baseline is HORIZONTAL on the screen, so the preview is stereo.
+ *
+ * A rectified frame has its disparity along the frame's x axis. Turned by
+ * @p frame_orientation_deg (effective_frame_orientation()) into the device's
+ * natural orientation, that axis is the natural x axis for 0/180 and the
+ * natural y axis for 90/270. The natural x axis is horizontal in the natural
+ * class (display rotations 0 and 2), the natural y axis in the other one.
+ * Equivalently: the class whose display rotations give upright_rotation()
+ * 0 or 180 (never a quarter turn, which has no stereo).
+ */
+ScreenClass
+stereo_screen_class(int32_t frame_orientation_deg, bool natural_portrait);
 
 //! One displayed eye's sampling: half_uv = (a0*x + a1*y + a2, a3*x + a4*y + a5)
 //! for tile UV (x, y); outside [0,1]^2 = black (an uncovered edge).

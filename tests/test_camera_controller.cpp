@@ -32,6 +32,61 @@ main()
 		c.set_gates(true, false, true);
 		CHECK(c.should_open(0));
 	}
+	std::printf("one facing (a front-only phone): the only camera opens by itself, no flip\n");
+	{
+		CameraController c = ready();
+		CHECK(c.wanted() == Facing::Rear && c.can_flip()); // before any list: as before
+		// The app asks for the rear camera; the runtime lists a front pair only.
+		CHECK(c.should_open(0));
+		c.on_opening(0);
+		c.on_open_result(OpenResult::NoCameraOfFacing, Facing::Rear, 0.1);
+		c.set_available_facings(true, false, 0.1);
+		CHECK(c.wanted() == Facing::Front);
+		CHECK(!c.can_flip());
+		CHECK(!c.card().visible || c.card().message.find("not available") == std::string::npos);
+		CHECK(c.should_open(0.1)); // at once: no 5 s re-check for the missing facing
+		c.on_open_result(OpenResult::Ok, Facing::Front, 0.2);
+		c.on_first_frame();
+		CHECK(c.streaming() && c.streaming_facing() == Facing::Front && !c.card().visible);
+		// The flip does nothing: there is nothing to flip to.
+		c.flip(1);
+		CHECK(c.wanted() == Facing::Front && !c.should_close());
+		// The list again (every open): nothing changes.
+		c.set_available_facings(true, false, 2);
+		CHECK(c.wanted() == Facing::Front && !c.should_close());
+		// The front camera fails: the card does not offer a rear camera that does not exist.
+		c.on_closed(3);
+		c.on_open_result(OpenResult::Busy, Facing::Front, 3.6);
+		CHECK(c.phase() == CameraPhase::Unavailable);
+		CHECK(c.card().on_action == CardAction::Retry && c.card().action == "Try again");
+		CHECK(c.card().action.find("rear") == std::string::npos);
+	}
+	std::printf("one facing (rear only): the front camera is never offered\n");
+	{
+		CameraController c = ready();
+		c.set_wanted(Facing::Front, 0);
+		c.on_open_result(OpenResult::NoCameraOfFacing, Facing::Front, 0);
+		c.set_available_facings(false, true, 0);
+		CHECK(c.wanted() == Facing::Rear && !c.can_flip() && !c.has_facing(Facing::Front));
+		CHECK(c.should_open(0.01));
+	}
+	std::printf("both facings (tablet): nothing is switched for the user, the flip stays\n");
+	{
+		CameraController c = ready();
+		c.set_available_facings(true, true, 0);
+		CHECK(c.wanted() == Facing::Rear && c.can_flip());
+		c.flip(0);
+		CHECK(c.wanted() == Facing::Front);
+		// The wanted facing is listed but fails: its card offers the other one, as before.
+		c.on_open_result(OpenResult::Busy, Facing::Front, 0.5);
+		CHECK(c.card().on_action == CardAction::UseOtherCamera);
+		// A second facing that appears later (the list is live) restores the flip.
+		CameraController d = ready();
+		d.set_available_facings(true, false, 0);
+		CHECK(!d.can_flip());
+		d.set_available_facings(true, true, 10);
+		CHECK(d.can_flip() && d.wanted() == Facing::Front);
+	}
 	std::printf("no extension: 'no 3D camera source', no button, never opens\n");
 	{
 		CameraController c = ready();

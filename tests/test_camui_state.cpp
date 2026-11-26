@@ -38,6 +38,10 @@ main()
 	CHECK(s.warning.kind == camui::Warning::TooNear && s.warning.offer_front_camera);
 	CHECK(s.pro.grid && !s.pro.open);
 	CHECK(!s.thumbnail_available);
+	CHECK(s.can_flip);
+	in.can_flip = false; // one facing only: no flip button
+	CHECK(!to_camui_state(in, host, pic).can_flip);
+	in.can_flip = true;
 	CHECK(s.rec == camui::RecState::Idle && s.clip_target_s == 0);
 	{
 		HostUiState h2 = host;

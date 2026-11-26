@@ -3,7 +3,10 @@
 //
 // Thin NativeActivity wrapper for DisplayXR Camera (viewfinder stage). Jobs:
 //   1. The display rotation and the window's on-screen rect, pushed to native
-//      (XR_DXR_android_surface_binding geometry; the frame orientation math).
+//      (XR_DXR_android_surface_binding geometry; the frame orientation math),
+//      and the screen orientation the open camera needs (the topology rule in
+//      src/view_math.h: its stereo baseline horizontal on the screen), asked
+//      for with the activity's own requested orientation, never a setting.
 //   2. Touch: raw pointer events to native, where they go to the UI first
 //      (src/touch.h); a tap on the picture converges there, a double tap goes
 //      back to automatic convergence. No gesture logic here.
@@ -30,6 +33,7 @@ import android.app.NativeActivity
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -59,6 +63,7 @@ class MainActivity : NativeActivity() {
 
     companion object {
         private const val TAG = "displayxr_camera"
+        private const val PREF_SCREEN_CLASS = "screen_class"
         private const val REQUEST_CAMERA = 7
         private const val REQUEST_AUDIO = 8
         private const val PREFS = "capture"
@@ -277,6 +282,7 @@ class MainActivity : NativeActivity() {
 
     // ---- native (android/src/main/cpp/main.cpp) ----
     private external fun nativeSetRotation(rotation: Int, naturalPortrait: Boolean)
+    private external fun nativeRequiredScreenClass(): Int
     private external fun nativeSetWindowRect(x: Int, y: Int, w: Int, h: Int, panelW: Int, panelH: Int, displayId: Int)
     private external fun nativeTouch(action: Int, pointerId: Int, x: Float, y: Float, timeNs: Long)
     private external fun nativeSetCameraPermission(granted: Boolean, permanentlyDenied: Boolean)
@@ -308,6 +314,7 @@ class MainActivity : NativeActivity() {
         override fun doFrame(frameTimeNanos: Long) {
             if (!pollRunning) return
             sampleWindowRect()
+            applyScreenClass()
             try {
                 if (nativeTakePermissionRequest()) requestCameraPermission()
                 if (nativeTakeSettingsRequest()) openAppSettings()
@@ -431,6 +438,27 @@ class MainActivity : NativeActivity() {
             nativeSetRotation(rotation, naturalPortrait)
         } catch (_: Throwable) {
         }
+    }
+
+    // ---- screen orientation: the class the open camera needs ----
+    // 0 landscape, 1 portrait (native ScreenClass). Remembered, so the next
+    // launch opens in the class the camera needed last time (no turn at start).
+    private var requestedClass = -1
+
+    private fun requestClass(cls: Int, why: String) {
+        if (cls != 0 && cls != 1 || cls == requestedClass) return
+        requestedClass = cls
+        requestedOrientation = if (cls == 1) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                               else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        Log.w(TAG, "screen orientation: ${if (cls == 1) "portrait" else "landscape"} ($why)")
+        try {
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(PREF_SCREEN_CLASS, cls).apply()
+        } catch (_: Throwable) {}
+    }
+
+    private fun applyScreenClass() {
+        val cls = try { nativeRequiredScreenClass() } catch (_: Throwable) { -1 }
+        if (cls >= 0) requestClass(cls, "the open camera's stereo baseline is horizontal in it")
     }
 
     // ---- permission ----
@@ -612,6 +640,11 @@ class MainActivity : NativeActivity() {
         pushAudioPermission()
         appContext = applicationContext
         startPublisher(this)
+        // Before the first frame: the class the camera needed last time; on the
+        // first launch landscape (the app's first layout), turned once the
+        // runtime says which way the stereo pair lies.
+        val lastClass = try { getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(PREF_SCREEN_CLASS, 0) } catch (_: Throwable) { 0 }
+        requestClass(lastClass, "start: last used")
         pushRotation()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, null)
         checkCameraPermission()

@@ -42,18 +42,50 @@ norm_deg(int32_t d)
 
 } // namespace
 
-uint32_t
-upright_rotation(int32_t frame_orientation_deg, uint32_t display_rotation, Facing facing, bool natural_portrait)
+int32_t
+effective_frame_orientation(int32_t reported_deg, uint32_t eye_w, uint32_t eye_h, Facing facing, bool natural_portrait)
 {
-	int32_t s = frame_orientation_deg;
-	if (s < 0) {
-		// Unknown: a landscape SBS frame on a portrait-natural device is turned
-		// a quarter (rear 90, front 270: the common sensor mountings).
-		s = natural_portrait ? (facing == Facing::Front ? 270 : 90) : 0;
+	if (reported_deg >= 0) {
+		return (int32_t)norm_deg(reported_deg);
 	}
+	// Unknown: the eye's long axis follows the device's long axis.
+	const bool eye_portrait = eye_h > eye_w;
+	const bool eye_landscape = eye_w > eye_h;
+	const bool matches = natural_portrait ? !eye_landscape : !eye_portrait;
+	if (matches) {
+		return 0;
+	}
+	return facing == Facing::Front ? 270 : 90;
+}
+
+uint32_t
+upright_rotation(int32_t frame_orientation_deg,
+                 uint32_t display_rotation,
+                 Facing facing,
+                 bool natural_portrait,
+                 uint32_t eye_w,
+                 uint32_t eye_h)
+{
+	const int32_t s = effective_frame_orientation(frame_orientation_deg, eye_w, eye_h, facing, natural_portrait);
 	const int32_t r = (int32_t)(display_rotation & 3u) * 90;
 	// Android Camera2: rear (S - R), front (S + R), R = the display rotation.
 	return norm_deg(facing == Facing::Front ? s + r : s - r);
+}
+
+ScreenClass
+screen_class_of(uint32_t display_rotation, bool natural_portrait)
+{
+	const bool natural = (display_rotation & 1u) == 0; // ROTATION_0 / ROTATION_180
+	return (natural == natural_portrait) ? ScreenClass::Portrait : ScreenClass::Landscape;
+}
+
+ScreenClass
+stereo_screen_class(int32_t frame_orientation_deg, bool natural_portrait)
+{
+	const uint32_t s = norm_deg(frame_orientation_deg < 0 ? 0 : frame_orientation_deg);
+	const bool baseline_along_natural_x = s == 0 || s == 180;
+	// Natural x is horizontal at display rotations 0/2 (the natural class).
+	return screen_class_of(baseline_along_natural_x ? 0u : 1u, natural_portrait);
 }
 
 ViewMapping
@@ -165,7 +197,7 @@ view_for_stream(const StreamIdentity &id,
 	ViewParams p;
 	p.eye_w = eye_w;
 	p.eye_h = eye_h;
-	p.rotation_cw = upright_rotation(id.orientation_deg, display_rotation, id.facing, natural_portrait);
+	p.rotation_cw = upright_rotation(id.orientation_deg, display_rotation, id.facing, natural_portrait, eye_w, eye_h);
 	p.canvas_aspect = canvas_aspect;
 	p.mirror = id.facing == Facing::Front;
 	p.convergence = convergence;

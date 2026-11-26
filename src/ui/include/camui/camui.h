@@ -105,6 +105,9 @@ struct State {
 	std::string camera_name = "Rear camera";
 	std::string capture_text = "4096 \xC3\x97 3072 per eye";  // third chip; empty hides it
 	bool can_focus = true;               // false on fixed-focus (front) cameras
+	// false: the device has cameras of one facing only; no flip button (the
+	// mode switch and the shutter re-centre in the rail).
+	bool can_flip = true;
 	CameraStatus camera_status = CameraStatus::Live;
 	// The card shown while the camera is not Live: the host may replace its
 	// sentence and its button label (empty = the status's own), or hide the

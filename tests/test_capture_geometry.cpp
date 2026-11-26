@@ -5,7 +5,9 @@
 // lens numbers, extrinsics, vertical refinement), the side-by-side layout,
 // and the stored pinhole agrees with the stored pixels' sampling map.
 #include "capture_geometry.h"
+#include "capture_meta.h"
 #include "check.h"
+#include "view_math.h"
 #include "rectify_synth.h"
 
 #include <cmath>
@@ -363,6 +365,82 @@ test_stored_map()
 	CHECK(!storable_rotation(90, &t));
 }
 
+static void
+test_portrait_session()
+{
+	// The phone (portrait-natural, front pair only, spec 7: the runtime's
+	// RECTIFIED 720x1280 eyes, orientation unknown), held portrait as the
+	// topology rule asks: the pair is stored as delivered, upright, left first,
+	// a 1440x1280 side-by-side clip; held upside down, turned with the eyes
+	// swapped; held landscape, nothing (a quarter turn has no stereo).
+	std::printf("a portrait session: stored upright, left first, 720x1280 eyes\n");
+	const uint32_t W = 720, H = 1280;
+	bool turn = true;
+	const uint32_t rot = upright_rotation(-1, 0, Facing::Front, true, W, H);
+	CHECK(rot == 0);
+	CHECK(storable_rotation(rot, &turn) && !turn);
+	bool t2;
+	CHECK(storable_rotation(upright_rotation(-1, 2, Facing::Front, true, W, H), &t2) && t2);
+	CHECK(!storable_rotation(upright_rotation(-1, 1, Facing::Front, true, W, H), &t2));
+
+	// Video: the full portrait pair side by side, nothing scaled or cropped.
+	const SbsLayout l = choose_sbs_layout(W, H, VideoLimits());
+	CHECK(l.valid && l.width == 1440 && l.height == 1280 && l.eye_w == 720 && l.eye_h == 1280);
+	CHECK(!l.scaled && !l.cropped);
+	// Left first: stored eye 0 is rectified eye 0 (the camera's own left lens),
+	// unturned, unscaled.
+	for (uint32_t se = 0; se < 2; se++) {
+		const EyeMap m = stored_eye_map(se, l.window, turn);
+		CHECK(m.src_eye == se);
+		CHECK_NEAR(m.ax, 1.0, 1e-12);
+		CHECK_NEAR(m.ay, 1.0, 1e-12);
+		CHECK_NEAR(m.bx, 0.0, 1e-12);
+		CHECK_NEAR(m.by, 0.0, 1e-12);
+	}
+	// The runtime's rectified calibration as the phone logged it.
+	RectifiedCalibration rc;
+	rc.valid = true;
+	rc.eye_w = W;
+	rc.eye_h = H;
+	rc.fx = rc.fy = 689.4f;
+	rc.cx_left = rc.cx_right = 314.0f;
+	rc.cy = 640.1f;
+	rc.baseline_mm = 15.23f;
+	const StoredGeometry g = stored_geometry(nullptr, rc, W, H, l.window, turn);
+	CHECK(g.stored.valid && g.stored.w == W && g.stored.h == H);
+	CHECK_NEAR(g.stored.cx, 314.0, 1e-3);
+	CHECK_NEAR(g.stored.cy, 640.1, 1e-3);
+	CHECK_NEAR(g.baseline_mm, 15.23, 1e-3);
+
+	// Metadata: front, the portrait eye size, a near subject converged at a
+	// POSITIVE disparity (file sign: x_left - x_right; the phone measured
+	// +19..+23 px for a head at the bottom of the frame, about +0.03 eye widths).
+	CaptureFacts f;
+	f.front = true;
+	f.camera_name = "3D Camera";
+	f.eye_w = l.eye_w;
+	f.eye_h = l.eye_h;
+	f.stored = g.stored;
+	f.baseline_mm = g.baseline_mm;
+	f.turn180 = turn;
+	f.conv.valid = true;
+	f.conv.c = 21.0f / 720.0f;
+	f.conv.range_valid = true;
+	f.conv.near_d = 23.0f / 720.0f;
+	f.conv.far_d = 1.0f / 720.0f;
+	f.pixel_source = "stream";
+	const dxrmedia::StereoMeta s = stereo_meta_of(f);
+	CHECK(s.facing == "front");
+	CHECK(s.eyeWidth && *s.eyeWidth == 720 && s.eyeHeight && *s.eyeHeight == 1280);
+	CHECK(s.convergence && *s.convergence > 0.0);
+	CHECK(s.disparityNear && s.disparityFar && *s.disparityNear > *s.disparityFar);
+	// Z = fx * B / (c * W) = 689.4 * 15.23 / 21 = 500 mm.
+	CHECK(s.convergenceDistanceMm && std::fabs(*s.convergenceDistanceMm - 689.4 * 15.23 / 21.0) < 0.5);
+	CHECK(s.focalFrac && std::fabs(*s.focalFrac - 689.4 / 720.0) < 1e-4);
+	CHECK(s.cxFrac && std::fabs(*s.cxFrac - 314.0 / 720.0) < 1e-4);
+	CHECK(s.cyFrac && std::fabs(*s.cyFrac - 640.1 / 1280.0) < 1e-4);
+}
+
 int
 main()
 {
@@ -375,5 +453,6 @@ main()
 	test_unknown_pinhole();
 	test_layout();
 	test_stored_map();
+	test_portrait_session();
 	return CHECK_DONE();
 }

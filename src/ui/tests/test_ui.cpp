@@ -145,6 +145,10 @@ static std::vector<Surface> surfaces(std::vector<std::string> *skipped = nullptr
 			}
 			v.push_back({wh[0], wh[1], d});
 		}
+	// The phone's 3D tiles as the app draws them (0.75 of 2400x1080, 1800 / 1280
+	// px per dp in both orientations: 1280x576 dp and 576x1280 dp).
+	v.push_back({1800, 810, 1800.0f / 1280.0f});
+	v.push_back({810, 1800, 1800.0f / 1280.0f});
 	return v;
 }
 
@@ -942,6 +946,142 @@ static void test_review_stage()
 	EXPECT(!m.ui.control_rect(kCtlReviewPrev, &dummy) && !m.ui.control_rect(kCtlPlayPause, &dummy));
 }
 
+static void test_portrait_screens()
+{
+	// docs/UI.md "Phone": 1080x2400 @2.625 (411x914 dp), every screen.
+	const int W = 1080, H = 2400;
+	const float D = 2.625f;
+	const float rail_top = H - 132 * D;
+	// Recording: stop, photo-while-recording and pause in the bottom rail, left to
+	// right; the timer pill inside the picture; mode switch, flip and thumbnail gone.
+	{
+		Driver d(scene("Recording"), W, H, D);
+		Rect pwr = rect_of(d.ui, kCtlPhotoWhileRec), stop = rect_of(d.ui, kCtlShutter),
+		     pause = rect_of(d.ui, kCtlPause);
+		for (const Rect &r : {pwr, stop, pause}) {
+			EXPECT(r.w >= 44 * D - 0.5f && r.h >= 44 * D - 0.5f);
+			EXPECT(r.y >= rail_top - 0.5f && r.y + r.h <= H + 0.5f);
+		}
+		EXPECT(pwr.x < stop.x && stop.x < pause.x);
+		EXPECT(rect_of(d.ui, kCtlFlip).w == 0 && rect_of(d.ui, kCtlModeVideo).w == 0);
+		bool timer = false;
+		for (auto &t : d.ui.layout_texts())
+			if (t.text.find(':') != std::string::npos && t.text.size() <= 8 && t.rect.y < rail_top &&
+			    t.rect.x > W * 0.25f && t.rect.x + t.rect.w < W * 0.75f)
+				timer = true;  // "00:12" near the top centre, above the rail
+		EXPECT(timer);
+	}
+	// Pro: the panel sits above the rail and never covers it; its controls are
+	// reachable and >= 44 dp; the rail's shutter stays where it was.
+	{
+		Driver closed(scene("Main"), W, H, D);
+		Driver d(scene("Pro"), W, H, D);
+		Rect close = rect_of(d.ui, kCtlProClose), grid = rect_of(d.ui, kCtlGrid);
+		EXPECT(close.w >= 44 * D - 0.5f && close.y + close.h <= rail_top + 0.5f);
+		EXPECT(grid.w > 0 && grid.y + grid.h <= rail_top + 0.5f);
+		Rect sh = rect_of(d.ui, kCtlShutter), sh0 = rect_of(closed.ui, kCtlShutter);
+		NEAR(sh.x, sh0.x, 0.5);
+		NEAR(sh.y, sh0.y, 0.5);
+		EXPECT(d.ui.hit_test(sh.x + sh.w * 0.5f, sh.y + sh.h * 0.5f) == kCtlShutter);
+		auto i = d.tap_ctl(kCtlGrid);
+		EXPECT(i.size() == 1 && i[0].kind == IntentKind::SetGrid);
+	}
+	// Review: top bar at the top, the two actions inside the screen at the
+	// bottom, Post to Gallery to the right of Open in Player, all >= 44 dp.
+	{
+		Driver d(scene("Review"), W, H, D);
+		Rect back = rect_of(d.ui, kCtlBack), del = rect_of(d.ui, kCtlDelete);
+		Rect open = rect_of(d.ui, kCtlOpenInPlayer), post = rect_of(d.ui, kCtlPostToGallery);
+		EXPECT(back.y < 72 * D && del.y < 72 * D);
+		EXPECT(back.x < del.x);
+		for (const Rect &r : {back, del, open, post}) {
+			EXPECT(r.w >= 44 * D - 0.5f && r.h >= 44 * D - 0.5f);
+			EXPECT(r.x >= -0.5f && r.y >= -0.5f && r.x + r.w <= W + 0.5f && r.y + r.h <= H + 0.5f);
+		}
+		EXPECT(open.y > H * 0.6f && post.y > H * 0.6f);
+		EXPECT(open.x < post.x || open.y < post.y);
+		auto i = d.tap_ctl(kCtlPostToGallery);
+		EXPECT(i.size() == 1 && i[0].kind == IntentKind::PostToGallery);
+	}
+}
+
+static void test_phone_physical_size()
+{
+	// The phone's portrait tile at the app's scale (576x1280 dp) draws every
+	// piece at the dp sizes of the approved landscape: shutter 84, rail 132,
+	// meter (FAR to NEAR) as on 1280x800, chips the same height.
+	const float D = 1800.0f / 1280.0f;
+	Driver land(scene("Main"));
+	Driver port(scene("Main"), 810, 1800, D);
+	Rect s0 = rect_of(land.ui, kCtlShutter), s1 = rect_of(port.ui, kCtlShutter);
+	NEAR(s1.w / D, 84, 0.5);
+	NEAR(s1.w / D, s0.w, 0.5);
+	Rect pic = port.ui.picture_rect();
+	NEAR((1800 - pic.h) / D, 132, 0.5);  // the bottom rail, 132 dp tall
+	auto span = [](Ui &ui, float d, float *chip_h) {
+		float far_y = 0, near_y = 0;
+		*chip_h = 0;
+		for (auto &t : ui.layout_texts()) {
+			if (t.text == "FAR") far_y = t.rect.y;
+			if (t.text == "NEAR") near_y = t.rect.y;
+			if (t.text == "Rear camera") *chip_h = t.rect.h / d;
+		}
+		return (near_y - far_y) / d;
+	};
+	float ch0, ch1;
+	const float m0 = span(land.ui, 1.0f, &ch0), m1 = span(port.ui, D, &ch1);
+	EXPECT(m0 > 400);
+	NEAR(m1, m0, 1.0);
+	EXPECT(ch0 > 0);
+	NEAR(ch1, ch0, 1.0);  // line boxes snap to whole pixels (14.2 vs 15 dp at 1.41 px/dp)
+}
+
+static void test_no_flip()
+{
+	// A device with cameras of one facing: no flip button, landscape or portrait,
+	// its spot is not a target, and the rest of the idle group (mode switch +
+	// shutter) is centred between the pro button and the thumbnail again.
+	struct Sf {
+		int w, h;
+		float d;
+		bool pro_in_rail;  // stage 0-2: the centring is between pro and thumbnail
+	};
+	for (const Sf &sf : {Sf{1280, 800, 1.0f, true}, Sf{810, 1800, 1800.0f / 1280.0f, true},
+	                     Sf{1080, 2400, 2.625f, false}, Sf{2400, 1080, 2.625f, false}}) {
+		Driver with(scene("FrontCamera"), sf.w, sf.h, sf.d);
+		Driver d(scene("FrontOnly"), sf.w, sf.h, sf.d);
+		Rect fl = rect_of(with.ui, kCtlFlip);
+		EXPECT(fl.w > 0);
+		EXPECT(rect_of(d.ui, kCtlFlip).w == 0);
+		EXPECT(d.ui.hit_test(fl.x + fl.w * 0.5f, fl.y + fl.h * 0.5f) != kCtlFlip);
+		auto i = d.tap(fl.x + fl.w * 0.5f, fl.y + fl.h * 0.5f);
+		for (auto &x : i) EXPECT(x.kind != IntentKind::Flip);
+		if (!sf.pro_in_rail) continue;  // compact rails may relax a stage without the flip
+		// The pro button and the thumbnail stay put.
+		for (int id : {kCtlThumbnail, kCtlPro}) {
+			Rect a = rect_of(with.ui, id), b = rect_of(d.ui, id);
+			NEAR(a.x, b.x, 0.5);
+			NEAR(a.y, b.y, 0.5);
+		}
+		// Centred along the rail: the space before the mode switch (after the pro
+		// button) equals the space after the shutter (before the thumbnail).
+		const bool portrait = sf.h > sf.w;
+		Rect pro = rect_of(d.ui, kCtlPro), th = rect_of(d.ui, kCtlThumbnail);
+		Rect ph = rect_of(d.ui, kCtlModePhoto), sh = rect_of(d.ui, kCtlShutter);
+		const float seg_pad = 4 * sf.d;  // the switch's inset around its segments
+		float before, after;
+		if (portrait) {
+			before = (ph.x - seg_pad) - (pro.x + pro.w);
+			after = th.x - (sh.x + sh.w);
+		} else {
+			before = (ph.y - seg_pad) - (pro.y + pro.h);
+			after = th.y - (sh.y + sh.h);
+		}
+		NEAR(before, after, 1.0);
+		EXPECT(before > 0);
+	}
+}
+
 int main()
 {
 	test_focus_relative();
@@ -960,6 +1100,9 @@ int main()
 	test_scroll_panel();
 	test_compact_rail();
 	test_portrait();
+	test_portrait_screens();
+	test_no_flip();
+	test_phone_physical_size();
 	test_warning_placement();
 	test_ellipsis_and_fonts();
 	test_camera_card_overrides();

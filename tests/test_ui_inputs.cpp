@@ -77,6 +77,15 @@ main()
 		UiInputs u = build_ui_inputs(s);
 		CHECK(u.warning.kind == UiWarning::TooNear);
 		CHECK(u.warning.offer_front_camera);
+		CHECK(u.can_flip);
+		// A device with no front camera: never offered; no flip button either.
+		s.camera.has_front = false;
+		s.camera.can_flip = false;
+		u = build_ui_inputs(s);
+		CHECK(u.warning.kind == UiWarning::TooNear && !u.warning.offer_front_camera);
+		CHECK(!u.can_flip);
+		s.camera.has_front = true;
+		s.camera.can_flip = true;
 		const double z_now = 1025.6 * 0.04515 / (0.20 * 1280);
 		CHECK_NEAR(u.warning.suggest_m, z_now * 0.20 / (0.08 + 0.06), 1e-4);
 		s.conv.near_d = 0.10f;
