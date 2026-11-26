@@ -2213,10 +2213,11 @@ struct Run
 			float gpu_ms = 0, ov_ms = 0, q_ms = 0;
 			g_renderer.take_profile(&gpu_ms, &ov_ms, &q_ms, frames);
 			LOGI("%s: render %.1f fps, camera %.1f fps (%s), conv %.4f (target %.4f, mode %u), near %.4f far "
-			     "%.4f, rot %u; per frame ms: xrWaitFrame %.2f, fence %.2f, source %.2f, record+submit %.2f "
+			     "%.4f, meter near %.4f%s far %.4f (wide %.4f, %u blk), rot %u; per frame ms: xrWaitFrame %.2f, fence %.2f, source %.2f, record+submit %.2f "
 			     "(overlay %.2f, vkQueueSubmit %.2f), GPU %.2f, xrEndFrame %.2f",
 			     g_review.is_open() ? "review" : "viewfinder", g_render_fps.load(), cs.fps, cs.status.c_str(),
-			     g_applied_conv.load(), s.target, (unsigned)s.mode, s.near_d, s.far_d, g_upright_rot.load(),
+			     g_applied_conv.load(), s.target, (unsigned)s.mode, s.near_d, s.far_d, s.meter_near_d,
+			     s.near_saturated ? " SAT" : "", s.meter_far_d, s.wide_near_d, s.wide_blocks, g_upright_rot.load(),
 			     prof_wait / fn, prof_fence / fn, prof_prepare / fn, prof_submit / fn, ov_ms, q_ms, gpu_ms,
 			     prof_end / fn);
 			{
