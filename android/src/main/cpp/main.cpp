@@ -118,6 +118,12 @@ std::atomic<bool> g_runtime_unavailable{false};
 std::string g_files_dir;
 std::atomic<int> g_rotation{1};
 std::atomic<bool> g_natural_portrait{true};
+//! The screen class the open stream needs (view_math.h stereo_screen_class):
+//! -1 none yet, else (int)ScreenClass. The activity polls it and asks for that
+//! orientation (sensorLandscape / sensorPortrait); a process-lifetime fact.
+std::atomic<int> g_required_class{-1};
+//! The hint pill while the runtime does not weave 3D for the screen as held.
+const char *const kNoStereoHere = "3D is not available in this orientation: showing 2D";
 std::atomic<bool> g_permission{false};
 std::atomic<bool> g_permission_denied{false}; //!< "don't ask again": only the settings page can grant it
 std::atomic<bool> g_settings_request{false};  //!< the camera card asks the activity to open the app's settings
@@ -323,6 +329,11 @@ struct Run
 	uint32_t g_max_views = 2;
 	uint32_t g_panel_w = 0, g_panel_h = 0;
 	float g_panel_w_m = 0, g_panel_h_m = 0;
+	uint32_t g_atlas_classes = kClassLandscape; //!< screen classes the atlas was sized for
+	int g_checked_class = -1;                  //!< the class the 3D check last logged
+	int g_class_seen = -1;                     //!< the class the screen was in last frame
+	bool g_wrong_3d = false;                   //!< 3D mode, but not woven for the screen as held
+	int64_t g_class_since_ns = 0;
 
 	struct Atlas
 	{
@@ -719,6 +730,82 @@ struct Run
 		return g_rect;
 	}
 
+	/*!
+	 * The screen topology rule for the open stream (view_math.h
+	 * stereo_screen_class): the class in which its baseline is horizontal,
+	 * published for the activity, which asks for that orientation.
+	 */
+	void
+	publish_required_class(const CameraStats &cs)
+	{
+		if (!cs.open) {
+			return; // keep the last one: no stream, nothing to turn for
+		}
+		const bool natural_portrait = g_natural_portrait.load();
+		const uint32_t ew = cs.mode.w ? cs.mode.w : cs.camera.eye_w, eh = cs.mode.w ? cs.mode.h : cs.camera.eye_h;
+		const int32_t so =
+		    effective_frame_orientation(cs.camera.orientation_deg, ew, eh, cs.streaming_facing, natural_portrait);
+		const int want = (int)stereo_screen_class(so, natural_portrait);
+		if (g_required_class.exchange(want) != want) {
+			LOGW("screen topology: %s camera, eye %ux%u, frame orientation %d (%s), natural %s: baseline along the "
+			     "natural %s axis -> %s",
+			     cs.streaming_facing == Facing::Front ? "front" : "rear", ew, eh, (int)so,
+			     cs.camera.orientation_deg < 0 ? "unknown: the eye's long axis follows the device's" : "reported",
+			     natural_portrait ? "portrait" : "landscape", (so == 0 || so == 180) ? "x" : "y",
+			     want == (int)ScreenClass::Portrait ? "portrait" : "landscape");
+		}
+	}
+
+	/*!
+	 * Once per screen class the screen settles in: what the runtime reports
+	 * there (modes, display, the located eyes), so the log says whether 3D is
+	 * offered in that orientation and which way the eyes are apart.
+	 */
+	void
+	check_3d_in_class(ScreenClass screen, const XrView *views, uint32_t located, const Mode &m)
+	{
+		const int64_t t = mono_ns();
+		if ((int)screen != g_class_seen) {
+			g_class_seen = (int)screen;
+			g_class_since_ns = t;
+		}
+		// 3 s in the class: the rotation, the runtime's re-layout and the
+		// tracker have settled.
+		if ((int)screen == g_checked_class || t - g_class_since_ns < 3000000000LL) {
+			return;
+		}
+		g_checked_class = (int)screen;
+		enumerate_modes();
+		const Mode &now = active_mode();
+		float dx = 0, dy = 0, dz = 0;
+		if (located >= 2) {
+			dx = views[1].pose.position.x - views[0].pose.position.x;
+			dy = views[1].pose.position.y - views[0].pose.position.y;
+			dz = views[1].pose.position.z - views[0].pose.position.z;
+		}
+		LOGW("3D check in %s: mode %s (%u views, tiles %ux%u), %u located views, right - left eye %+.4f %+.4f %+.4f m, "
+		     "fov L %.3f/%.3f R %.3f/%.3f, viewer %s, atlas for %s",
+		     screen == ScreenClass::Portrait ? "portrait" : "landscape", now.name, now.views, now.cols, now.rows,
+		     located, dx, dy, dz, located >= 1 ? views[0].fov.angleLeft : 0.0f,
+		     located >= 1 ? views[0].fov.angleRight : 0.0f, located >= 2 ? views[1].fov.angleLeft : 0.0f,
+		     located >= 2 ? views[1].fov.angleRight : 0.0f, g_viewer_tracked.load() ? "tracked" : "not tracked",
+		     g_atlas_classes == (kClassLandscape | kClassPortrait)
+		         ? "both"
+		         : (g_atlas_classes == kClassPortrait ? "portrait" : "landscape"));
+		(void)m;
+	}
+
+	//! The class the screen is in now: the window's panel extent (current
+	//! rotation) when known, else the display rotation.
+	ScreenClass
+	screen_class_now(const WinRect &wr) const
+	{
+		if (wr.pw > 0 && wr.ph > 0) {
+			return wr.ph > wr.pw ? ScreenClass::Portrait : ScreenClass::Landscape;
+		}
+		return screen_class_of((uint32_t)g_rotation.load(), g_natural_portrait.load());
+	}
+
 	bool
 	create_session()
 	{
@@ -777,35 +864,47 @@ struct Run
 			}
 			xrGetInstanceProcAddr(g_instance, "xrEnumerateDisplayRenderingModesDXR", (PFN_xrVoidFunction *)&g_enum_modes);
 		}
-		if (g_enum_modes != nullptr) {
-			uint32_t mc = 0;
-			if (XR_SUCCEEDED(g_enum_modes(g_session, 0, &mc, nullptr)) && mc > 0) {
-				mc = std::min(mc, kMaxViews);
-				XrDisplayRenderingModeInfoDXR m[kMaxViews];
-				for (auto &x : m) {
-					x = {XR_TYPE_DISPLAY_RENDERING_MODE_INFO_DXR};
-				}
-				if (XR_SUCCEEDED(g_enum_modes(g_session, mc, &mc, m))) {
-					g_mode_count = mc;
-					for (uint32_t i = 0; i < mc; i++) {
-						g_modes[i].views = std::max(1u, m[i].viewCount);
-						g_modes[i].cols = std::max(1u, m[i].tileColumns);
-						g_modes[i].rows = std::max(1u, m[i].tileRows);
-						g_modes[i].sx = m[i].viewScaleX > 0 ? m[i].viewScaleX : 1.0f;
-						g_modes[i].sy = m[i].viewScaleY > 0 ? m[i].viewScaleY : 1.0f;
-						std::snprintf(g_modes[i].name, sizeof(g_modes[i].name), "%s", m[i].modeName);
-						if (m[i].isActive) {
-							g_mode = m[i].modeIndex;
-						}
-						LOGW("mode [%u] %s views=%u tiles=%ux%u scale=%.2fx%.2f active=%d", m[i].modeIndex,
-						     g_modes[i].name, g_modes[i].views, g_modes[i].cols, g_modes[i].rows, g_modes[i].sx,
-						     g_modes[i].sy, (int)m[i].isActive);
-					}
-				}
-			}
-		}
+		enumerate_modes();
 		LOGW("display %ux%u px, %.3fx%.3f m; view config %d, max %u views", g_panel_w, g_panel_h, g_panel_w_m,
 		     g_panel_h_m, (int)g_view_config, g_max_views);
+	}
+
+	//! The runtime's rendering modes (again after a rotation: a mode's view
+	//! size may follow the orientation). Logs each one.
+	void
+	enumerate_modes()
+	{
+		if (g_enum_modes == nullptr) {
+			return;
+		}
+		uint32_t mc = 0;
+		if (XR_FAILED(g_enum_modes(g_session, 0, &mc, nullptr)) || mc == 0) {
+			return;
+		}
+		mc = std::min(mc, kMaxViews);
+		XrDisplayRenderingModeInfoDXR m[kMaxViews];
+		for (auto &x : m) {
+			x = {XR_TYPE_DISPLAY_RENDERING_MODE_INFO_DXR};
+		}
+		if (XR_FAILED(g_enum_modes(g_session, mc, &mc, m))) {
+			return;
+		}
+		g_mode_count = mc;
+		for (uint32_t i = 0; i < mc; i++) {
+			g_modes[i].views = std::max(1u, m[i].viewCount);
+			g_modes[i].cols = std::max(1u, m[i].tileColumns);
+			g_modes[i].rows = std::max(1u, m[i].tileRows);
+			g_modes[i].sx = m[i].viewScaleX > 0 ? m[i].viewScaleX : 1.0f;
+			g_modes[i].sy = m[i].viewScaleY > 0 ? m[i].viewScaleY : 1.0f;
+			std::snprintf(g_modes[i].name, sizeof(g_modes[i].name), "%s", m[i].modeName);
+			if (m[i].isActive) {
+				g_mode = m[i].modeIndex;
+			}
+			LOGW("mode [%u] %s views=%u tiles=%ux%u scale=%.2fx%.2f view %ux%u px, hardware 3D %d, active=%d",
+			     m[i].modeIndex, g_modes[i].name, g_modes[i].views, g_modes[i].cols, g_modes[i].rows, g_modes[i].sx,
+			     g_modes[i].sy, m[i].viewWidthPixels, m[i].viewHeightPixels, (int)m[i].hardwareDisplay3D,
+			     (int)m[i].isActive);
+		}
 	}
 
 	const Mode &
@@ -814,6 +913,15 @@ struct Run
 		static const Mode kDefault;
 		const uint32_t i = g_mode.load();
 		return (g_mode_count == 0 || i >= g_mode_count) ? kDefault : g_modes[i];
+	}
+
+	std::vector<ModeGrid> mode_grids() const
+	{
+		std::vector<ModeGrid> g;
+		for (uint32_t i = 0; i < g_mode_count; i++) {
+			g.push_back(ModeGrid{g_modes[i].cols, g_modes[i].rows, g_modes[i].sx, g_modes[i].sy});
+		}
+		return g;
 	}
 
 	bool
@@ -836,18 +944,23 @@ struct Run
 			LOGE("no 8-bit RGBA swapchain format");
 			return false;
 		}
-		// Landscape only: the atlas holds every mode's tile grid at the panel's
-		// landscape size (long x short).
-		uint32_t big = std::max(g_panel_w, g_panel_h), small = std::min(g_panel_w, g_panel_h);
-		if (big == 0) {
-			big = 2560;
-			small = 1600;
-		}
-		uint32_t aw = big, ah = small;
-		for (uint32_t i = 0; i < g_mode_count; i++) {
-			aw = std::max(aw, (uint32_t)(g_modes[i].cols * g_modes[i].sx * big));
-			ah = std::max(ah, (uint32_t)(g_modes[i].rows * g_modes[i].sy * small));
-		}
+		// The atlas holds every mode's tile grid in each screen class a listed
+		// camera needs (screen_layout.h): never recreated on rotation.
+		const bool natural_portrait = g_natural_portrait.load();
+		const uint32_t now_class =
+		    screen_class_of((uint32_t)g_rotation.load(), natural_portrait) == ScreenClass::Portrait ? kClassPortrait
+		                                                                                           : kClassLandscape;
+		const std::vector<ListedCamera> cams =
+		    g_has_camera ? list_cameras_for_layout(g_instance, g_system) : std::vector<ListedCamera>();
+		g_atlas_classes = needed_screen_classes(cams, natural_portrait, now_class);
+		const uint32_t big = std::max(g_panel_w, g_panel_h), small = std::min(g_panel_w, g_panel_h);
+		const Extent ext = atlas_extent(mode_grids(), big, small, g_atlas_classes);
+		const uint32_t aw = ext.w, ah = ext.h;
+		LOGW("atlas for %s (%zu listed camera(s), natural %s)",
+		     g_atlas_classes == (kClassLandscape | kClassPortrait)
+		         ? "landscape and portrait"
+		         : (g_atlas_classes == kClassPortrait ? "portrait" : "landscape"),
+		     cams.size(), natural_portrait ? "portrait" : "landscape");
 		XrSwapchainCreateInfo ci = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
 		// MUTABLE_FORMAT: an _SRGB swapchain can then be drawn through a UNORM view
 		// (the UI blends in the encoded space; overlay.h). TRANSFER_SRC: the debug dump.
@@ -1495,9 +1608,10 @@ struct Run
 		float old_c = 0.0f;
 		const bool old_cv = g_conv.value((uint64_t)mono_ns(), &old_c);
 		const uint32_t rot = upright_rotation(pair.id.orientation_deg, (uint32_t)g_rotation.load(), pair.id.facing,
-		                                      g_natural_portrait.load());
-		const uint32_t old_rot = upright_rotation(cs.camera.orientation_deg, (uint32_t)g_rotation.load(), cs.facing,
-		                                          g_natural_portrait.load());
+		                                      g_natural_portrait.load(), pair.eye_w, pair.eye_h);
+		const uint32_t old_rot =
+		    upright_rotation(cs.camera.orientation_deg, (uint32_t)g_rotation.load(), cs.facing, g_natural_portrait.load(),
+		                     cs.mode.w ? cs.mode.w : cs.camera.eye_w, cs.mode.w ? cs.mode.h : cs.camera.eye_h);
 		__android_log_print(trace_lines == 1 ? ANDROID_LOG_WARN : ANDROID_LOG_INFO, "displayxr_camera",
 		     "flip trace: frame %llu of stream %llu (%s): drawn mirror %d turn %u conv %.4f | camera now wants %s "
 		     "(stream %llu): the old loop would draw mirror %d turn %u conv %.4f",
@@ -1526,7 +1640,8 @@ struct Run
 			ctx->conv = g_frame_conv;
 		}
 		ctx->rotation_cw = upright_rotation(ctx->frame->id.orientation_deg, (uint32_t)g_rotation.load(),
-		                                    ctx->frame->id.facing, g_natural_portrait.load());
+		                                    ctx->frame->id.facing, g_natural_portrait.load(), ctx->frame->width / 2,
+		                                    ctx->frame->height);
 		ctx->time = wall_time_now();
 		ctx->t_ns = mono_ns();
 		return true;
@@ -1715,6 +1830,9 @@ struct Run
 			g_host_ui.notice = notice;
 			notice_until_ns = mono_ns() + 4000000000LL;
 			g_feedback = (int)CaptureFeedback::RecordingStopped;
+		} else if (g_wrong_3d) {
+			g_host_ui.notice = kNoStereoHere; // for as long as it holds
+			notice_until_ns = 0;
 		} else if (!g_host_ui.notice.empty() && mono_ns() > notice_until_ns) {
 			g_host_ui.notice.clear();
 		}
@@ -1789,15 +1907,19 @@ struct Run
 			const uint32_t submit = std::min(m.views, 2u);
 			if (XR_SUCCEEDED(xrLocateViews(g_session, &li, &vs, g_max_views, &located, views)) && located >= submit) {
 				g_viewer_tracked = g_has_display_info && eyes.isTracking == XR_TRUE;
-				// Tile size: the landscape panel x the mode's view scale.
+				// Tile size: the panel in the class the screen is in now x the mode's
+				// view scale (screen_layout.h).
 				const WinRect wr = window_rect();
 				const uint32_t big = std::max(g_panel_w, g_panel_h), small = std::min(g_panel_w, g_panel_h);
+				const ScreenClass screen = screen_class_now(wr);
+				const Extent te = tile_extent(ModeGrid{m.cols, m.rows, m.sx, m.sy}, big, small, screen,
+				                              Extent{g_atlas.w, g_atlas.h});
 				TileLayout tl;
 				tl.view_count = submit;
 				tl.cols = m.cols;
 				tl.rows = m.rows;
-				tl.tile_w = std::min((uint32_t)((big ? big : g_atlas.w / m.cols) * m.sx), g_atlas.w / m.cols);
-				tl.tile_h = std::min((uint32_t)((small ? small : g_atlas.h / m.rows) * m.sy), g_atlas.h / m.rows);
+				tl.tile_w = te.w;
+				tl.tile_h = te.h;
 
 				// The swapchain image first: nothing is recorded unless there is one.
 				XrSwapchainImageAcquireInfo ai = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -1811,6 +1933,21 @@ struct Run
 
 				// View parameters for this frame.
 				const CameraStats cs = g_camera->stats();
+				publish_required_class(cs);
+				check_3d_in_class(screen, views, located, m);
+				// Wrong 3D is worse than 2D: a 3D mode whose eyes are not apart along
+				// the screen's x (screen_layout.h) shows one eye to both and says so.
+				const bool stereo_ok = runtime_stereo_matches_screen(
+				    m.views, located, located >= 2 ? views[1].pose.position.x - views[0].pose.position.x : 0.0f,
+				    located >= 2 ? views[1].pose.position.y - views[0].pose.position.y : 0.0f);
+				const bool wrong_3d = m.views >= 2 && !stereo_ok;
+				if (wrong_3d != g_wrong_3d) {
+					g_wrong_3d = wrong_3d;
+					LOGW("3D %s in %s: %s", wrong_3d ? "NOT offered" : "offered again",
+					     screen == ScreenClass::Portrait ? "portrait" : "landscape",
+					     wrong_3d ? "the runtime's eyes are not apart along the screen's x; showing 2D"
+					              : "showing 3D");
+				}
 				// Review open: its picture instead of the viewfinder's (the camera keeps streaming).
 				const bool review = g_review.is_open();
 				const Facing facing = cs.facing;
@@ -1869,7 +2006,7 @@ struct Run
 					vp.eye_w = cs.mode.w ? cs.mode.w : cs.camera.eye_w;
 					vp.eye_h = cs.mode.w ? cs.mode.h : cs.camera.eye_h;
 					vp.rotation_cw = upright_rotation(cs.camera.orientation_deg, (uint32_t)g_rotation.load(), facing,
-					                                  g_natural_portrait.load());
+					                                  g_natural_portrait.load(), vp.eye_w, vp.eye_h);
 					vp.canvas_aspect = canvas_aspect;
 					vp.mirror = facing == Facing::Front;
 					vp.convergence = 0.0f;
@@ -1892,17 +2029,20 @@ struct Run
 					g_frame_conv = cs_now;
 					g_frame_conv_gen = have_pair && pair.id.valid ? pair.id.generation : 0;
 				}
-				const ViewMapping mapping = compute_view_mapping(vp);
+				ViewMapping mapping = compute_view_mapping(vp);
+				if (g_wrong_3d && !review) {
+					mapping.eye[1] = mapping.eye[0]; // flat: the displayed left eye in both
+				}
 				{
 					std::lock_guard<std::mutex> lk(g_view_mutex);
 					g_view_params = vp;
 				}
 				if (g_has_comfort && !review) { // Review's fit mapping is not the viewfinder's
 					// Canvas width in metres: the window's share of the panel's
-					// landscape width.
-					const float long_m = std::max(g_panel_w_m, g_panel_h_m);
-					const float canvas_m = (wr.w > 0 && wr.pw > 0) ? long_m * (float)wr.w / (float)std::max(wr.pw, wr.ph)
-					                                               : long_m;
+					// width in the class the screen is in.
+					const float long_m = std::max(g_panel_w_m, g_panel_h_m), short_m = std::min(g_panel_w_m, g_panel_h_m);
+					const float width_m = screen == ScreenClass::Portrait ? short_m : long_m;
+					const float canvas_m = (wr.w > 0 && wr.pw > 0) ? width_m * (float)wr.w / (float)wr.pw : width_m;
 					update_comfort(comfort, canvas_m, mapping.visible_u);
 				}
 
@@ -1913,7 +2053,7 @@ struct Run
 					src.conv = g_conv.status();
 					src.applied_convergence = vp.convergence;
 					src.convergence_valid = cv;
-					src.viewer_tracked = g_viewer_tracked.load();
+					src.viewer_tracked = g_viewer_tracked.load() && !g_wrong_3d;
 					src.view = vp;
 					src.reticle_serial = g_reticle_serial.load();
 					src.focus = ui_focus(cs);
@@ -2580,6 +2720,13 @@ Java_com_displayxr_camera_MainActivity_nativeSetRotation(JNIEnv *, jobject, jint
 {
 	g_rotation = rotation & 3;
 	g_natural_portrait = natural_portrait == JNI_TRUE;
+}
+
+//! The screen class the open stream needs: -1 none yet, 0 landscape, 1 portrait.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_displayxr_camera_MainActivity_nativeRequiredScreenClass(JNIEnv *, jobject)
+{
+	return g_required_class.load();
 }
 
 extern "C" JNIEXPORT void JNICALL

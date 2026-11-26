@@ -51,6 +51,7 @@ build_ui_inputs(const UiSources &s)
 	const ConvStatus &cv = s.conv;
 	const Facing named = s.shown.valid ? s.shown.facing : cs.facing;
 	u.camera_name = named == Facing::Front ? "Front camera" : "Rear camera";
+	u.can_flip = cs.can_flip;
 	// The size the stream runs at (its mode, spec v8), else the camera's own;
 	// while the picture on screen is from ANOTHER stream than the camera's
 	// state describes (a switch in progress), that picture's size.
@@ -135,7 +136,7 @@ build_ui_inputs(const UiSources &s)
 			// Back off until the nearest content fits in front of the best plane
 			// the far end allows (depth_math.h), metres from the camera.
 			u.warning.suggest_m = step_back_distance_m(cv.near_d, cv.far_d, c, front, behind, cv.cap, cs.calib);
-			u.warning.offer_front_camera = cs.facing == Facing::Rear;
+			u.warning.offer_front_camera = cs.facing == Facing::Rear && cs.has_front;
 		} else if (span > budget * 1.05f) {
 			u.warning.kind = UiWarning::TooDeep;
 		}

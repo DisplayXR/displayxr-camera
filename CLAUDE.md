@@ -26,7 +26,10 @@ Design (approved 2026-11-24): `docs/DESIGN.md`. File format contract:
    every effect live in metadata. The preview applies them; the file does not.
 4. **Vendor neutral.** No device names, camera ids or vendor strings in app
    code. Device facts come from the runtime (camera properties, calibration).
-5. **Landscape first; never touch rotation settings** of a device.
+5. **The stereo baseline is horizontal on the screen; never touch rotation
+   settings** of a device. The activity asks for the orientation class the
+   open camera needs (docs/DESIGN.md "Screen topology"): landscape on the
+   tablets, portrait on a phone whose pair is side by side in portrait.
 
 ## Layout
 

@@ -115,6 +115,16 @@ std::vector<Scene> scenes()
 		v.push_back({"FrontCameraPro", "", "Pro", s});
 	}
 	{
+		// A device with a front pair only (a phone): no flip button.
+		State s = main_state();
+		s.camera_name = "Front camera";
+		s.capture_text = "720 \xC3\x97 1280 per eye";
+		s.can_focus = false;
+		s.can_flip = false;
+		s.reticle.distance_m = 0.5f;
+		v.push_back({"FrontOnly", "", "Main", s});
+	}
+	{
 		State s = main_state();
 		s.mode = Mode::Video;
 		s.hint_visible = false;

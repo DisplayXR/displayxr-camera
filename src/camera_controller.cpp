@@ -63,6 +63,21 @@ CameraController::set_wanted(Facing f, double now)
 	next_open_ = std::max(now, last_close_ + kMinReopen);
 }
 
+void
+CameraController::set_available_facings(bool front, bool rear, double now)
+{
+	facings_known_ = true;
+	has_front_ = front;
+	has_rear_ = rear;
+	const bool wanted_listed = wanted_ == Facing::Front ? front : rear;
+	const bool other_listed = wanted_ == Facing::Front ? rear : front;
+	if (!wanted_listed && other_listed) {
+		// The only facing there is: open it (set_wanted clears the wait for the
+		// missing one and allows an open now, or 0.5 s after a close).
+		set_wanted(wanted_ == Facing::Front ? Facing::Rear : Facing::Front, now);
+	}
+}
+
 CardAction
 CameraController::card_action(double now)
 {
@@ -303,8 +318,14 @@ CameraController::card() const
 		    (failed_facing_ == wanted_ && (wait_ == Wait::Busy || wait_ == Wait::Error) && wanted_ == Facing::Front)) {
 			// The wanted camera does not open: never trap the user on it.
 			c.message = std::string("The ") + facing_word(wanted_) + " camera is not available.";
-			c.action = std::string("Use ") + facing_word(other) + " camera";
-			c.on_action = CardAction::UseOtherCamera;
+			if (has_facing(other)) {
+				c.action = std::string("Use ") + facing_word(other) + " camera";
+				c.on_action = CardAction::UseOtherCamera;
+			} else {
+				// Nothing else to offer: the runtime's list is re-checked by itself.
+				c.action = "Try again";
+				c.on_action = CardAction::Retry;
+			}
 		} else {
 			c.message = "The camera is not available right now.";
 			c.action = "Try again";

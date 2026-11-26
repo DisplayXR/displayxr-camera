@@ -86,15 +86,41 @@ public:
 
 	void
 	set_wanted(Facing f, double now);
+	//! The user's flip; nothing on a device with one facing (can_flip()).
 	void
 	flip(double now)
 	{
-		set_wanted(wanted_ == Facing::Front ? Facing::Rear : Facing::Front, now);
+		if (can_flip()) {
+			set_wanted(wanted_ == Facing::Front ? Facing::Rear : Facing::Front, now);
+		}
 	}
 	Facing
 	wanted() const
 	{
 		return wanted_;
+	}
+
+	/*!
+	 * Which facings the runtime lists cameras for (usable ones: rectifiable or
+	 * RAW-usable, NV12, not UNAVAILABLE), from each enumeration. A device with
+	 * cameras of ONE facing only opens that one by itself: when the wanted
+	 * facing has none and the other has one, the wanted facing switches (the
+	 * user had no choice to make), with no "not available" card on the way.
+	 * The list is live (§3), so a camera that appears later restores the flip.
+	 */
+	void
+	set_available_facings(bool front, bool rear, double now);
+	//! Both facings are listed: the flip button is offered.
+	bool
+	can_flip() const
+	{
+		return !facings_known_ || (has_front_ && has_rear_);
+	}
+	//! A camera of facing @p f is listed (true until the first enumeration).
+	bool
+	has_facing(Facing f) const
+	{
+		return !facings_known_ || (f == Facing::Front ? has_front_ : has_rear_);
 	}
 
 	//! The card's button was tapped: returns what the host must do (the
@@ -201,6 +227,8 @@ private:
 	uint32_t failures_ = 0;
 	uint64_t generation_ = 0;
 	bool consent_known_ = false;
+	bool facings_known_ = false;
+	bool has_front_ = false, has_rear_ = false;
 };
 
 } // namespace dxrcam

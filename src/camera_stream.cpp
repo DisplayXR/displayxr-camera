@@ -146,6 +146,45 @@ phase_name(CameraPhase p)
 
 } // namespace
 
+std::vector<ListedCamera>
+list_cameras_for_layout(XrInstance instance, XrSystemId system)
+{
+	std::vector<ListedCamera> out;
+	PFN_xrEnumerateStereoCamerasDXR enumerate = nullptr;
+	if (instance == XR_NULL_HANDLE || !get_fn(instance, "xrEnumerateStereoCamerasDXR", &enumerate)) {
+		return out;
+	}
+	uint32_t n = 0;
+	if (XR_FAILED(enumerate(instance, system, 0, &n, nullptr)) || n == 0) {
+		return out;
+	}
+	std::vector<XrStereoCameraPropertiesDXR> props(n);
+	std::vector<XrStereoCameraOrientationDXR> orient(n);
+	for (uint32_t i = 0; i < n; i++) {
+		props[i] = {XR_TYPE_STEREO_CAMERA_PROPERTIES_DXR};
+		orient[i] = {XR_TYPE_STEREO_CAMERA_ORIENTATION_DXR};
+		orient[i].frameOrientationDegrees = XR_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN_DXR; // see open_stream
+		props[i].next = &orient[i];
+	}
+	if (XR_FAILED(enumerate(instance, system, n, &n, props.data()))) {
+		return out;
+	}
+	for (uint32_t i = 0; i < n; i++) {
+		if (props[i].state == XR_STEREO_CAMERA_STATE_UNAVAILABLE_DXR) {
+			continue;
+		}
+		ListedCamera c;
+		c.facing = (props[i].flags & XR_STEREO_CAMERA_USER_FACING_BIT_DXR) != 0 ? Facing::Front : Facing::Rear;
+		c.eye_w = (uint32_t)props[i].eyeExtent.width;
+		c.eye_h = (uint32_t)props[i].eyeExtent.height;
+		c.orientation_deg = orient[i].frameOrientationDegrees == XR_STEREO_CAMERA_FRAME_ORIENTATION_UNKNOWN_DXR
+		                        ? -1
+		                        : (int32_t)orient[i].frameOrientationDegrees;
+		out.push_back(c);
+	}
+	return out;
+}
+
 CameraStream::~CameraStream()
 {
 	stop(2000);
@@ -330,6 +369,8 @@ CameraStream::publish_card_locked()
 	stats_.card_action = c.visible ? c.action : std::string();
 	stats_.card_on_action = (uint32_t)c.on_action;
 	stats_.stream_generation = ctl_.stream_generation();
+	stats_.can_flip = ctl_.can_flip();
+	stats_.has_front = ctl_.has_facing(Facing::Front);
 	if (c.phase != CameraPhase::Streaming) {
 		latest_.reset(); // never a frozen picture under a card
 	}
@@ -679,6 +720,7 @@ CameraStream::open_stream(Facing want, double now)
 	}
 	std::vector<int> cands;
 	std::vector<PathFacts> cand_facts(n);
+	bool listed_front = false, listed_rear = false;
 	std::string list;
 	for (uint32_t i = 0; i < n; i++) {
 		const auto &p = props[i];
@@ -722,14 +764,26 @@ CameraStream::open_stream(Facing want, double now)
 		const bool nv12 = (p.supportedFormats & XR_STEREO_CAMERA_FORMAT_NV12_BIT_DXR) != 0;
 		const bool known_unusable =
 		    std::find(unusable_ids_.begin(), unusable_ids_.end(), p.cameraId) != unusable_ids_.end();
-		if (front == (want == Facing::Front) && (rectifiable || raw_path_possible(pf)) && nv12 && !known_unusable &&
-		    p.state != XR_STEREO_CAMERA_STATE_UNAVAILABLE_DXR) {
+		const bool usable = (rectifiable || raw_path_possible(pf)) && nv12 && !known_unusable &&
+		                    p.state != XR_STEREO_CAMERA_STATE_UNAVAILABLE_DXR;
+		if (usable) {
+			(front ? listed_front : listed_rear) = true;
+		}
+		if (usable && front == (want == Facing::Front)) {
 			cands.push_back((int)i);
 		}
 	}
 	if (list != last_camera_list_) { // the list, once per change
 		last_camera_list_ = list;
 		LOGW("camera: the runtime lists %u camera(s):\n%s", n, list.c_str());
+	}
+	{
+		// Which facings exist decides the flip button and, on a device with one
+		// facing, the camera that opens (camera_controller.h).
+		std::lock_guard<std::mutex> lk(mutex_);
+		listed_ = true;
+		listed_front_ = listed_front;
+		listed_rear_ = listed_rear;
 	}
 	if (cands.empty()) {
 		return OpenResult::NoCameraOfFacing;
@@ -1629,6 +1683,14 @@ CameraStream::run()
 				}
 				std::lock_guard<std::mutex> lk(mutex_);
 				ctl_.on_open_result(res, want, mono_s());
+				if (listed_) {
+					const Facing before = ctl_.wanted();
+					ctl_.set_available_facings(listed_front_, listed_rear_, mono_s());
+					if (ctl_.wanted() != before) {
+						LOGW("camera: the runtime lists %s cameras only: opening the %s camera",
+						     listed_front_ ? "front" : "rear", listed_front_ ? "front" : "rear");
+					}
+				}
 				publish_card_locked();
 				last_index = 0;
 				window_t0 = mono_ns();

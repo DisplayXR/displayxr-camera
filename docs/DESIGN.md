@@ -27,6 +27,40 @@
    measurement.
 4. Stills: the full-resolution pair through the same rectification, then JPEG.
 
+## Screen topology
+
+A rectified stereo frame has its disparity along the frame's x axis. The app
+turns the screen so that this axis is horizontal, on any device, with no
+device names (`src/view_math.h`, `src/screen_layout.h`):
+
+1. **Frame orientation.** `XrStereoCameraOrientationDXR` (spec v7+): the
+   clockwise turn that makes the frame upright in the device's natural
+   orientation. Unknown (a source that does not say): one eye's long axis
+   follows the device's long axis; an eye shaped like the natural screen is
+   upright (0), otherwise a quarter turn (rear 90, front 270).
+2. **Baseline axis.** Frame x turned by that orientation: the natural x axis
+   for 0 / 180, the natural y axis for 90 / 270.
+3. **Screen class.** The class (portrait / landscape, either way up) in which
+   that axis is horizontal: the natural class for natural x, the other one for
+   natural y. The activity asks for it (`sensorPortrait` / `sensorLandscape`,
+   its own requested orientation, never a rotation setting) for the open
+   stream, rotates on a flip that needs the other class, and starts in the
+   class it used last. The swapchain atlas is sized once for every class a
+   listed camera needs.
+4. **3D there.** The runtime must weave stereo for the screen as held (a 3D
+   mode, eyes apart along the screen's x). If it does not, the viewfinder
+   shows one eye to both and says "3D is not available in this orientation"
+   rather than wrong depth.
+
+Measured: on a portrait-natural phone (1080x2400) with one front pair and a
+spec 7 runtime (orientation unknown, 720x1280 eyes), the frames are upright in
+portrait and a head 0.5 m away shows +19..+23 px of x disparity (x_left -
+x_right) and 0 px of y: portrait. A tablet whose pairs report 90 / 270 on a
+portrait-natural panel, or arrive as 1280x720 eyes, stays landscape.
+
+A device with cameras of one facing opens that camera by itself and shows no
+flip button.
+
 ## Convergence
 
 The runtime's rule, compiled from its own sources (`third_party/dxr_autoconv`):

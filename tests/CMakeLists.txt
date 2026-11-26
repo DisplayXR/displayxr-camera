@@ -28,6 +28,7 @@ add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/host_intents.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/view_math.cpp
+    ${REPO_ROOT}/src/screen_layout.cpp
     ${REPO_ROOT}/src/stereo_rectify.cpp
     ${REPO_ROOT}/src/camera_modes.cpp
     ${REPO_ROOT}/src/depth_math.cpp
@@ -56,7 +57,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(dxrcam_core PUBLIC dxr_autoconv camui dxrmedia Threads::Threads)
 
 enable_testing()
-foreach(t test_convergence test_view_math test_ui_inputs test_camui_state test_camera_controller
+foreach(t test_convergence test_view_math test_screen_layout test_ui_inputs test_camui_state test_camera_controller
          test_gate test_frame_layout test_host_intents test_rectify
          test_camera_modes test_focus test_rate_limit
          test_refinement test_capture_geometry test_capture_meta test_recording test_thumbnail

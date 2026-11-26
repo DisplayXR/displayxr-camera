@@ -103,4 +103,10 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
   one sentence and one action.
 - Front camera: same layout, mirrored preview, no focus controls.
 - Phone (portrait-natural, pair upright in portrait): rail moves to the bottom
-  edge, meter stays on the left; same tokens.
+  edge, meter stays on the left; same tokens. The screen turns to the class in
+  which the open camera's stereo baseline is horizontal (DESIGN.md "Screen
+  topology").
+- One facing only (e.g. a front pair and no rear): no flip button; its place
+  in the rail stays empty.
+- 3D not woven for the screen as held: `2D` chip and the hint pill "3D is not
+  available in this orientation: showing 2D".

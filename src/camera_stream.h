@@ -37,6 +37,7 @@
 #include "connection_gate.h"
 #include "stereo_source.h"
 #include "still_logic.h"
+#include "screen_layout.h"
 #include "view_math.h"
 
 #include <openxr/openxr.h>
@@ -320,6 +321,8 @@ private:
 	RefinementReport refinement_;    //!< the latest one read (query_raw_calibration)
 	std::string last_refinement_log_;
 	CorrectionRamp ramp_;            //!< eases a new vertical correction in
+	bool listed_ = false; //!< an enumeration said which facings exist (guarded by mutex_)
+	bool listed_front_ = false, listed_rear_ = false;
 	Rectification ramp_base_;        //!< the pinhole + service rotations the ramp keeps
 	bool refinement_chain_ok_ = true; //!< false: this runtime refused the chained struct //!< the first frame's calibrationGeneration is the baseline
 	uint32_t raw_drops_ = 0;      //!< RAW frames without a rectification, dropped
@@ -353,5 +356,13 @@ private:
 	StillResult still_result_;
 	bool still_have_result_ = false;
 };
+
+/*!
+ * The cameras the runtime lists (facing, eye size, frame orientation), for the
+ * swapchain's size before any stream opens (screen_layout.h). No consent, no
+ * stream: only xrEnumerateStereoCamerasDXR. Empty without the extension.
+ */
+std::vector<ListedCamera>
+list_cameras_for_layout(XrInstance instance, XrSystemId system);
 
 } // namespace dxrcam

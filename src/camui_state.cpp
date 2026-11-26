@@ -18,6 +18,7 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.screen = camui::Screen::Viewfinder;
 	s.viewer_tracked = in.viewer_tracked;
 	s.camera_name = in.camera_name;
+	s.can_flip = in.can_flip;
 	s.capture_text = in.capture_text;
 	s.can_focus = in.can_focus;
 	switch (in.camera_status) {

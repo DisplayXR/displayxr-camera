@@ -1321,7 +1321,7 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 		p.rrect({cx - d * 0.5f, cy - d * 0.5f, d, d}, rad, c);
 		p.hit(kCtlShutter, {cx - 42, cy - 42, 84, 84});
 	}
-	{
+	if (st.can_flip) {  // a one-facing device has nothing to flip to
 		p.alpha = pa * (1 - rec);
 		float pr = press_anim(kCtlFlip).value(t);
 		p.circle(R.flip.x, R.flip.y, lay::kRound, rgb(0xFFFFFF, 0.12f + 0.12f * pr));

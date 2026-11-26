@@ -9,6 +9,7 @@
  *
  *   UiInputs                     camui::State
  *   camera_name                  camera_name
+ *   can_flip                     can_flip
  *   capture_text                 capture_text
  *   viewer_tracked               viewer_tracked
  *   can_focus                    can_focus
@@ -96,6 +97,7 @@ struct UiInputs
 	std::string capture_text; //!< "1920 × 1440 per eye": the STREAM's size (its mode)
 	std::string exposure_text; //!< "1/30 s · ISO 725" (the pro panel's chip); empty = unknown
 	bool viewer_tracked = false;
+	bool can_flip = true; //!< both facings listed (the flip button); false on a one-facing device
 	bool can_focus = false; //!< the camera focuses AND this app may drive it (not held elsewhere)
 	bool focus_held_elsewhere = false;
 	FocusMode focus_mode = FocusMode::Linked;

@@ -9,7 +9,9 @@
  *         makes a pair upright. Pure; host-tested.
  *
  * Stored pixels are rectified, UNCONVERGED and upright (FORMAT.md §0). The
- * tablet runs in landscape either way up (sensorLandscape): when the frame
+ * screen is in the class where the pair's baseline is horizontal, either way
+ * up (view_math.h stereo_screen_class: landscape on the tablet, portrait on a
+ * phone whose 720x1280 eyes are upright in portrait): when the frame
  * needs a half turn to be upright, the whole side-by-side frame turns, which
  * swaps the lenses (the one on the camera's left is then on the viewer's
  * right, view_math.h). A quarter turn has no stereo pair and is not written.

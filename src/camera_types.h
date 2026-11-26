@@ -133,6 +133,8 @@ struct CameraStats
 	std::string card_action;    //!< its button label; empty = no button
 	uint32_t card_on_action = 0; //!< CardAction
 	uint64_t stream_generation = 0; //!< bumps on the first frame of every new stream
+	bool can_flip = true;   //!< the runtime lists cameras of both facings (flip button shown)
+	bool has_front = true;  //!< a front camera is listed (the "Use front camera" offer)
 	float fps = 0;             //!< acquired by this app, last second
 	float source_fps = 0;      //!< the service's stats
 	float service_delivered_fps = 0;

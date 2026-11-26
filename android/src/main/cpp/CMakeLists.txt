@@ -87,6 +87,7 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/video_recorder.cpp
     ${REPO_ROOT}/src/view_math.cpp
+    ${REPO_ROOT}/src/screen_layout.cpp
     ${REPO_ROOT}/src/vk_util.cpp
     ${SHADER_HEADERS})
 
