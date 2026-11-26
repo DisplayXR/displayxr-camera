@@ -25,22 +25,24 @@ clamp01(float v)
 
 //! Comfort bounds usable for the bar: a far bound of "infinity" is drawn at the front bound's scale.
 void
-bar_bounds(float front, float behind, float *lo, float *hi)
+bar_bounds(float front, float behind, float *f, float *b)
 {
-	const float f = front > 0 ? front : 0.03f;
-	const float b = (behind > 0 && behind < 1.0f) ? behind : f;
-	*lo = -1.5f * b;
-	*hi = 1.5f * f;
+	*f = front > 0 ? front : 0.03f;
+	*b = (behind > 0 && behind < 1.0f) ? behind : *f;
 }
 
 } // namespace
 
 float
-meter_fraction(float on_screen_d, float front, float behind)
+meter_fraction(float x, float front, float behind)
 {
-	float lo, hi;
-	bar_bounds(front, behind, &lo, &hi);
-	return clamp01((on_screen_d - lo) / (hi - lo));
+	float f, b;
+	bar_bounds(front, behind, &f, &b);
+	if (x <= f) {
+		const float lo = -1.5f * b;
+		return clamp01(kMeterBoxEnd * (x - lo) / (f - lo));
+	}
+	return clamp01(kMeterBoxEnd + (1.0f - kMeterBoxEnd) * (x - f) / ((kMeterNearPeg - 1.0f) * f));
 }
 
 UiInputs
@@ -118,24 +120,29 @@ build_ui_inputs(const UiSources &s)
 		u.reticle.serial = s.reticle_serial;
 	}
 
-	// Depth meter from the scene estimate, on the on-screen disparity d - c.
+	// Depth meter from the meter's range (the rule's estimate widened by the
+	// wide near search, near end enveloped; convergence.h), on the on-screen
+	// disparity d - c.
 	const float front = cv.comfort_front, behind = cv.comfort_behind;
-	if (cv.measured) {
+	if (cv.meter_valid) {
 		u.meter.visible = true;
 		u.meter.comfort_far = meter_fraction(-(behind < 1.0f ? behind : front), front, behind);
 		u.meter.comfort_near = meter_fraction(front, front, behind);
-		u.meter.scene_far = meter_fraction(cv.far_d - c, front, behind);
-		u.meter.scene_near = meter_fraction(cv.near_d - c, front, behind);
+		u.meter.scene_far = meter_fraction(cv.meter_far_d - c, front, behind);
+		// Beyond the search the true value is unknown but at least this near: pegged.
+		u.meter.scene_near = cv.near_saturated ? 1.0f : meter_fraction(cv.meter_near_d - c, front, behind);
 		u.meter.screen = meter_fraction(0.0f, front, behind);
 
-		const float in_front = cv.near_d - c;
-		const float span = cv.near_d - cv.far_d;
+		const float in_front = cv.meter_near_d - c;
+		const float span = cv.meter_near_d - cv.meter_far_d;
 		const float budget = front + (behind < 1.0f ? behind : 1e6f);
-		if (in_front > front * 1.05f) {
+		if (cv.near_saturated || in_front > front * kTooNearMargin) {
 			u.warning.kind = UiWarning::TooNear;
 			// Back off until the nearest content fits in front of the best plane
-			// the far end allows (depth_math.h), metres from the camera.
-			u.warning.suggest_m = step_back_distance_m(cv.near_d, cv.far_d, c, front, behind, cv.cap, cs.calib);
+			// the far end allows (depth_math.h), metres from the camera; never
+			// nearer than the rule can still measure and converge on.
+			u.warning.suggest_m = step_back_distance_m(cv.meter_near_d, cv.meter_far_d, c, front, behind, cv.cap,
+			                                           cs.calib, kRuleSearchFrac);
 			u.warning.offer_front_camera = cs.facing == Facing::Rear && cs.has_front;
 		} else if (span > budget * 1.05f) {
 			u.warning.kind = UiWarning::TooDeep;

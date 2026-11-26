@@ -59,7 +59,8 @@ step_back_distance_m(float near_d,
                      float front,
                      float behind,
                      float cap,
-                     const RectifiedCalibration &k)
+                     const RectifiedCalibration &k,
+                     float max_near_d)
 {
 	float best = c;
 	if (behind > 0 && behind < 1.0f) {
@@ -70,6 +71,9 @@ step_back_distance_m(float near_d,
 		best = std::max(c, reach);
 	}
 	float d_ok = best + front;
+	if (max_near_d > 0) {
+		d_ok = std::min(d_ok, max_near_d);
+	}
 	if (d_ok >= near_d) {
 		d_ok = c + front;
 	}

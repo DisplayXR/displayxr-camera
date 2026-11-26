@@ -23,6 +23,9 @@
  *   -> screen plane (auto) or the tracked tap block's own disparity (tap)
  *   -> u_stereo_auto_target_shift (comfort bounds + cap)
  *   -> u_lift_autoconv_filter_measure (median of 3, dead band, cut ramp).
+ * Alongside, for the depth meter only: near_probe_estimate on the same grids
+ * (a wider, one-sided near search; near_probe.h) -> NearEnvelope. It never
+ * moves the screen plane.
  * Per rendered frame: value() = u_lift_autoconv_filter_step (critically damped
  * follower). The filter works on 0..1, so c is mapped linearly from
  * [kConvMin, kConvMax] and its tunables are restated in that unit.
@@ -35,6 +38,7 @@
 #include <cstdint>
 #include <mutex>
 
+#include "near_probe.h"
 #include "util/u_lift_autoconv.h"
 #include "util/u_stereo_auto.h"
 
@@ -43,6 +47,11 @@ namespace dxrcam {
 //! Range of the convergence the filter can deliver (file sign, eye widths).
 constexpr float kConvMin = -0.05f;
 constexpr float kConvMax = 0.30f;
+
+//! The rule's disparity search, fraction of the eye width (the runtime's
+//! default): content nearer than this is invisible to the screen-plane rule
+//! (the meter's own search reaches kNearSearchMax).
+constexpr float kRuleSearchFrac = 0.2f;
 
 //! Reduce one eye of an 8-bit luma plane to the U_STEREO_AUTO grid by area
 //! averaging (the same partition as u_stereo_auto_grid_from_luma).
@@ -89,6 +98,16 @@ struct ConvStatus
 	float comfort_front = 0, comfort_behind = 0, cap = 0;
 	bool comfort_from_runtime = false;
 	bool manual_clamped = false; //!< Manual focus: the focus distance's plane is outside the comfort bounds (clamped)
+	// The depth meter's range (near_probe.h): the rule's estimate widened by the
+	// meter's own near search, with the near end's attack / release. near_d /
+	// far_d above stay the rule's (they go into the capture metadata).
+	bool meter_valid = false;    //!< the meter has a range to show
+	float meter_near_d = 0;      //!< nearest content, enveloped (file sign)
+	float meter_far_d = 0;       //!< farthest content (file sign)
+	bool near_saturated = false; //!< the nearest content is at or beyond the search's end (kNearSearchMax)
+	float wide_near_d = 0;       //!< the last probe's wide near search, raw (HUD); 0 when none
+	uint32_t wide_blocks = 0;    //!< its confident blocks
+	float wide_ms = 0;           //!< its CPU cost in the last probe
 };
 
 class Convergence
@@ -168,12 +187,15 @@ public:
 private:
 	bool
 	track_tap(const float *left, const float *right, float *d_file);
+	void
+	update_meter(const NearEstimate &wide, uint64_t now_ns); //!< under mutex_
 
 	mutable std::mutex mutex_;
 	struct u_legacy_stereo_auto cfg_;
 	struct u_lift_autoconv_filter filter_;
 	struct u_lift_autoconv_filter_params fparams_;
 	ConvStatus st_;
+	NearEnvelope near_env_; //!< the meter's near end
 	// Tap tracking: the left-grid patch around the tapped cell.
 	bool tap_pending_ = false;
 	float tap_req_u_ = 0, tap_req_v_ = 0;

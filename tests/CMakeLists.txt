@@ -22,6 +22,7 @@ endif()
 
 add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/convergence.cpp
+    ${REPO_ROOT}/src/near_probe.cpp
     ${REPO_ROOT}/src/camera_controller.cpp
     ${REPO_ROOT}/src/camui_state.cpp
     ${REPO_ROOT}/src/frame_layout.cpp
@@ -57,7 +58,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(dxrcam_core PUBLIC dxr_autoconv camui dxrmedia Threads::Threads)
 
 enable_testing()
-foreach(t test_convergence test_view_math test_screen_layout test_ui_inputs test_camui_state test_camera_controller
+foreach(t test_convergence test_near_meter test_view_math test_screen_layout test_ui_inputs test_camui_state test_camera_controller
          test_gate test_frame_layout test_host_intents test_rectify
          test_camera_modes test_focus test_rate_limit
          test_refinement test_capture_geometry test_capture_meta test_recording test_thumbnail
@@ -88,3 +89,7 @@ if(DXRCAM_RUNTIME_DIR AND EXISTS "${DXRCAM_RUNTIME_DIR}/src/xrt/auxiliary/util/u
     endif()
     add_test(NAME test_rectify_oracle COMMAND test_rectify_oracle)
 endif()
+
+# Not a test: the depth meter against the true near disparity (docs in the file).
+add_executable(meter_sweep meter_sweep.cpp)
+target_link_libraries(meter_sweep dxrcam_core)

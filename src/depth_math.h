@@ -45,7 +45,9 @@ dioptres_from_metres(float m);
  * it is now); the nearest content is comfortable at that plane plus @p front,
  * i.e. at Z = f B / (d_ok W). When that plane would already fit the nearest
  * content (the convergence is still on its way), the current plane is used:
- * d_ok = c + front. 0 when unknown.
+ * d_ok = c + front. @p max_near_d (> 0) caps d_ok: the convergence can only
+ * follow content its rule measures (kRuleSearchFrac), so nearer than that
+ * nothing fits however the plane is set. 0 when unknown.
  */
 float
 step_back_distance_m(float near_d,
@@ -54,7 +56,8 @@ step_back_distance_m(float near_d,
                      float front,
                      float behind,
                      float cap,
-                     const RectifiedCalibration &k);
+                     const RectifiedCalibration &k,
+                     float max_near_d = 0.0f);
 
 //! The rectified calibration as docs/FORMAT.md §1.3 writes it.
 struct FormatCalibration
