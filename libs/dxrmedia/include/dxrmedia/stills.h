@@ -111,4 +111,33 @@ StillFile read_still_file(const std::string& path);
 
 const char* to_string(ReadStatus s);
 
+// ------------------------------------------------------------- shareable copy
+
+// Replace image 0's XMP packet (its first APP1 XMP segment) with `packet` and keep
+// every other byte: EXIF, the other images, and the MPF index, whose MPEntry values
+// are moved by the segment's change in size (image 0's size; the other images'
+// offsets when the XMP segment comes after the MPF segment, since MPF offsets are
+// relative to the MPF segment's TIFF header). The result is read back before it is
+// returned: same number of images, every image after the first byte-identical.
+// False (error set): not a readable still, no XMP segment, packet over 64 KB.
+bool rewrite_still_xmp(Bytes in, const std::string& packet, std::vector<uint8_t>& out,
+                       std::string* error = nullptr);
+
+struct StripReport {
+	bool removedCalibration = false;  // the input carried dxr:Calibration
+	int64_t bytesRemoved = 0;         // input size - output size
+};
+
+// FORMAT.md 1.6: the copy that leaves the device (gallery upload). Same file without
+// dxr:Calibration (the per-unit raw intrinsics, distortion and extrinsics); every
+// other XMP field, the EXIF and every image unchanged. An input without
+// dxr:Calibration is copied as is (removedCalibration false). Only files of ours
+// (ReadStatus::Ours) are accepted: a third-party file is not ours to rewrite.
+bool strip_calibration(Bytes in, std::vector<uint8_t>& out, std::string* error = nullptr,
+                       StripReport* report = nullptr);
+inline bool strip_calibration(const std::vector<uint8_t>& in, std::vector<uint8_t>& out,
+                              std::string* error = nullptr, StripReport* report = nullptr) {
+	return strip_calibration(Bytes(in.data(), in.size()), out, error, report);
+}
+
 }  // namespace dxrmedia

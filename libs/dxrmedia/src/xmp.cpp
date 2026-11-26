@@ -3,6 +3,7 @@
 
 #include "json.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -410,6 +411,7 @@ std::string xmlUnescape(const std::string& s) {
 struct Tag {
 	std::string name;  // qualified name
 	std::vector<std::pair<std::string, std::string>> attrs;  // raw (escaped) values
+	std::vector<std::pair<size_t, size_t>> spans;  // per attribute: [start of the whitespace before it, end of its value)
 	bool selfClosing = false;
 	size_t end = 0;  // index just after '>'
 };
@@ -425,6 +427,7 @@ bool parseStartTag(const std::string& s, size_t i, Tag& t) {
 	while (p < s.size() && isNameChar(s[p])) t.name += s[p++];
 	if (t.name.empty()) return false;
 	for (;;) {
+		const size_t ws = p;
 		while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) ++p;
 		if (p >= s.size()) return false;
 		if (s[p] == '>') { t.end = p + 1; return true; }
@@ -444,6 +447,7 @@ bool parseStartTag(const std::string& s, size_t i, Tag& t) {
 		const size_t close = s.find(q, p);
 		if (close == std::string::npos) return false;
 		t.attrs.emplace_back(an, s.substr(p, close - p));
+		t.spans.emplace_back(ws, close + 1);
 		p = close + 1;
 	}
 }
@@ -509,13 +513,11 @@ void setField(StereoMeta& m, const std::string& k, const std::string& v) {
 	else if (k == "RawIndex") I(m.rawIndex);
 }
 
-}  // namespace
-
-bool xmp_parse(const std::string& s, StereoMeta& out) {
-	// Pass 1: every xmlns:prefix declaration (prefixes are document-wide in practice).
+// Every start tag of the packet with its position, and the set of prefixes bound
+// to the dxr namespace (prefixes are document-wide in practice).
+void scanTags(const std::string& s, std::vector<Tag>& tags, std::vector<size_t>& tagPos,
+              std::map<std::string, bool>& isDxr) {
 	std::map<std::string, std::string> ns;
-	std::vector<Tag> tags;
-	std::vector<size_t> tagPos;
 	for (size_t i = 0; i < s.size();) {
 		const size_t lt = s.find('<', i);
 		if (lt == std::string::npos) break;
@@ -545,18 +547,72 @@ bool xmp_parse(const std::string& s, StereoMeta& out) {
 		tagPos.push_back(lt);
 		tags.push_back(std::move(t));
 	}
-	std::map<std::string, bool> isDxr;
 	for (const auto& kv : ns)
 		if (kv.second == kDxrNamespace) isDxr[kv.first] = true;
+}
+
+// The local name of a dxr-qualified name (false: another namespace, or none).
+bool dxrLocalName(const std::map<std::string, bool>& isDxr, const std::string& qname, std::string& local) {
+	const size_t c = qname.find(':');
+	if (c == std::string::npos) return false;
+	if (!isDxr.count(qname.substr(0, c))) return false;
+	local = qname.substr(c + 1);
+	return true;
+}
+
+}  // namespace
+
+int xmp_remove_field(const std::string& s, const std::string& local, std::string& out) {
+	std::vector<Tag> tags;
+	std::vector<size_t> tagPos;
+	std::map<std::string, bool> isDxr;
+	scanTags(s, tags, tagPos, isDxr);
+	out = s;
+	if (isDxr.empty()) return 0;
+	std::vector<std::pair<size_t, size_t>> cut;  // byte ranges to drop, in packet order
+	for (size_t k = 0; k < tags.size(); ++k) {
+		const Tag& t = tags[k];
+		std::string l;
+		if (dxrLocalName(isDxr, t.name, l) && l == local) {
+			// Element form: the start tag through its end tag (simple text content).
+			size_t end = t.end;
+			if (!t.selfClosing) {
+				const size_t close = s.find("</" + t.name, t.end);
+				const size_t gt = close == std::string::npos ? close : s.find('>', close);
+				if (gt == std::string::npos) continue;  // unterminated: leave it (the parser ignores it too)
+				end = gt + 1;
+			}
+			cut.emplace_back(tagPos[k], end);
+			continue;
+		}
+		for (size_t a = 0; a < t.attrs.size(); ++a)
+			if (dxrLocalName(isDxr, t.attrs[a].first, l) && l == local) cut.push_back(t.spans[a]);
+	}
+	if (cut.empty()) return 0;
+	std::sort(cut.begin(), cut.end());
+	std::string o;
+	o.reserve(s.size());
+	size_t at = 0;
+	int n = 0;
+	for (const auto& c : cut) {
+		if (c.first < at) continue;  // inside a range already dropped
+		o.append(s, at, c.first - at);
+		at = c.second;
+		++n;
+	}
+	o.append(s, at, std::string::npos);
+	out = std::move(o);
+	return n;
+}
+
+bool xmp_parse(const std::string& s, StereoMeta& out) {
+	std::vector<Tag> tags;
+	std::vector<size_t> tagPos;
+	std::map<std::string, bool> isDxr;
+	scanTags(s, tags, tagPos, isDxr);
 	if (isDxr.empty()) return false;
 
-	auto dxrLocal = [&](const std::string& qname, std::string& local) {
-		const size_t c = qname.find(':');
-		if (c == std::string::npos) return false;
-		if (!isDxr.count(qname.substr(0, c))) return false;
-		local = qname.substr(c + 1);
-		return true;
-	};
+	auto dxrLocal = [&](const std::string& qname, std::string& local) { return dxrLocalName(isDxr, qname, local); };
 
 	StereoMeta m;
 	for (const Tag& t : tags) {
