@@ -17,16 +17,17 @@ main()
 		// The phone: one front pair, 720x1280 eyes, orientation unknown -> portrait.
 		const std::vector<ListedCamera> phone = {{Facing::Front, 720, 1280, -1}};
 		CHECK(needed_screen_classes(phone, true, kClassLandscape) == kClassPortrait);
-		// The tablet NP02J (landscape-natural, both pairs upright in landscape):
-		// landscape only, whether its runtime reports 0 or does not say.
-		const std::vector<ListedCamera> tablet = {{Facing::Rear, 1920, 1440, 0}, {Facing::Front, 1280, 720, 0}};
-		CHECK(needed_screen_classes(tablet, false, kClassPortrait) == kClassLandscape);
+		// The tablet NP02J (portrait-natural, used landscape; its runtime reports
+		// rear 90 with 1920x1440 eyes, front 270 with 1280x960): landscape only.
+		const std::vector<ListedCamera> tablet = {{Facing::Rear, 1920, 1440, 90}, {Facing::Front, 1280, 960, 270}};
+		CHECK(needed_screen_classes(tablet, true, kClassPortrait) == kClassLandscape);
+		// The same tablet on a runtime that does not say: landscape eyes -> landscape.
 		const std::vector<ListedCamera> tablet7 = {{Facing::Rear, 1280, 720, -1}, {Facing::Front, 1280, 720, -1}};
-		CHECK(needed_screen_classes(tablet7, false, kClassPortrait) == kClassLandscape);
-		// A portrait-natural device whose pairs report 90 / 270 (Camera2-style
-		// mounting): landscape as well.
-		const std::vector<ListedCamera> pn = {{Facing::Rear, 1920, 1440, 90}, {Facing::Front, 1280, 720, 270}};
-		CHECK(needed_screen_classes(pn, true, kClassPortrait) == kClassLandscape);
+		CHECK(needed_screen_classes(tablet7, true, kClassPortrait) == kClassLandscape);
+		// A landscape-natural device whose pairs are upright in landscape (reported
+		// 0, or unknown with landscape eyes): landscape as well.
+		const std::vector<ListedCamera> ln = {{Facing::Rear, 1920, 1440, 0}, {Facing::Front, 1280, 720, -1}};
+		CHECK(needed_screen_classes(ln, false, kClassPortrait) == kClassLandscape);
 		// A device whose two pairs disagree: both.
 		const std::vector<ListedCamera> mixed = {{Facing::Rear, 1280, 720, 0}, {Facing::Front, 1280, 720, 90}};
 		CHECK(needed_screen_classes(mixed, false, kClassLandscape) == (kClassLandscape | kClassPortrait));
@@ -71,7 +72,7 @@ main()
 	}
 	std::printf("UI scale: the tablet's is pinned, a dp is one physical size in both orientations\n");
 	{
-		// The tablet (landscape-natural 2560x1600, always landscape): exactly the
+		// The tablet (window 2560x1600, always used landscape): exactly the
 		// tile_w / 1280 it always had, whatever its mode's tile.
 		for (const Extent t : {Extent{2560, 1600}, Extent{1280, 800}, Extent{1280, 1600}, Extent{1920, 1200}}) {
 			CHECK(ui_tile_px_per_dp(t.w, t.h, 2560, 1600) == (float)t.w / 1280.0f);

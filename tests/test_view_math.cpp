@@ -46,7 +46,8 @@ int
 main()
 {
 	std::printf("orientation (Camera2 rule)\n");
-	// A portrait-natural device, rear pair reported 90, held landscape both ways.
+	// The tablet NP02J (portrait-natural, used landscape): rear pair reported 90,
+	// held landscape both ways.
 	CHECK(upright_rotation(90, 1, Facing::Rear, true, 1920, 1440) == 0);
 	CHECK(upright_rotation(90, 3, Facing::Rear, true, 1920, 1440) == 180);
 	CHECK(upright_rotation(90, 0, Facing::Rear, true, 1920, 1440) == 90);
@@ -94,25 +95,58 @@ main()
 	CHECK(screen_class_of(3, true) == ScreenClass::Landscape);
 	CHECK(screen_class_of(0, false) == ScreenClass::Landscape);
 	CHECK(screen_class_of(1, false) == ScreenClass::Portrait);
-	// Tablet NP02J: landscape-natural (wm size reports landscape), both pairs
-	// upright in landscape: frames reported 0, or unknown with landscape eyes
-	// (1920x1440 rear, 1280x720 front) -> landscape, both facings.
+	// The tablet NP02J, exactly as its runtime and its activity report it (saved
+	// tablet logs): portrait-natural (the Kotlin side reads the panel at
+	// rotation 0), used landscape (ROTATION_90 / ROTATION_270, window 2560x1600),
+	// rear pair orientation 90 with 1920x1440 eyes, front pair 270 with
+	// 1280x960 eyes. The class is landscape and the turns are the ones the old
+	// code gave (Camera2 rule: rear S - R, front S + R), confirmed upright on
+	// the panel by eye.
+	{
+		const bool tablet_natural_portrait = true;
+		CHECK(stereo_screen_class(effective_frame_orientation(90, 1920, 1440, Facing::Rear, tablet_natural_portrait),
+		                          tablet_natural_portrait) == ScreenClass::Landscape);
+		CHECK(stereo_screen_class(effective_frame_orientation(270, 1280, 960, Facing::Front, tablet_natural_portrait),
+		                          tablet_natural_portrait) == ScreenClass::Landscape);
+		CHECK(screen_class_of(1, tablet_natural_portrait) == ScreenClass::Landscape);
+		CHECK(screen_class_of(3, tablet_natural_portrait) == ScreenClass::Landscape);
+		// ROTATION_90: rear 90 - 90 = 0, front 270 + 90 = 0.
+		CHECK(upright_rotation(90, 1, Facing::Rear, tablet_natural_portrait, 1920, 1440) == 0);
+		CHECK(upright_rotation(270, 1, Facing::Front, tablet_natural_portrait, 1280, 960) == 0);
+		// ROTATION_270: rear 90 - 270 = 180, front 270 + 270 = 180 (the half turn).
+		CHECK(upright_rotation(90, 3, Facing::Rear, tablet_natural_portrait, 1920, 1440) == 180);
+		CHECK(upright_rotation(270, 3, Facing::Front, tablet_natural_portrait, 1280, 960) == 180);
+		// Stereo in both, as the old code drew it.
+		for (uint32_t r : {1u, 3u}) {
+			ViewParams vp;
+			vp.eye_w = 1920;
+			vp.eye_h = 1440;
+			vp.rotation_cw = upright_rotation(90, r, Facing::Rear, tablet_natural_portrait, 1920, 1440);
+			CHECK(compute_view_mapping(vp).stereo);
+		}
+		// The rule reads only these run-time facts: the same inputs with any eye
+		// size give the same answers (a reported orientation wins).
+		CHECK(upright_rotation(90, 1, Facing::Rear, tablet_natural_portrait, 720, 1280) == 0);
+		CHECK(upright_rotation(270, 3, Facing::Front, tablet_natural_portrait, 960, 1280) == 180);
+	}
+	// A landscape-natural device whose pairs are upright in landscape: frames
+	// reported 0, or unknown with landscape eyes -> landscape, both facings,
+	// upright at ROTATION_0 and a half turn at ROTATION_180.
 	for (Facing f : {Facing::Rear, Facing::Front}) {
 		CHECK(stereo_screen_class(0, false) == ScreenClass::Landscape);
 		CHECK(stereo_screen_class(effective_frame_orientation(-1, 1920, 1440, f, false), false) ==
 		      ScreenClass::Landscape);
 		CHECK(stereo_screen_class(effective_frame_orientation(-1, 1280, 720, f, false), false) ==
 		      ScreenClass::Landscape);
-		// ... and the rotations it always had: upright at ROTATION_0, a half
-		// turn at ROTATION_180 (sensorLandscape either way up).
+		// Upright at ROTATION_0, a half turn at ROTATION_180.
 		CHECK(upright_rotation(0, 0, f, false, 1280, 720) == 0);
 		CHECK(upright_rotation(-1, 0, f, false, 1280, 720) == 0);
 		CHECK(upright_rotation(-1, 2, f, false, 1920, 1440) == 180);
 		CHECK(upright_rotation(0, 2, f, false, 1920, 1440) == 180);
 	}
 	CHECK(stereo_screen_class(180, false) == ScreenClass::Landscape);
-	// A portrait-natural device with Camera2-style mountings (rear 90, front
-	// 270), or landscape eyes of unknown orientation: landscape as well.
+	// A portrait-natural device with landscape eyes of unknown orientation (the
+	// tablet on a runtime that does not say): landscape as well.
 	CHECK(stereo_screen_class(90, true) == ScreenClass::Landscape);
 	CHECK(stereo_screen_class(270, true) == ScreenClass::Landscape);
 	CHECK(stereo_screen_class(effective_frame_orientation(-1, 1280, 720, Facing::Rear, true), true) ==
@@ -348,8 +382,8 @@ main()
 
 	std::printf("a frame's view comes from ITS stream (flip): facing, mirror, turn, size\n");
 	{
-		// A portrait-natural device held landscape (ROTATION_90): the rear pair
-		// reports 90, the front pair 270.
+		// The tablet (portrait-natural) held landscape (ROTATION_90): the rear
+		// pair reports 90, the front pair 270.
 		StreamIdentity rear{true, 7, Facing::Rear, 90};
 		StreamIdentity front{true, 8, Facing::Front, 270};
 		ViewParams a = view_for_stream(rear, 1920, 1440, 1, true, 1.6f, 0.03f);

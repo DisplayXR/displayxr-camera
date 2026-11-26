@@ -65,9 +65,10 @@ struct StreamIdentity
  *
  * Measured (docs/DESIGN.md "Screen topology"): a portrait-natural phone whose
  * runtime delivers 720x1280 eyes with an unknown orientation delivers them
- * upright in portrait, disparity along the frame's x: 0. The landscape-natural
- * tablet delivering 1280x720 / 1920x1440 eyes: 0, as before this rule; a
- * portrait-natural device delivering landscape eyes: a quarter turn, as before.
+ * upright in portrait, disparity along the frame's x: 0. A portrait-natural
+ * device delivering landscape eyes (the tablet, were its runtime not to say):
+ * a quarter turn, as before this rule. (The tablet's runtime reports rear 90 /
+ * front 270, which this function returns as they are.)
  */
 int32_t
 effective_frame_orientation(int32_t reported_deg, uint32_t eye_w, uint32_t eye_h, Facing facing, bool natural_portrait);
