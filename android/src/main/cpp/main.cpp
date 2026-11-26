@@ -64,6 +64,7 @@
 #include "still_capture.h"
 #include "video_recorder.h"
 
+#include "dxrmedia/stills.h"
 #include "dxrmedia/video.h"
 #include "raw_pair_source.h"
 #include "ui_inputs.h"
@@ -148,6 +149,16 @@ std::atomic<bool> g_player_stills{false}, g_player_clips{false};
 std::atomic<bool> g_review_open{false};        //!< the activity's back key goes to Review
 std::atomic<bool> g_review_back{false};
 std::atomic<bool> g_review_pause{false};       //!< the activity paused / stopped: Review's clip stops playing
+// Post to Gallery (stage 4): requests to the activity's GalleryPoster, and its
+// reports back (any thread -> the render thread).
+struct PostReport
+{
+	bool active = false;
+	std::string label, notice;
+};
+std::mutex g_post_mutex;
+std::deque<std::string> g_post_requests;       //!< "post\nuri\nname\nmime" | "cancel", polled by the activity
+std::deque<PostReport> g_post_reports;         //!< from GalleryPoster's thread
 JavaVM *g_vm = nullptr;
 jclass g_activity_class = nullptr;             //!< global ref, cached on the UI thread
 jmethodID g_open_for_read = nullptr, g_delete_uri = nullptr, g_list_captures = nullptr, g_thumbnail_for = nullptr;
@@ -1453,6 +1464,21 @@ struct Run
 			g_review.back(); // the system back key
 		}
 		g_review.set_player_available(g_player_stills.load(), g_player_clips.load());
+		{
+			// The poster's reports, whether Review is open or not (a post outlives the screen).
+			std::deque<PostReport> rs;
+			{
+				std::lock_guard<std::mutex> lk(g_post_mutex);
+				rs.swap(g_post_reports);
+			}
+			for (const PostReport &r : rs) {
+				if (r.active) {
+					g_review.post_progress(r.label);
+				} else {
+					g_review.post_finished(r.notice, now);
+				}
+			}
+		}
 		if (g_review.is_open()) {
 			const WallTime wt = wall_time_now();
 			state.screen = camui::Screen::Review;
@@ -2244,6 +2270,14 @@ struct Run
 		pf.open_player = [](const std::string &uri, const std::string &mime) {
 			std::lock_guard<std::mutex> lk(g_player_mutex);
 			g_player_requests.push_back(uri + "\n" + mime);
+		};
+		pf.post_to_gallery = [](const std::string &uri, const std::string &name, const std::string &mime) {
+			std::lock_guard<std::mutex> lk(g_post_mutex);
+			g_post_requests.push_back("post\n" + uri + "\n" + name + "\n" + mime);
+		};
+		pf.cancel_post = [] {
+			std::lock_guard<std::mutex> lk(g_post_mutex);
+			g_post_requests.push_back("cancel");
 		};
 		pf.set_thumbnail = [this](const std::vector<uint8_t> *px, uint32_t w, uint32_t h) {
 			if (px != nullptr) {
@@ -3124,4 +3158,99 @@ Java_com_displayxr_camera_MainActivity_nativeSetPlayerAvailable(JNIEnv *, jobjec
 {
 	g_player_stills = stills == JNI_TRUE;
 	g_player_clips = clips == JNI_TRUE;
+}
+
+// ---- Post to Gallery (stage 4, gallery/GalleryPoster.kt) ----
+
+//! Polled: "post\nuri\nname\nmime" or "cancel" for the poster, or null.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_displayxr_camera_MainActivity_nativeTakePostRequest(JNIEnv *env, jobject)
+{
+	std::lock_guard<std::mutex> lk(g_post_mutex);
+	if (g_post_requests.empty()) {
+		return nullptr;
+	}
+	const std::string r = g_post_requests.front();
+	g_post_requests.pop_front();
+	return env->NewStringUTF(r.c_str());
+}
+
+//! The poster's progress (@p active: the busy button's @p label) or its end (@p notice).
+extern "C" JNIEXPORT void JNICALL
+Java_com_displayxr_camera_MainActivity_nativeOnPostState(JNIEnv *env, jclass, jboolean active, jstring label,
+                                                        jstring notice)
+{
+	auto str = [env](jstring s) {
+		std::string o;
+		if (s != nullptr) {
+			const char *c = env->GetStringUTFChars(s, nullptr);
+			o = c != nullptr ? c : "";
+			env->ReleaseStringUTFChars(s, c);
+		}
+		return o;
+	};
+	PostReport r;
+	r.active = active == JNI_TRUE;
+	r.label = str(label);
+	r.notice = str(notice);
+	std::lock_guard<std::mutex> lk(g_post_mutex);
+	g_post_reports.push_back(std::move(r));
+}
+
+/*!
+ * The shareable copy of a still (FORMAT.md 1.6): the gallery item open at
+ * @p src_fd (read only, not closed here) written to @p dst without
+ * dxr:Calibration. "" on success, else why. The gallery file is never modified.
+ */
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_displayxr_camera_MainActivity_nativeStripForUpload(JNIEnv *env, jclass, jint src_fd, jstring dst)
+{
+	const char *c = env->GetStringUTFChars(dst, nullptr);
+	const std::string path = c != nullptr ? c : "";
+	env->ReleaseStringUTFChars(dst, c);
+	auto err = [env](const std::string &m) {
+		LOGW("gallery post: strip: %s", m.c_str());
+		return env->NewStringUTF(m.c_str());
+	};
+	struct stat st{};
+	if (fstat(src_fd, &st) != 0 || st.st_size <= 0) {
+		return err("cannot stat the capture");
+	}
+	if (st.st_size > 64ll * 1024 * 1024) {
+		return err("the capture is too large to post");
+	}
+	std::vector<uint8_t> in((size_t)st.st_size);
+	size_t got = 0;
+	while (got < in.size()) {
+		const ssize_t k = pread(src_fd, in.data() + got, in.size() - got, (off_t)got);
+		if (k <= 0) {
+			return err("cannot read the capture");
+		}
+		got += (size_t)k;
+	}
+	std::vector<uint8_t> out;
+	std::string why;
+	dxrmedia::StripReport rep;
+	const int64_t t0 = mono_ns();
+	if (!dxrmedia::strip_calibration(dxrmedia::Bytes(in), out, &why, &rep)) {
+		return err(why);
+	}
+	const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		return err("cannot write the copy");
+	}
+	size_t put = 0;
+	while (put < out.size()) {
+		const ssize_t k = write(fd, out.data() + put, out.size() - put);
+		if (k <= 0) {
+			close(fd);
+			unlink(path.c_str());
+			return err("cannot write the copy");
+		}
+		put += (size_t)k;
+	}
+	close(fd);
+	LOGW("gallery post: shareable copy %.2f MB in %.0f ms (%s)", out.size() / 1048576.0, (mono_ns() - t0) / 1e6,
+	     rep.removedCalibration ? "dxr:Calibration removed" : "no dxr:Calibration to remove");
+	return env->NewStringUTF("");
 }

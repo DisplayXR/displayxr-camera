@@ -106,6 +106,7 @@ android {
     // prefab: libopenxr_loader.so + headers from the Khronos loader AAR.
     buildFeatures {
         prefab true
+        buildConfig true
     }
 
     defaultConfig {
@@ -114,6 +115,10 @@ android {
         targetSdkVersion project.sharedTargetSdk
         versionCode getVersionCode()
         versionName getVersionString()
+        // Post to Gallery (docs/DESIGN.md "Gallery post"): the gallery's origin is a build setting.
+        // -PdxrcamGalleryOrigin=https://... overrides it at build time; a debug build can
+        // also be pointed elsewhere at run time (adb shell setprop debug.dxrcam.gallery_origin ...).
+        buildConfigField 'String', 'GALLERY_ORIGIN', "\"${project.findProperty('dxrcamGalleryOrigin') ?: 'https://displayxr-gallery.vercel.app'}\""
 
         externalNativeBuild {
             cmake {
@@ -171,6 +176,12 @@ android {
     kotlinOptions {
         jvmTarget = JavaVersion.VERSION_17
     }
+    testOptions {
+        unitTests.all {
+            // GalleryClientE2ETest starts tools/mock_gallery_server.py from the repo root.
+            systemProperty 'dxrcam.repoRoot', rootDir.absolutePath
+        }
+    }
     packagingOptions {
         jniLibs {
             useLegacyPackaging true
@@ -215,4 +226,6 @@ dependencies {
     implementation "org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion"
     // Khronos OpenXR loader, same revision as third_party/displayxr-openxr (1.1.63).
     implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.63'
+    // Host (JVM) tests of the gallery client: test classpath only, nothing in the APK.
+    testImplementation 'junit:junit:4.13.2'
 }

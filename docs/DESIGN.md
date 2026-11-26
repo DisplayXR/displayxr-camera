@@ -100,8 +100,52 @@ capture keeps working.
 ## Hand-off
 
 - Player: `ACTION_VIEW` with the capture's content URI; Back returns here.
-- Gallery: `ACTION_SEND` to the DisplayXR Browser, which opens the gallery
-  upload page with the file.
+- Gallery: see "Gallery post" below (supersedes the `ACTION_SEND` plan: the
+  app uploads a draft itself and the browser only claims it).
+
+## Gallery post
+
+Review's "Post to Gallery" (stills only in v1; a clip says "Video posting is
+coming"). Contract agreed with the gallery's owner (displayxr-gallery-pvt#147,
+draft); the camera side is `android/.../gallery/` (`GalleryProtocol` pure,
+`GalleryClient` HTTP, `GalleryPoster` on the device), host-tested against
+`tools/mock_gallery_server.py`.
+
+1. The shareable copy: the published still without `dxr:Calibration`
+   (FORMAT.md 1.6), in the app's cache, deleted after the post.
+2. `POST {origin}/api/camera-drafts` (`X-DXR-Client: displayxr-camera/<semver>
+   (android)`), body `{kind, contentType, bytes, sha256, fileName}` -> 201
+   `{draftId, uploadUrl, uploadToken, claimUrl, expiresAt}`.
+3. `PUT uploadUrl` with the bytes, `Content-Type: image/jpeg`, `x-upsert: false`.
+   Supabase signed upload: the token is the `token` query of the signed URL
+   (storage-js `createSignedUploadUrl` returns it in `signedUrl`;
+   `uploadToSignedUrl` PUTs raw bytes to `/object/upload/sign/<bucket>/<path>?token=`
+   with `x-upsert`, `content-type`, `cache-control`). If a URL comes without it, the
+   client adds `?token=uploadToken`; `UploadAuth.URL_TOKEN_AND_BEARER` also sends
+   `Authorization: Bearer` should a gateway want it.
+4. `POST .../<draftId>/complete` -> 200 `{status: "ready"}`. Idempotent: asked once
+   more when its answer is lost; 409 `not_uploaded` -> PUT once more, then complete;
+   422 `not_ours` / `invalid` (`reason`) -> a plain notice. Photos with dxr
+   metadata are exempt from the gallery's 1.8 side-by-side aspect rule (floor 1.0),
+   so portrait phone stills post; the app never gates on aspect, and a 422 that
+   still names the shape reads "This photo's shape can't be posted yet".
+5. Open `claimUrl` (`{origin}/upload?draft=<id>#claim=<token>`) in the DisplayXR
+   Browser when installed, else the default browser. The Android DisplayXR Browser's
+   package is the unbranded Chromium `org.chromium.chrome`, so it is recognised by
+   the manifest meta-data its build stamps (`com.displayxr.BROWSER_VERSION`), among
+   the apps that open https links. Not in front when the post ends: it opens on the
+   next resume. The claim URL and tokens are never logged.
+
+Origin: a build setting (`BuildConfig.GALLERY_ORIGIN`, default
+`https://displayxr-gallery.vercel.app`, `-PdxrcamGalleryOrigin=`); a debug build
+also reads `debug.dxrcam.gallery_origin` (e.g. `http://localhost:3000` through
+`adb reverse`, `tools/device_post_check.sh`). HTTPS only; cleartext to localhost in
+debug builds only (network security config). Limits: still 40 MB, clip 150 MB
+(decimal). Errors -> one-line notices: no network, too large, rate limited (with
+the Retry-After wait), gallery unavailable (503 / 5xx), not accepted. The post runs
+on its own thread for the process: it outlives Review, a tap on the busy button
+("Uploading… 42 %") cancels it, and it dies with the process (the stale copy is
+swept at the next start; the gallery deletes unclaimed drafts after 24 h).
 
 ## Stages
 
