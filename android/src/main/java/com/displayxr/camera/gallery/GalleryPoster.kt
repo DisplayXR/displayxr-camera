@@ -210,8 +210,10 @@ object GalleryPoster {
         val dxr = displayXrBrowser(ctx.packageManager, Intent(intent).setData(Uri.parse(GalleryProtocol.redact(url))))
         if (dxr != null) intent.setPackage(dxr)
         try {
+            // Which app takes it (for the log: the default browser, or the chooser's "android").
+            val who = dxr ?: try { intent.resolveActivity(ctx.packageManager)?.packageName } catch (_: Throwable) { null }
             ctx.startActivity(intent)
-            Log.w(TAG, "gallery post: claim page opened in ${dxr ?: "the default browser"}")
+            Log.w(TAG, "gallery post: claim page opened in ${if (dxr != null) "the DisplayXR Browser" else "the default browser"} (package ${who ?: "?"})")
         } catch (t: Throwable) {
             if (dxr != null) {
                 try {

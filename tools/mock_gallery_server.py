@@ -13,8 +13,9 @@ Python stdlib only. Implements:
   GET  /upload?draft=<id>                 a tiny claim page (the browser lands here)
 Test controls (not part of the contract):
   GET  /__state                           the drafts, as JSON
-  POST /__mock {"mode": "..."}            normal | rate_limited | disabled | slow_upload (body read 64 KB at a
-                                          time with a pause) | portrait_refused (complete: 422 invalid
+  POST /__mock {"mode": "..."}            normal | rate_limited | disabled | slow_upload (the signed PUT's body
+                                          trickles in over SLOW_UPLOAD_S, 20 s by default, whatever its size:
+                                          time for a cancel to land) | portrait_refused (complete: 422 invalid
                                           unsupported_aspect: exercises the client's notice only; dxr photos are exempt from the
                                           gallery's aspect rule, floor SBS >= 1.0) |
                                           drop_first_upload (the first PUT is answered 200 but not stored, so
@@ -49,6 +50,8 @@ STILL_MAX = 40 * 1024 * 1024   # 41,943,040 (binary, as the gallery)
 CLIP_MAX = 100 * 1024 * 1024    # 104,857,600; clips get 415 while video upload is off
 CLIENT_RE = re.compile(r"^displayxr-camera/[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]*)? \(android\)$")
 DXR_NS = b"http://ns.displayxr.org/stereo/1.0/"
+
+SLOW_UPLOAD_S = 20.0  # slow_upload: how long the PUT body takes to arrive, at least
 
 LOCK = threading.Lock()
 DRAFTS = {}
@@ -95,18 +98,22 @@ class Handler(BaseHTTPRequestHandler):
     def origin(self):
         return "http://" + (self.headers.get("Host") or "%s:%d" % self.server.server_address[:2])
 
-    def read_body(self, limit):
+    def read_body(self, limit, slow=False):
         n = int(self.headers.get("Content-Length") or 0)
         if n > limit:
             return None
+        # slow (the PUT in slow_upload mode): 100 pieces, paced so the whole body takes
+        # SLOW_UPLOAD_S. A client that cancels drops the connection: the read ends short.
+        piece = max(1, n // 100) if slow else 65536
+        pause = SLOW_UPLOAD_S / 100.0 if slow else 0.0
         out = bytearray()
         while len(out) < n:
-            chunk = self.rfile.read(min(65536, n - len(out)))
+            chunk = self.rfile.read(min(piece, n - len(out)))
             if not chunk:
                 break
             out += chunk
-            if MODE["mode"] == "slow_upload":
-                time.sleep(0.05)
+            if pause:
+                time.sleep(pause)
         return bytes(out)
 
     def client_ok(self):
@@ -227,7 +234,16 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if n != d["bytes"]:
             return self.error(400, "bad_request", "length %d, the draft said %d" % (n, d["bytes"]))
-        data = self.read_body(STILL_MAX + 1)
+        if MODE["mode"] == "slow_upload":
+            self.log_message("slow_upload: receiving %d B over %.0f s", n, SLOW_UPLOAD_S)
+        try:
+            data = self.read_body(STILL_MAX + 1, slow=MODE["mode"] == "slow_upload")
+        except (ConnectionError, OSError):
+            self.log_message("PUT %s: the client dropped the connection (cancelled)", draft)
+            return
+        if data is not None and len(data) < n:
+            self.log_message("PUT %s: %d of %d B before the client went away (cancelled)", draft, len(data), n)
+            return
         if data is None or len(data) != n:
             return self.error(400, "bad_request", "short body")
         if MODE["mode"] == "drop_first_upload" and not d.get("dropped"):
@@ -280,7 +296,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=3000)
+    ap.add_argument("--slow-upload-s", type=float, default=SLOW_UPLOAD_S, help="slow_upload: PUT body duration")
     a = ap.parse_args()
+    globals()["SLOW_UPLOAD_S"] = a.slow_upload_s
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     print("mock gallery listening on http://%s:%d" % (a.host, srv.server_address[1]), flush=True)
     try:

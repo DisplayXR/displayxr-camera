@@ -200,6 +200,31 @@ class GalleryClientE2ETest {
         assertEquals(401, bare.responseCode)
     }
 
+    @Test fun cancelsWhileTheServerIsStillReceiving() {
+        // The device case: a small still is all in the socket buffers at once (100 %), and the
+        // server is still taking it in; a cancel then drops the connection while the client
+        // waits for the answer. It must come back CANCELLED, promptly, not posted.
+        mode("slow_upload")
+        val cancel = GalleryClient.Cancel()
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        val c = GalleryClient(origin, GalleryProtocol.clientHeader("v0.0.0-1-gabc"), allowLoopbackHttp = true, log = { logs += it })
+        val t = Thread {
+            while (logs.none { it.startsWith("gallery post: uploading") }) Thread.sleep(20)
+            Thread.sleep(1500) // well inside the mock's 20 s trickle
+            cancel.cancel()
+        }.apply { start() }
+        val t0 = System.nanoTime()
+        val out = c.post(still(size = 300_000), Kind.STILL, "cancelled.jpg", cancel) { _, _ -> }
+        val s = (System.nanoTime() - t0) / 1e9
+        t.join()
+        assertEquals(Why.CANCELLED, (out as Outcome.Failed).failure.why)
+        assertTrue("cancelled promptly ($s s)", s < 10)
+        // The server never got the whole body: that draft was not uploaded, let alone completed.
+        val mine = state().values.map { it as Map<*, *> }.filter { it["fileName"] == "cancelled.jpg" }
+        assertEquals(1, mine.size)
+        assertEquals("created", mine[0]["status"])
+    }
+
     @Test fun noServerIsNoNetwork() {
         val dead = GalleryClient("http://127.0.0.1:1", GalleryProtocol.clientHeader("v1.0.0"), allowLoopbackHttp = true)
         val out = dead.post(still(), Kind.STILL, "a.jpg", GalleryClient.Cancel()) { _, _ -> }

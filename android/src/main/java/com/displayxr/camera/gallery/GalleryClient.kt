@@ -79,6 +79,7 @@ class GalleryClient(
         val up = GalleryProtocol.upload(draft, kind, uploadAuth)
         for (attempt in 0..1) {
             progress(Phase.UPLOADING, 0)
+            log("gallery post: uploading $bytes B") // tools/device_post_check.sh waits for this before it cancels
             val put = request("PUT", up.url, cancel, Step.UPLOAD, up.headers, null, file) { sent ->
                 progress(Phase.UPLOADING, GalleryProtocol.percent(sent, bytes))
             }
