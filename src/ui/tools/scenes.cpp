@@ -209,12 +209,11 @@ std::vector<Scene> scenes()
 		v.push_back({"ReviewLongStrings", "", "Review", s});
 	}
 	// ── Review as the app's first stage draws it (no blur slider: no depth map
-	// yet; "Post to Gallery" coming soon), and its states ──
+	// yet), and its states ──
 	auto app_review = [] {
 		State s;
 		s.screen = Screen::Review;
 		s.review.has_depth_map = false;
-		s.review.post_available = false;
 		s.review.has_prev = true;
 		s.review.has_next = true;
 		s.review.hint_visible = false;
@@ -242,7 +241,7 @@ std::vector<Scene> scenes()
 		State s = app_review();
 		s.review.has_prev = false;
 		s.review.can_open_in_player = false;
-		s.review.notice = "Posting to the DisplayXR Gallery is coming soon.";
+		s.review.notice = "The gallery is busy. Try again in 2 min.";
 		s.review.depth_plane_has_distance = false;
 		s.review.depth_plane = 0.7f;
 		v.push_back({"ReviewNotice", "", "Review", s});
@@ -253,6 +252,13 @@ std::vector<Scene> scenes()
 		s.review.loading = true;
 		s.review.info.clear();
 		v.push_back({"ReviewLoading", "", "Review", s});
+	}
+	{
+		// A post running: the primary button shows its progress and cancels it.
+		State s = app_review();
+		s.review.post_busy = true;
+		s.review.post_label = "Uploading\xE2\x80\xA6 42 %";
+		v.push_back({"ReviewPosting", "", "Review", s});
 	}
 	{
 		State s = app_review();

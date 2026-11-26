@@ -192,6 +192,16 @@ ReviewHost::run(const ReviewCommands &c, double now)
 			cv_.notify_all();
 		}
 	}
+	if (c.post) {
+		if (platform_.post_to_gallery) {
+			platform_.post_to_gallery(c.post_uri, c.post_name, c.post_mime);
+		} else {
+			model_.post_finished("Posting is not available in this build.", now);
+		}
+	}
+	if (c.cancel_post && platform_.cancel_post) {
+		platform_.cancel_post();
+	}
 	if (c.open_player && platform_.open_player) {
 		platform_.open_player(c.player_uri, c.player_mime);
 	}

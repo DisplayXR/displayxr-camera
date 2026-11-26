@@ -282,8 +282,14 @@ ReviewModel::index_of(const std::vector<CaptureEntry> &list, uint64_t id) const
 void
 ReviewModel::notice(const std::string &text, double now)
 {
+	notice_for(text, now, kNoticeSeconds);
+}
+
+void
+ReviewModel::notice_for(const std::string &text, double now, double seconds)
+{
 	notice_ = text;
-	notice_until_ = now + kNoticeSeconds;
+	notice_until_ = now + seconds;
 }
 
 ReviewCommands
@@ -312,6 +318,10 @@ ReviewModel::open(const std::vector<CaptureEntry> &list, double now)
 	show_2d_ = false;
 	confirm_delete_ = false;
 	notice_.clear();
+	if (!post_pending_notice_.empty()) {
+		notice_for(post_pending_notice_, now, kPostNoticeSeconds);
+		post_pending_notice_.clear();
+	}
 	hint_now_ = !hint_shown_;
 	hint_shown_ = true;
 	current_ = 0;
@@ -327,6 +337,29 @@ ReviewModel::open(const std::vector<CaptureEntry> &list, double now)
 	c = show(list.front().id);
 	c.log.push_back("review: open on " + list.front().name);
 	return c;
+}
+
+void
+ReviewModel::post_progress(const std::string &label)
+{
+	if (posting_id_ != 0 && !label.empty()) {
+		post_label_ = label;
+	}
+}
+
+void
+ReviewModel::post_finished(const std::string &text, double now)
+{
+	posting_id_ = 0;
+	post_label_.clear();
+	if (text.empty()) {
+		return;
+	}
+	if (open_) {
+		notice_for(text, now, kPostNoticeSeconds);
+	} else {
+		post_pending_notice_ = text;
+	}
 }
 
 ReviewCommands
@@ -555,8 +588,28 @@ ReviewModel::on_intents(const std::vector<camui::Intent> &intents, const std::ve
 			}
 			break;
 		case K::PostToGallery:
-			notice(kComingSoon, now);
-			c.log.push_back("review: post to gallery (coming soon)");
+			if (!have) {
+				break;
+			}
+			if (posting_id_ != 0 && posting_id_ == cur.id) {
+				c.cancel_post = true;
+				c.log.push_back("review: post to gallery: cancel " + cur.name);
+			} else if (posting_id_ != 0) {
+				notice(kPostBusy, now);
+			} else if (cur.video) {
+				notice(kVideoComing, now); // v1 posts stills only (the gallery's video upload is off)
+				c.log.push_back("review: post to gallery: a clip (video posting is coming)");
+			} else if (cur.where != CaptureWhere::Published || cur.uri.empty()) {
+				notice(kNotPublished, now);
+			} else {
+				c.post = true;
+				c.post_uri = cur.uri;
+				c.post_name = cur.name;
+				c.post_mime = cur.mime();
+				posting_id_ = cur.id;
+				post_label_ = kPostStarting;
+				c.log.push_back("review: post to gallery " + cur.name);
+			}
 			break;
 		case K::SetReviewDepthPlane: {
 			if (!ready) {
@@ -643,7 +696,11 @@ ReviewModel::ui_state(const std::vector<CaptureEntry> &list, int64_t now_ms, int
 	r.playing = playing_;
 	r.hint_visible = hint_now_ && ready;
 	r.can_open_in_player = i >= 0 && (cur.video ? player_clips_ : player_stills_);
-	r.post_available = false; // the gallery hand-off is not decided yet: "coming soon"
+	r.post_available = !(i >= 0 && cur.video); // clips: dimmed, a tap says video posting is coming
+	if (posting_id_ != 0 && i >= 0 && cur.id == posting_id_) {
+		r.post_busy = true;
+		r.post_label = post_label_;
+	}
 	r.has_prev = i > 0;
 	r.has_next = i >= 0 && i + 1 < (int)list.size();
 	r.confirm_delete = confirm_delete_;

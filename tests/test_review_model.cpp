@@ -172,15 +172,71 @@ test_player_and_gallery()
 	m.step(1, list);
 	k = m.on_intents({in(IntentKind::OpenInPlayer)}, list, 6);
 	CHECK(!k.open_player && m.ui_state(list, 0, 0).notice == ReviewModel::kNotPublished);
-	// Post to Gallery: coming soon (the button is drawn, dimmed), never an upload.
+	// Post to Gallery on a clip: v1 posts stills only (dimmed; a tap says so), never an upload.
 	ui = m.ui_state(list, 0, 0);
-	CHECK(!ui.post_available);
+	CHECK(!ui.post_available && !ui.post_busy);
 	k = m.on_intents({in(IntentKind::PostToGallery)}, list, 7);
-	CHECK(m.ui_state(list, 0, 0).notice == ReviewModel::kComingSoon);
+	CHECK(!k.post && !k.cancel_post && !m.posting());
+	CHECK(m.ui_state(list, 0, 0).notice == ReviewModel::kVideoComing);
 	m.tick(list, 7 + ReviewModel::kNoticeSeconds + 0.1);
 	CHECK(m.ui_state(list, 0, 0).notice.empty());
 	// No blur slider in this stage.
 	CHECK(!m.ui_state(list, 0, 0).has_depth_map);
+}
+
+static void
+test_post_to_gallery()
+{
+	uint64_t a, b, c;
+	CaptureList l;
+	three(l, &a, &b, &c);
+	auto list = l.newest_first();
+	ReviewModel m;
+	m.open(list, 0);
+	m.loaded(c, true, still_media(), "");
+	// A published still: the command carries its URI; the button shows progress.
+	auto ui = m.ui_state(list, 0, 0);
+	CHECK(ui.post_available && !ui.post_busy && ui.post_label.empty());
+	ReviewCommands k = m.on_intents({in(IntentKind::PostToGallery)}, list, 1);
+	CHECK(k.post && k.post_uri == "content://media/c" && k.post_mime == "image/jpeg" && k.post_name == "c.jpg");
+	CHECK(m.posting());
+	ui = m.ui_state(list, 0, 0);
+	CHECK(ui.post_busy && ui.post_label == ReviewModel::kPostStarting);
+	m.post_progress("Uploading\xE2\x80\xA6 42 %");
+	CHECK(m.ui_state(list, 0, 0).post_label == "Uploading\xE2\x80\xA6 42 %");
+	// Another capture while it runs: its own button is idle, a tap says one at a time.
+	m.step(1, list); // b (clip)
+	m.step(1, list); // a (still, not published)
+	ui = m.ui_state(list, 0, 0);
+	CHECK(!ui.post_busy && ui.post_label.empty());
+	k = m.on_intents({in(IntentKind::PostToGallery)}, list, 2);
+	CHECK(!k.post && m.ui_state(list, 0, 0).notice == ReviewModel::kPostBusy);
+	// Back on the posted one: a tap cancels.
+	m.step(-1, list);
+	m.step(-1, list);
+	k = m.on_intents({in(IntentKind::PostToGallery)}, list, 3);
+	CHECK(k.cancel_post && !k.post);
+	m.post_finished("Post cancelled.", 3.5);
+	ui = m.ui_state(list, 0, 0);
+	CHECK(!m.posting() && !ui.post_busy && ui.notice == "Post cancelled.");
+	// The outcome stays a little longer than an ordinary notice.
+	m.tick(list, 3.5 + ReviewModel::kNoticeSeconds + 0.1);
+	CHECK(!m.ui_state(list, 0, 0).notice.empty());
+	m.tick(list, 3.5 + ReviewModel::kPostNoticeSeconds + 0.1);
+	CHECK(m.ui_state(list, 0, 0).notice.empty());
+	// A post ending while the screen is closed: its notice shows at the next open.
+	k = m.on_intents({in(IntentKind::PostToGallery)}, list, 10);
+	CHECK(k.post);
+	m.close();
+	m.post_finished("No network. Connect and try again.", 11);
+	CHECK(!m.posting());
+	m.open(list, 20);
+	CHECK(m.ui_state(list, 0, 0).notice == "No network. Connect and try again.");
+	// An unpublished still: not yet.
+	m.step(1, list);
+	m.step(1, list);
+	k = m.on_intents({in(IntentKind::PostToGallery)}, list, 21);
+	CHECK(!k.post && m.ui_state(list, 0, 0).notice == ReviewModel::kNotPublished);
 }
 
 static void
@@ -482,6 +538,7 @@ main()
 	test_waiting_for_the_capture();
 	test_delete_flow();
 	test_player_and_gallery();
+	test_post_to_gallery();
 	test_depth_plane();
 	test_convergence_sign();
 	test_clip_timeline();

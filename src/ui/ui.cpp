@@ -1627,7 +1627,11 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 	float bd = border(1.5f);
 	const bool player = rv.can_open_in_player;  // hidden when nothing would open it
 	float player_w = player ? bd * 2 + 18 + 20 + 8 + text.measure(str::kOpenInPlayer, ts::action) + 18 : 0;
-	float gallery_w = 20 + 20 + 8 + text.measure(str::kPostToGallery, ts::primary) + 20;
+	// The mock-up's size; while a post runs, wide enough for its progress label.
+	float gallery_w = 20 + 20 + 8 +
+	                  std::max(text.measure(str::kPostToGallery, ts::primary),
+	                           rv.post_busy ? text.measure(rv.post_label, ts::primary) : 0.0f) +
+	                  20;
 	float actions_w = (player ? player_w + 10 : 0) + gallery_w;
 	bool first_col = rv.is_video || rv.has_depth_map;
 	int ncol = first_col ? 2 : 1;
@@ -1728,10 +1732,12 @@ void Ui::Impl::paint_review(Painter &p, const State &st, double t)
 		pr = press_anim(kCtlPostToGallery).value(t);
 		p.rrect(g, 14, tok::ink);
 		if (pr > 0) p.rrect(g, 14, rgb(0x0B0C0F, 0.12f * pr));
-		std::string gl = fit(str::kPostToGallery, ts::primary, gw - 40 - 28);
+		// While a post runs the same button reads its progress and cancels it.
+		const std::string glabel = rv.post_label.empty() ? std::string(str::kPostToGallery) : rv.post_label;
+		std::string gl = fit(glabel, ts::primary, gw - 40 - 28);
 		float gcw = 28 + text.measure(gl, ts::primary);
 		float gx0 = g.x + (two_rows ? (gw - gcw) * 0.5f : 20);
-		p.icon(Icon::Upload, gx0, acy - 10, 20, tok::ground);
+		p.icon(rv.post_busy ? Icon::Close : Icon::Upload, gx0, acy - 10, 20, tok::ground);
 		p.owner = kCtlPostToGallery;
 		p.text(gx0 + 28, acy - lh(15) * 0.5f, gl, ts::primary);
 		p.owner = 0;
