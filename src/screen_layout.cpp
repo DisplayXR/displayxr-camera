@@ -67,6 +67,21 @@ tile_extent(const ModeGrid &m, uint32_t big, uint32_t small, ScreenClass cls, Ex
 	return t;
 }
 
+float
+ui_tile_px_per_dp(uint32_t tile_w, uint32_t tile_h, uint32_t surface_w, uint32_t surface_h)
+{
+	if (surface_w == 0 || surface_h == 0) {
+		// No window size yet: the tile stands for the surface.
+		surface_w = tile_w;
+		surface_h = tile_h;
+	}
+	if (surface_w == 0) {
+		return 1.0f;
+	}
+	const float long_side = (float)std::max(surface_w, surface_h);
+	return long_side / 1280.0f * (float)tile_w / (float)surface_w;
+}
+
 bool
 runtime_stereo_matches_screen(uint32_t mode_views, uint32_t located, float eye_dx, float eye_dy)
 {

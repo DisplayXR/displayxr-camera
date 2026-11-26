@@ -17,12 +17,16 @@ main()
 		// The phone: one front pair, 720x1280 eyes, orientation unknown -> portrait.
 		const std::vector<ListedCamera> phone = {{Facing::Front, 720, 1280, -1}};
 		CHECK(needed_screen_classes(phone, true, kClassLandscape) == kClassPortrait);
-		// The tablet (portrait-natural, rear 90 + front 270): landscape only.
-		const std::vector<ListedCamera> tablet = {{Facing::Rear, 1920, 1440, 90}, {Facing::Front, 1280, 720, 270}};
-		CHECK(needed_screen_classes(tablet, true, kClassPortrait) == kClassLandscape);
-		// The same tablet on a runtime that does not say: 1280x720 eyes -> landscape.
+		// The tablet NP02J (landscape-natural, both pairs upright in landscape):
+		// landscape only, whether its runtime reports 0 or does not say.
+		const std::vector<ListedCamera> tablet = {{Facing::Rear, 1920, 1440, 0}, {Facing::Front, 1280, 720, 0}};
+		CHECK(needed_screen_classes(tablet, false, kClassPortrait) == kClassLandscape);
 		const std::vector<ListedCamera> tablet7 = {{Facing::Rear, 1280, 720, -1}, {Facing::Front, 1280, 720, -1}};
-		CHECK(needed_screen_classes(tablet7, true, kClassPortrait) == kClassLandscape);
+		CHECK(needed_screen_classes(tablet7, false, kClassPortrait) == kClassLandscape);
+		// A portrait-natural device whose pairs report 90 / 270 (Camera2-style
+		// mounting): landscape as well.
+		const std::vector<ListedCamera> pn = {{Facing::Rear, 1920, 1440, 90}, {Facing::Front, 1280, 720, 270}};
+		CHECK(needed_screen_classes(pn, true, kClassPortrait) == kClassLandscape);
 		// A device whose two pairs disagree: both.
 		const std::vector<ListedCamera> mixed = {{Facing::Rear, 1280, 720, 0}, {Facing::Front, 1280, 720, 90}};
 		CHECK(needed_screen_classes(mixed, false, kClassLandscape) == (kClassLandscape | kClassPortrait));
@@ -65,6 +69,33 @@ main()
 		const Extent tz = tile_extent(phone_modes[1], 0, 0, ScreenClass::Portrait, Extent{3000, 1000});
 		CHECK(tz.w == 1500 && tz.h == 1000);
 	}
+	std::printf("UI scale: the tablet's is pinned, a dp is one physical size in both orientations\n");
+	{
+		// The tablet (landscape-natural 2560x1600, always landscape): exactly the
+		// tile_w / 1280 it always had, whatever its mode's tile.
+		for (const Extent t : {Extent{2560, 1600}, Extent{1280, 800}, Extent{1280, 1600}, Extent{1920, 1200}}) {
+			CHECK(ui_tile_px_per_dp(t.w, t.h, 2560, 1600) == (float)t.w / 1280.0f);
+		}
+		CHECK(ui_tile_px_per_dp(1280, 800, 0, 0) == 1.0f); // no window size yet: as before
+		// The phone, 3D mode at 0.75: landscape tile 1800x810 on 2400x1080, portrait
+		// tile 810x1800 on 1080x2400. Window pixels per dp, both axes, both ways:
+		// 2400 / 1280 = 1.875.
+		const float dl = ui_tile_px_per_dp(1800, 810, 2400, 1080);
+		const float dp = ui_tile_px_per_dp(810, 1800, 1080, 2400);
+		CHECK_NEAR(dl, 1800.0 / 1280.0, 1e-6);
+		CHECK_NEAR(dp, dl, 1e-6); // same tile px per dp (the tile scale is the same both ways)
+		CHECK_NEAR(dl * 2400.0 / 1800.0, 1.875, 1e-6); // window px per dp, x
+		CHECK_NEAR(dp * 1080.0 / 810.0, 1.875, 1e-6);
+		CHECK_NEAR(dp * 2400.0 / 1800.0, 1.875, 1e-6); // and y
+		// The old scale in portrait (810 / 1280 = 0.63) was 0.45 of this.
+		CHECK(810.0f / 1280.0f < 0.5f * dp);
+		// The 2D mode's full-panel tile: the same physical size again.
+		CHECK_NEAR(ui_tile_px_per_dp(1080, 2400, 1080, 2400) * 1080.0 / 1080.0, 1.875, 1e-6);
+		// Portrait at that scale: 576 x 1280 dp, the 132 dp rail and 84 dp shutter fit.
+		CHECK_NEAR(810.0 / dp, 576.0, 0.5);
+		CHECK_NEAR(1800.0 / dp, 1280.0, 0.5);
+	}
+
 	std::printf("the runtime's stereo matches the screen as held\n");
 	{
 		// The phone held portrait (logged): 3D mode, eyes 65 mm apart along x.

@@ -8,6 +8,7 @@
 #include "camui_overlay.h"
 
 #include "log.h"
+#include "screen_layout.h"
 
 #include <cstring>
 
@@ -109,8 +110,9 @@ CamuiOverlay::set_layout(uint32_t tile_w, uint32_t tile_h, uint32_t surface_w, u
 	tile_h_ = tile_h;
 	surface_w_ = surface_w;
 	surface_h_ = surface_h;
-	// 1280 dp across the surface (camui's reference), drawn at the tile's pixels.
-	const float density = (float)tile_w / 1280.0f;
+	// 1280 dp along the surface's long side (camui's reference), drawn at the
+	// tile's pixels: the same physical dp in portrait and landscape.
+	const float density = ui_tile_px_per_dp(tile_w, tile_h, surface_w, surface_h);
 	ui_.set_viewport((int)tile_w, (int)tile_h, density);
 	LOGW("camui: layout %ux%u px (surface %ux%u), %.3f px/dp", tile_w, tile_h, surface_w, surface_h, density);
 }

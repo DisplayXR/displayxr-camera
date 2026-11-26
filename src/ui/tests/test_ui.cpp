@@ -145,6 +145,10 @@ static std::vector<Surface> surfaces(std::vector<std::string> *skipped = nullptr
 			}
 			v.push_back({wh[0], wh[1], d});
 		}
+	// The phone's 3D tiles as the app draws them (0.75 of 2400x1080, 1800 / 1280
+	// px per dp in both orientations: 1280x576 dp and 576x1280 dp).
+	v.push_back({1800, 810, 1800.0f / 1280.0f});
+	v.push_back({810, 1800, 1800.0f / 1280.0f});
 	return v;
 }
 
@@ -1001,15 +1005,49 @@ static void test_portrait_screens()
 	}
 }
 
+static void test_phone_physical_size()
+{
+	// The phone's portrait tile at the app's scale (576x1280 dp) draws every
+	// piece at the dp sizes of the approved landscape: shutter 84, rail 132,
+	// meter (FAR to NEAR) as on 1280x800, chips the same height.
+	const float D = 1800.0f / 1280.0f;
+	Driver land(scene("Main"));
+	Driver port(scene("Main"), 810, 1800, D);
+	Rect s0 = rect_of(land.ui, kCtlShutter), s1 = rect_of(port.ui, kCtlShutter);
+	NEAR(s1.w / D, 84, 0.5);
+	NEAR(s1.w / D, s0.w, 0.5);
+	Rect pic = port.ui.picture_rect();
+	NEAR((1800 - pic.h) / D, 132, 0.5);  // the bottom rail, 132 dp tall
+	auto span = [](Ui &ui, float d, float *chip_h) {
+		float far_y = 0, near_y = 0;
+		*chip_h = 0;
+		for (auto &t : ui.layout_texts()) {
+			if (t.text == "FAR") far_y = t.rect.y;
+			if (t.text == "NEAR") near_y = t.rect.y;
+			if (t.text == "Rear camera") *chip_h = t.rect.h / d;
+		}
+		return (near_y - far_y) / d;
+	};
+	float ch0, ch1;
+	const float m0 = span(land.ui, 1.0f, &ch0), m1 = span(port.ui, D, &ch1);
+	EXPECT(m0 > 400);
+	NEAR(m1, m0, 1.0);
+	EXPECT(ch0 > 0);
+	NEAR(ch1, ch0, 1.0);  // line boxes snap to whole pixels (14.2 vs 15 dp at 1.41 px/dp)
+}
+
 static void test_no_flip()
 {
-	// A device with cameras of one facing: no flip button, landscape or portrait;
-	// nothing else in the rail moves, and its spot is not a target.
+	// A device with cameras of one facing: no flip button, landscape or portrait,
+	// its spot is not a target, and the rest of the idle group (mode switch +
+	// shutter) is centred between the pro button and the thumbnail again.
 	struct Sf {
 		int w, h;
 		float d;
+		bool pro_in_rail;  // stage 0-2: the centring is between pro and thumbnail
 	};
-	for (const Sf &sf : {Sf{1280, 800, 1.0f}, Sf{1080, 2400, 2.625f}, Sf{2400, 1080, 2.625f}}) {
+	for (const Sf &sf : {Sf{1280, 800, 1.0f, true}, Sf{810, 1800, 1800.0f / 1280.0f, true},
+	                     Sf{1080, 2400, 2.625f, false}, Sf{2400, 1080, 2.625f, false}}) {
 		Driver with(scene("FrontCamera"), sf.w, sf.h, sf.d);
 		Driver d(scene("FrontOnly"), sf.w, sf.h, sf.d);
 		Rect fl = rect_of(with.ui, kCtlFlip);
@@ -1018,11 +1056,29 @@ static void test_no_flip()
 		EXPECT(d.ui.hit_test(fl.x + fl.w * 0.5f, fl.y + fl.h * 0.5f) != kCtlFlip);
 		auto i = d.tap(fl.x + fl.w * 0.5f, fl.y + fl.h * 0.5f);
 		for (auto &x : i) EXPECT(x.kind != IntentKind::Flip);
-		for (int id : {kCtlShutter, kCtlModePhoto, kCtlThumbnail, kCtlPro}) {
+		if (!sf.pro_in_rail) continue;  // compact rails may relax a stage without the flip
+		// The pro button and the thumbnail stay put.
+		for (int id : {kCtlThumbnail, kCtlPro}) {
 			Rect a = rect_of(with.ui, id), b = rect_of(d.ui, id);
 			NEAR(a.x, b.x, 0.5);
 			NEAR(a.y, b.y, 0.5);
 		}
+		// Centred along the rail: the space before the mode switch (after the pro
+		// button) equals the space after the shutter (before the thumbnail).
+		const bool portrait = sf.h > sf.w;
+		Rect pro = rect_of(d.ui, kCtlPro), th = rect_of(d.ui, kCtlThumbnail);
+		Rect ph = rect_of(d.ui, kCtlModePhoto), sh = rect_of(d.ui, kCtlShutter);
+		const float seg_pad = 4 * sf.d;  // the switch's inset around its segments
+		float before, after;
+		if (portrait) {
+			before = (ph.x - seg_pad) - (pro.x + pro.w);
+			after = th.x - (sh.x + sh.w);
+		} else {
+			before = (ph.y - seg_pad) - (pro.y + pro.h);
+			after = th.y - (sh.y + sh.h);
+		}
+		NEAR(before, after, 1.0);
+		EXPECT(before > 0);
 	}
 }
 
@@ -1046,6 +1102,7 @@ int main()
 	test_portrait();
 	test_portrait_screens();
 	test_no_flip();
+	test_phone_physical_size();
 	test_warning_placement();
 	test_ellipsis_and_fonts();
 	test_camera_card_overrides();

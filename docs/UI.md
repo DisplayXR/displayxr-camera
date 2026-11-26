@@ -106,7 +106,10 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
   edge, meter stays on the left; same tokens. The screen turns to the class in
   which the open camera's stereo baseline is horizontal (DESIGN.md "Screen
   topology").
-- One facing only (e.g. a front pair and no rear): no flip button; its place
-  in the rail stays empty.
+- One facing only (e.g. a front pair and no rear): no flip button; the mode
+  switch and the shutter re-centre between the pro button and the thumbnail.
+- A dp is the same physical size in every orientation: 1280 dp along the
+  panel's long side (on a 1080x2400 phone, portrait is 576x1280 dp; the rail
+  stays 132 dp, the shutter 84 dp, the meter 420 dp).
 - 3D not woven for the screen as held: `2D` chip and the hint pill "3D is not
   available in this orientation: showing 2D".

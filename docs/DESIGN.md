@@ -55,8 +55,9 @@ device names (`src/view_math.h`, `src/screen_layout.h`):
 Measured: on a portrait-natural phone (1080x2400) with one front pair and a
 spec 7 runtime (orientation unknown, 720x1280 eyes), the frames are upright in
 portrait and a head 0.5 m away shows +19..+23 px of x disparity (x_left -
-x_right) and 0 px of y: portrait. A tablet whose pairs report 90 / 270 on a
-portrait-natural panel, or arrive as 1280x720 eyes, stays landscape.
+x_right) and 0 px of y: portrait. The landscape-natural tablet, whose pairs
+are upright in landscape (reported 0, or landscape eyes of unknown
+orientation), stays landscape.
 
 A device with cameras of one facing opens that camera by itself and shows no
 flip button.

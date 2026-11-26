@@ -64,6 +64,22 @@ Extent
 tile_extent(const ModeGrid &m, uint32_t big, uint32_t small, ScreenClass cls, Extent atlas);
 
 /*!
+ * camui's scale: pixels of the TILE per dp, so that a dp is the same physical
+ * size in either orientation. camui's reference is 1280 dp along the panel's
+ * LONG side (the approved 1280x800 dp landscape); the UI is drawn into the
+ * tile and the runtime stretches the tile onto the window (@p surface_w x
+ * @p surface_h, the window's pixels), so one surface pixel per dp is
+ * long side / 1280, carried into the tile by tile_w / surface_w.
+ *
+ * In landscape (surface wider than tall) this is exactly tile_w / 1280, the
+ * scale the app always used (the tablet's UI is unchanged). The previous
+ * tile_w / 1280 in portrait took the SHORT side as 1280 dp and drew the UI at
+ * 0.45 of its size on a 1080x2400 phone.
+ */
+float
+ui_tile_px_per_dp(uint32_t tile_w, uint32_t tile_h, uint32_t surface_w, uint32_t surface_h);
+
+/*!
  * The runtime weaves stereo for the screen as it is held: its 3D mode is
  * active (@p mode_views >= 2) and the two located eyes are apart along the
  * screen's x more than along its y (@p eye_dx, @p eye_dy: right minus left in

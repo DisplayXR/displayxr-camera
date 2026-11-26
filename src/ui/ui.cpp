@@ -631,7 +631,9 @@ void Ui::Impl::animate(const State &st, double t)
 
 RailLayout Ui::Impl::rail_layout(const State &st) const
 {
-	(void)st;
+	// No flip button (a one-facing device): the idle group is the mode switch
+	// and the shutter only, centred the same way.
+	const float flip_len = st.can_flip ? lay::kRound : 0.0f;
 	RailLayout r;
 	float W_ = W(), H_ = H();
 	r.portrait = H_ > W_;
@@ -650,7 +652,7 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 	               {12, 12, 48, false, true}, {12, 12, 48, false, false}};
 	for (int i = 0; i < 5; i++) {
 		const Stage &sg = stages[i];
-		float group = std::max(seg_len + sg.gap + lay::kShutter + sg.gap + lay::kRound,
+		float group = std::max(seg_len + sg.gap + lay::kShutter + (st.can_flip ? sg.gap + flip_len : 0.0f),
 		                       lay::kRound + sg.gap + lay::kShutter + sg.gap + lay::kRound);
 		float need = 2 * sg.pad + (sg.pro_in ? lay::kRound + sg.gap : 0) + group + (sg.thumb_in ? sg.gap + sg.thumb : 0);
 		r.stage = i;
@@ -669,7 +671,7 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 	};
 	float a = r.pad + (r.pro_in_rail ? lay::kRound + r.gap : 0);
 	float b = len - r.pad - (r.thumb_in_rail ? r.thumb + r.gap : 0);
-	float g_idle = seg_len + r.gap + lay::kShutter + r.gap + lay::kRound;
+	float g_idle = seg_len + r.gap + lay::kShutter + (st.can_flip ? r.gap + flip_len : 0.0f);
 	float g_rec = lay::kRound + r.gap + lay::kShutter + r.gap + lay::kRound;
 	// Stage 0 is the mock-up's space-between: the group centred between the
 	// pro button and the thumbnail.
