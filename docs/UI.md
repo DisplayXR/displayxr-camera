@@ -55,6 +55,14 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
 - Depth meter, left edge, 420 tall: a 6 px bar; an outlined box = the
   comfortable range; a filled white segment = the scene's near-to-far range;
   an accent tick = the screen plane. Labels FAR (top), SCREEN, NEAR (bottom).
+  The scale is the ON-SCREEN disparity (what the viewer feels), from the
+  runtime's comfort bounds (front f, behind b): the top three quarters of the
+  bar span -1.5 b .. f on one linear scale (far overshoot, comfortable box,
+  screen tick in true proportion); the bottom quarter is the near warn zone,
+  f .. 3 f; nearer than 3 f, or nearer than the meter can measure, the segment
+  is pegged at the bottom. The near end follows a hand within two probes
+  (100-200 ms) and lets go slowly (time constant 0.6 s); see
+  `src/near_probe.h`.
 - Reticle: four corner brackets (2.5 px, accent), 140 square, with a label
   below: distance and "focus and depth" (rear) or distance and "depth" (fixed
   focus). Appears on tap, relaxes to a smaller idle state after 2 s.
@@ -63,7 +71,9 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
 
 ### Depth guide warning (`DepthHint`)
 - The part of the scene range outside the comfortable box is drawn in warn,
-  with a `TOO NEAR` (or `TOO DEEP`) label.
+  with a `TOO NEAR` (or `TOO DEEP`) label. TOO NEAR shows once the nearest
+  content is 20 % past the front bound (a clear margin, not a flicker at the
+  box's edge), or nearer than the meter can measure.
 - A message card, top centre: warning icon, one-line title, one-line advice,
   and at most one action button. Reticle and its label switch to warn.
 - Wording is plain and says what to do: "Too close for comfortable 3D" /

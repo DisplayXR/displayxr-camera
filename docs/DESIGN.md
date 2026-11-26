@@ -73,6 +73,15 @@ filter. Tap = take the disparity at that point and track that object; double
 tap = automatic. The shift is clamped to the comfort bounds
 (`XR_DXR_stereo_comfort`).
 
+The depth meter does not rely on the rule's range alone: the rule searches
++-20 % of the eye width and takes the p95 of nearness, so a hand nearer than
+d = 0.2 (7 cm on a 15 mm phone pair, 18 cm on a 45 mm tablet pair) or smaller
+than ~5 % of the picture was invisible to it. The meter adds its own one-sided
+coarse-to-fine search on the same grids, out to 0.5 eye widths, with a
+left-right check and a connected-region rule (`src/near_probe.h`), and gives
+the near end a fast attack and a slow release. It never moves the screen
+plane.
+
 Sign: the runtime files use `x_right - x_left` (positive = behind the screen);
 the file format and the rest of the app use `x_left - x_right`. Convert once,
 at the wrapper around the vendored files.
