@@ -124,6 +124,7 @@ std::atomic<bool> g_natural_portrait{true};
 //! orientation (sensorLandscape / sensorPortrait); a process-lifetime fact.
 std::atomic<int> g_required_class{-1};
 //! The hint pill while the runtime does not weave 3D for the screen as held.
+const char *const kSavingFullRes = "Saving full resolution…";
 const char *const kNoStereoHere = "3D is not available in this orientation: showing 2D";
 std::atomic<bool> g_permission{false};
 std::atomic<bool> g_permission_denied{false}; //!< "don't ask again": only the settings page can grant it
@@ -1886,6 +1887,11 @@ struct Run
 			g_host_ui.notice = notice;
 			notice_until_ns = mono_ns() + 4000000000LL;
 			g_feedback = (int)CaptureFeedback::RecordingStopped;
+		} else if (g_still.saving_full_resolution(mono_ns())) {
+			// The shutter fired at the press; the full-resolution still is still on
+			// its way (still_logic.h: waited for, never a timeout to a stream frame).
+			g_host_ui.notice = kSavingFullRes; // for as long as it holds
+			notice_until_ns = 0;
 		} else if (g_wrong_3d) {
 			g_host_ui.notice = kNoStereoHere; // for as long as it holds
 			notice_until_ns = 0;

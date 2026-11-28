@@ -11,7 +11,9 @@
  * A shutter that was pressed gives a correct file or a reported failure,
  * never a file from an unwritten buffer (review #1):
  *  - pixels: the full-resolution still; when there is none (a v7 runtime, a
- *    refused or failed request, none within 6 s, another stream) or it
+ *    refused or failed request, a stream that closed: the app left the
+ *    foreground or the camera was switched, the tear-down, a runtime silent
+ *    for 20 s, another stream; still_logic.h still_wait_verdict) or it
  *    cannot be rectified, the stream frame that was on screen at the shutter
  *    (dxr:PixelSource="stream", the reason logged) (still_logic.h);
  *  - rectification: on the GPU, in this object's OWN command buffer with its
@@ -61,6 +63,15 @@ public:
 		return busy_.load();
 	}
 
+	//! Show "Saving full resolution…" (any thread): the runtime's still is being
+	//! waited for, for longer than still_logic.h kStillNoticeAfterNs.
+	bool
+	saving_full_resolution(int64_t now_ns) const
+	{
+		const int64_t t0 = wait_t0_ns_.load();
+		return still_wait_notice(t0 != 0, now_ns - t0);
+	}
+
 	//! The shutter (render thread). False when a still is already being taken.
 	bool
 	shoot(const ShotContext &ctx);
@@ -100,6 +111,7 @@ private:
 	std::thread thread_;
 	std::atomic<bool> quit_{false};
 	std::atomic<bool> busy_{false};
+	std::atomic<int64_t> wait_t0_ns_{0}; //!< CLOCK_MONOTONIC of the still request while waiting for it, else 0
 	mutable std::mutex mutex_;
 	std::condition_variable cv_;
 	bool have_shot_ = false;

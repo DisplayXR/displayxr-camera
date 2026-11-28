@@ -111,6 +111,26 @@ StillRequests::done()
 	id_ = stream_ = 0;
 }
 
+StillWait
+still_wait_verdict(int64_t elapsed_ns, bool tearing_down)
+{
+	if (tearing_down) {
+		return StillWait::TearingDown;
+	}
+	return elapsed_ns >= kStillMaxWaitNs ? StillWait::RuntimeSilent : StillWait::Wait;
+}
+
+const char *
+still_wait_why(StillWait w)
+{
+	switch (w) {
+	case StillWait::TearingDown: return "the app is closing";
+	case StillWait::RuntimeSilent: return "the runtime gave no still and no failure within 20 s";
+	case StillWait::Wait: break;
+	}
+	return "";
+}
+
 StillChoice
 choose_still_source(bool still_ok, bool same_stream, bool still_usable, bool frame_ok, const std::string &why_no_still)
 {
