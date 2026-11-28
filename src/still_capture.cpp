@@ -29,11 +29,9 @@ namespace dxrcam {
 
 namespace {
 
-// The runtime's full-resolution still can take a while: on the tablet's rear pair a
-// 4096x3072 still is two per-lens JPEGs decoded to NV12 (measured 2.1-2.3 s before it
-// is ready, 2026-11-25). The shutter's sound and tap fire at the press; this only
-// bounds how long the worker waits before falling back to the stream frame.
-constexpr int64_t kStillWaitNs = 6000000000LL;
+// How long the full-resolution still is waited for, and what ends the wait early:
+// still_logic.h kStillMaxWaitNs / still_wait_verdict. The shutter's sound and tap
+// fire at the press; the "Saving full resolution…" notice covers the wait.
 
 int64_t
 now_ns()
@@ -438,23 +436,31 @@ StillCapture::take(const ShotContext &ctx)
 		return;
 	}
 
-	// 1. The full-resolution still (6 s at most).
+	// 1. The full-resolution still, for as long as the runtime is taking it
+	//    (still_logic.h: a failure, a closed stream or the tear-down end it early).
 	StillResult still;
 	std::string why;
 	const uint64_t ticket = camera_->request_still(&why);
 	bool got = false;
 	if (ticket != 0) {
-		const int64_t deadline = now_ns() + kStillWaitNs;
-		while (now_ns() < deadline) {
+		const int64_t w0 = now_ns();
+		wait_t0_ns_ = w0;
+		StillWait verdict = StillWait::Wait;
+		for (;;) {
 			if (camera_->take_still(ticket, &still)) {
 				got = true;
 				break;
 			}
+			verdict = still_wait_verdict(now_ns() - w0, quit_.load());
+			if (verdict != StillWait::Wait) {
+				break;
+			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
+		wait_t0_ns_ = 0;
 		if (!got) {
 			camera_->cancel_still(ticket);
-			why = "no still within 6 s";
+			why = still_wait_why(verdict);
 		} else if (!still.ok) {
 			why = still.error;
 		}

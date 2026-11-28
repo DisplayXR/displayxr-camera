@@ -849,8 +849,8 @@ CameraStream::open_stream(Facing want, double now)
 			cc.default_d = k.defaultFocusDistanceDiopters;
 		}
 
-		// The stream's mode (spec v8 §5.5): the largest STREAM mode the frame path
-		// carries (camera_modes.h). The default is what a v7 runtime streams.
+		// The stream's mode (spec v8 §5.5): the largest STREAM mode, always, whatever
+		// rate it measured (camera_modes.h). The default is what a v7 runtime streams.
 		ModeDesc def;
 		def.w = info.eye_w;
 		def.h = info.eye_h;
@@ -932,6 +932,9 @@ CameraStream::open_stream(Facing want, double now)
 							break;
 						}
 						why = "the app's rectifier refused the RAW calibration of " + describe(mm) + " (" + rwhy + ")";
+						if (mode_i + 1 < ranked.size()) {
+							LOGW("camera: \"%s\": %s: trying the next mode", cam.displayName, why.c_str());
+						}
 					} else {
 						if (quit_) {
 							return OpenResult::Error;
@@ -1011,6 +1014,15 @@ CameraStream::open_stream(Facing want, double now)
 				// The source cannot run this mode now (another client's aspect, a
 				// tracking-shared source): remember it and go down the list.
 				LOGW("camera: \"%s\" refused %s (busy): trying the next mode", cam.displayName, describe(mode).c_str());
+				refused_modes_.push_back({cam.cameraId, mode});
+				mode_i++;
+				continue;
+			}
+			if (chain && (r == XR_ERROR_VALIDATION_FAILURE || r == XR_ERROR_FEATURE_UNSUPPORTED ||
+			              r == XR_ERROR_LIMIT_REACHED)) {
+				// This mode cannot be opened at all: the next (smaller) one, said once.
+				LOGW("camera: \"%s\" could not open %s (%s): trying the next mode", cam.displayName,
+				     describe(mode).c_str(), result_name(r));
 				refused_modes_.push_back({cam.cameraId, mode});
 				mode_i++;
 				continue;

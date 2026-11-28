@@ -50,30 +50,19 @@ describe(const ModeDesc &m)
 }
 
 ModeChoice
-choose_stream_mode(const std::vector<ModeDesc> &modes, uint32_t max_w, float min_rate)
+choose_stream_mode(const std::vector<ModeDesc> &modes)
 {
 	ModeChoice c;
-	const ModeDesc *tall = nullptr, *any_fit = nullptr, *narrowest = nullptr;
+	const ModeDesc *pick = nullptr;
 	for (const ModeDesc &m : modes) {
 		if (!m.stream || m.w == 0 || m.h == 0) {
 			continue;
 		}
-		if (m.max_rate > 0 && m.max_rate < min_rate) {
-			continue; // known to be too slow for a 30 fps viewfinder / video
-		}
-		if (m.w <= max_w) {
-			// At least as tall as 16:10: h / w >= 10 / 16.
-			if ((uint64_t)m.h * 16 >= (uint64_t)m.w * 10 && (tall == nullptr || better(m, *tall))) {
-				tall = &m;
-			}
-			if (any_fit == nullptr || better(m, *any_fit)) {
-				any_fit = &m;
-			}
-		} else if (narrowest == nullptr || m.w < narrowest->w || (m.w == narrowest->w && better(m, *narrowest))) {
-			narrowest = &m;
+		// No rate floor and no width cap: the largest, always (camera_modes.h).
+		if (pick == nullptr || better(m, *pick)) {
+			pick = &m;
 		}
 	}
-	const ModeDesc *pick = tall != nullptr ? tall : (any_fit != nullptr ? any_fit : narrowest);
 	if (pick == nullptr) {
 		c.why = "no STREAM mode: the default";
 		return c;
@@ -81,19 +70,14 @@ choose_stream_mode(const std::vector<ModeDesc> &modes, uint32_t max_w, float min
 	c.found = true;
 	c.mode = *pick;
 	c.chain = !pick->is_default;
-	c.why = std::string(pick == tall        ? "largest STREAM mode <= max width, at least 16:10 tall"
-	                    : pick == any_fit   ? "largest STREAM mode <= max width (none at least 16:10 tall)"
-	                                        : "narrowest STREAM mode (none <= max width)") +
-	        ": " + describe(*pick);
+	c.why = "largest STREAM mode: " + describe(*pick);
 	return c;
 }
 
 std::vector<ModeDesc>
 rank_stream_modes(const std::vector<ModeDesc> &modes,
                   const std::vector<ModeDesc> &refused,
-                  const ModeDesc &default_mode,
-                  uint32_t max_w,
-                  float min_rate)
+                  const ModeDesc &default_mode)
 {
 	auto same = [](const ModeDesc &a, const ModeDesc &b) { return a.w == b.w && a.h == b.h; };
 	std::vector<ModeDesc> left;
@@ -113,7 +97,7 @@ rank_stream_modes(const std::vector<ModeDesc> &modes,
 		ModeDesc d = default_mode;
 		d.is_default = true;
 		pool.push_back(d);
-		const ModeChoice c = choose_stream_mode(pool, max_w, min_rate);
+		const ModeChoice c = choose_stream_mode(pool);
 		if (!c.found || c.mode.is_default) {
 			break;
 		}

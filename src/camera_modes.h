@@ -5,14 +5,14 @@
  * @brief  Which capture mode the viewfinder streams (XR_DXR_stereo_camera v8
  *         §5.5). Pure; host-tested.
  *
- * The rule: the largest STREAM mode whose eye is at most 1920 wide and at
- * least as tall as 16:10 of its width (the full 4:3 sensor where there is one:
- * stills and the 4:3 video crop come from the same pixels), else the largest
- * STREAM mode at most 1920 wide, else the narrowest STREAM mode. 1920 is what
- * the CPU transport and one GPU rectification pass carry at the sensor's rate
- * (docs/STAGE0.md: 1920x1440 holds 29.80 fps per lens). A mode whose
- * maxFrameRate is 0 has an UNKNOWN rate (the runtime has not run it yet): it
- * is a candidate; a mode with a known rate below @p min_rate is not.
+ * The rule (David, 2026-11-28: "all cams should be recording full width
+ * always"): the LARGEST STREAM mode (per-eye area) the runtime lists for the
+ * camera, for the viewfinder and for recording, on every camera. Never a
+ * smaller one because of a measured frame rate, the light or a width budget:
+ * a mode's maxFrameRate (0 = unknown) only breaks a tie between two modes of
+ * the same size. A mode is left for the next one only when it cannot be
+ * opened at all (rank_stream_modes: refused, or its RAW calibration cannot be
+ * rectified; the open loop logs which).
  */
 
 #pragma once
@@ -41,11 +41,12 @@ struct ModeChoice
 };
 
 ModeChoice
-choose_stream_mode(const std::vector<ModeDesc> &modes, uint32_t max_w = 1920, float min_rate = 24.0f);
+choose_stream_mode(const std::vector<ModeDesc> &modes);
 
 /*!
- * Every mode worth trying, best first, ENDING with the default mode: the
- * choice above, then the choice among what is left, and so on. A mode in
+ * Every mode worth trying, best first (largest first), ENDING with the
+ * default mode: the choice above, then the choice among what is left, and so
+ * on. The later ones are only for a mode that cannot be opened. A mode in
  * @p refused (the runtime refused it with XR_ERROR_STEREO_CAMERA_BUSY_DXR or
  * ended its stream with SOURCE_BUSY: another client streaming an
  * incompatible aspect, a tracking-shared source, spec §5.5) is left out.
@@ -54,9 +55,7 @@ choose_stream_mode(const std::vector<ModeDesc> &modes, uint32_t max_w = 1920, fl
 std::vector<ModeDesc>
 rank_stream_modes(const std::vector<ModeDesc> &modes,
                   const std::vector<ModeDesc> &refused,
-                  const ModeDesc &default_mode,
-                  uint32_t max_w = 1920,
-                  float min_rate = 24.0f);
+                  const ModeDesc &default_mode);
 
 /*!
  * Which frames a camera can give the app (CLAUDE.md: never show RAW frames as

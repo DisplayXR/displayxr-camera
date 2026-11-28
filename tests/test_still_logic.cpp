@@ -72,10 +72,32 @@ main()
 		CHECK(c.source == StillSource::StreamFrame && c.why.find("rectified") != std::string::npos);
 		c = choose_still_source(true, false, true, true, "");
 		CHECK(c.source == StillSource::StreamFrame && c.why.find("another stream") != std::string::npos);
-		c = choose_still_source(false, false, false, true, "no still within 2.5 s");
-		CHECK(c.source == StillSource::StreamFrame && c.why == "no still within 2.5 s");
+		c = choose_still_source(false, false, false, true, "the runtime reported the still failed");
+		CHECK(c.source == StillSource::StreamFrame && c.why == "the runtime reported the still failed");
 		c = choose_still_source(false, false, false, false, "x");
 		CHECK(c.source == StillSource::None);
+	}
+	std::printf("2026-11-28: the still is waited for while the runtime takes it\n");
+	{
+		const int64_t s = 1000000000LL;
+		// The dark-scene still (6.44 s) and well past it: still waiting, in front.
+		CHECK(still_wait_verdict(0, false) == StillWait::Wait);
+		CHECK(still_wait_verdict(6 * s, false) == StillWait::Wait);
+		CHECK(still_wait_verdict(6440000000LL, false) == StillWait::Wait);
+		CHECK(still_wait_verdict(19 * s, false) == StillWait::Wait);
+		// The safety net for a runtime that never answers.
+		CHECK(still_wait_verdict(kStillMaxWaitNs, false) == StillWait::RuntimeSilent);
+		CHECK(kStillMaxWaitNs >= 3 * 6440000000LL);
+		// The tear-down ends it at once.
+		CHECK(still_wait_verdict(0, true) == StillWait::TearingDown);
+		CHECK(still_wait_verdict(3 * s, true) == StillWait::TearingDown);
+		CHECK(std::string(still_wait_why(StillWait::TearingDown)) == "the app is closing");
+		CHECK(std::string(still_wait_why(StillWait::RuntimeSilent)).find("20 s") != std::string::npos);
+		// The notice: not for a fast still, then for as long as it waits.
+		CHECK(!still_wait_notice(true, 100000000LL));
+		CHECK(still_wait_notice(true, kStillNoticeAfterNs));
+		CHECK(still_wait_notice(true, 6 * s));
+		CHECK(!still_wait_notice(false, 6 * s));
 	}
 	return CHECK_DONE();
 }

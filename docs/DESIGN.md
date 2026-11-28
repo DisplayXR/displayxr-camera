@@ -27,6 +27,32 @@
    measurement.
 4. Stills: the full-resolution pair through the same rectification, then JPEG.
 
+## Resolution: always the largest
+
+Every camera records at full resolution, always (2026-11-28). This replaces
+the earlier stream-mode policy (the largest mode at most 1920 wide and 16:10
+tall, skipping any mode whose measured rate was below 24 Hz), which reopened
+the tablet's rear pair at 1280x960 per eye after 1920x1440 measured 17.9 fps in
+low light.
+
+- **Viewfinder and video:** the largest STREAM mode (per-eye area) the runtime
+  lists for the open camera, front and rear (`src/camera_modes.h`). A measured
+  rate never moves it down; it only breaks a tie between two modes of one
+  size. The next smaller mode is used only when a mode cannot be opened at all
+  (refused as busy, invalid or unsupported, or its RAW calibration rejected by
+  the rectifier); the log names the mode and why.
+- **Stills:** the runtime's largest STILL mode, waited for for as long as the
+  runtime is taking it (a dark scene measured 6.44 s on the tablet's rear
+  pair). The shutter's sound and tap fire at the press, and after 0.5 s the
+  viewfinder says "Saving full resolution…". The stream frame on screen is
+  stored instead (`dxr:PixelSource="stream"`, the reason logged) only when the
+  still cannot come: the runtime reports it failed or refuses the request, the
+  stream closes (the app left the foreground, the camera was switched or
+  lost), the app is tearing down, or the runtime gives neither a still nor a
+  failure for 20 s (a safety net, three times the slowest still seen). A
+  shutter press while a still is pending is ignored (logged).
+  `src/still_logic.h`.
+
 ## Screen topology
 
 A rectified stereo frame has its disparity along the frame's x axis. The app

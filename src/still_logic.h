@@ -128,6 +128,45 @@ private:
 	uint64_t cancelled_id_ = 0, cancelled_stream_ = 0;
 };
 
+/*!
+ * How long the shutter waits for the runtime's full-resolution still
+ * (David, 2026-11-28: full resolution always). The still is waited for for
+ * as long as the runtime is genuinely taking it: a dark scene on the tablet's
+ * rear pair measured 6.44 s (2.1-2.3 s in good light). The wait ends early,
+ * with the stream frame on screen stored instead, only when the still truly
+ * cannot come, and each of those ends arrives as a failed result, not a
+ * timeout: the runtime reports the still FAILED, refuses the request, the
+ * stream closes (the app left the foreground, the camera was switched or
+ * lost, the permission went). Two ends are decided here: the app is tearing
+ * down, and kStillMaxWaitNs, a safety net for a runtime that never answers
+ * (three times the slowest still seen), not a schedule.
+ */
+constexpr int64_t kStillMaxWaitNs = 20000000000LL;
+//! After this long, the app says "Saving full resolution…" (a fast still never flashes it).
+constexpr int64_t kStillNoticeAfterNs = 500000000LL;
+
+enum class StillWait
+{
+	Wait,          //!< keep waiting: the runtime is taking it
+	TearingDown,   //!< the app is closing: store the stream frame now
+	RuntimeSilent, //!< kStillMaxWaitNs without an answer: store the stream frame
+};
+
+//! The wait's verdict @p elapsed_ns after the request, with no result yet.
+StillWait
+still_wait_verdict(int64_t elapsed_ns, bool tearing_down);
+
+//! The reason logged / stored for a wait that ended without a still.
+const char *
+still_wait_why(StillWait w);
+
+//! Show "Saving full resolution…": a still is being waited for, for a noticeable while.
+inline bool
+still_wait_notice(bool waiting, int64_t elapsed_ns)
+{
+	return waiting && elapsed_ns >= kStillNoticeAfterNs;
+}
+
 //! Which pixels a still is made from (review #10).
 enum class StillSource
 {

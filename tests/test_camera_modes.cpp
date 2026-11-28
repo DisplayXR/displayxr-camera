@@ -22,62 +22,66 @@ M(uint32_t w, uint32_t h, float rate, bool def, bool stream, bool still)
 	return m;
 }
 
+// The tablet's rear pair as the runtime lists it (NP02J, spec v8, 2026-11-28).
+std::vector<ModeDesc>
+tablet_rear(float rate_1440, float rate_960)
+{
+	return {M(1280, 720, 0, true, true, true), M(1280, 960, rate_960, false, true, true),
+	        M(1920, 1080, 0, false, true, false), M(1920, 1440, rate_1440, false, true, false),
+	        M(4096, 3072, 0, false, false, true)};
+}
+
 void
 test_rear_pair()
 {
-	// The tablet's rear pair as the plug-in lists it: a 16:9 default, 4:3
-	// stream modes with unknown rates (0), 16:9 ones, and a 12 MP still.
-	std::vector<ModeDesc> m = {
-	    M(1280, 720, 29.8f, true, true, true), M(1280, 960, 0, false, true, true),
-	    M(1920, 1080, 0, false, true, true),   M(1920, 1440, 0, false, true, true),
-	    M(2560, 1920, 0, false, true, true),   M(3264, 2448, 0, false, true, true),
-	    M(4208, 3120, 0, false, false, true),
-	};
-	ModeChoice c = choose_stream_mode(m);
-	CHECK(c.found);
-	CHECK(c.mode.w == 1920 && c.mode.h == 1440);
-	CHECK(c.chain);
+	// Always 1920x1440, whatever 1920x1440 or 1280x960 measured: unknown, a
+	// full 29.8, the low-light 19.65 / 17.88 the tablet measured, 5 Hz.
+	const float r1440[] = {0.0f, 29.8f, 24.0f, 19.65f, 17.88f, 5.0f};
+	const float r960[] = {0.0f, 26.29f, 29.8f};
+	for (float a : r1440) {
+		for (float b : r960) {
+			ModeChoice c = choose_stream_mode(tablet_rear(a, b));
+			CHECK(c.found);
+			CHECK(c.mode.w == 1920 && c.mode.h == 1440);
+			CHECK(c.chain);
+			std::vector<ModeDesc> r = rank_stream_modes(tablet_rear(a, b), {}, M(1280, 720, 0, true, true, true));
+			CHECK(r.front().w == 1920 && r.front().h == 1440);
+		}
+	}
 	// Order does not matter.
+	std::vector<ModeDesc> m = tablet_rear(17.88f, 26.29f);
 	std::vector<ModeDesc> r(m.rbegin(), m.rend());
-	c = choose_stream_mode(r);
-	CHECK(c.mode.w == 1920 && c.mode.h == 1440);
+	CHECK(choose_stream_mode(r).mode.h == 1440);
+	// A STILL-only mode is never streamed, however large.
+	CHECK(choose_stream_mode(m).mode.w != 4096);
 }
 
 void
 test_front_pair()
 {
-	// Two modes, no controls: the 4:3 one.
-	std::vector<ModeDesc> m = {M(1280, 720, 30, true, true, false), M(1280, 960, 0, false, true, false)};
+	// The tablet's front pair: the 4:3 one, also when it measured slow.
+	std::vector<ModeDesc> m = {M(1280, 720, 30, true, true, true), M(1280, 960, 0, false, true, true)};
 	ModeChoice c = choose_stream_mode(m);
 	CHECK(c.mode.w == 1280 && c.mode.h == 960);
 	CHECK(c.chain);
-}
-
-void
-test_aspect_rule()
-{
-	// 16:10 itself qualifies; 16:9 does not when a taller mode exists.
-	std::vector<ModeDesc> m = {M(1920, 1080, 30, true, true, false), M(1920, 1200, 30, false, true, false)};
-	CHECK(choose_stream_mode(m).mode.h == 1200);
-	// Only 16:9 modes: the largest <= 1920.
-	m = {M(1280, 720, 30, true, true, false), M(1920, 1080, 30, false, true, false),
-	     M(3840, 2160, 30, false, true, false)};
-	ModeChoice c = choose_stream_mode(m);
-	CHECK(c.mode.w == 1920 && c.mode.h == 1080);
-	// The default itself is chosen without chaining.
+	m[1].max_rate = 12.0f;
+	CHECK(choose_stream_mode(m).mode.h == 960);
+	// The default itself is chosen without chaining when it is the largest.
 	m = {M(1280, 960, 30, true, true, false), M(640, 480, 30, false, true, false)};
 	c = choose_stream_mode(m);
 	CHECK(c.mode.w == 1280 && !c.chain);
 }
 
 void
-test_rates()
+test_largest_always()
 {
-	// A known rate below 24 Hz is out; 0 (unknown) is in.
-	std::vector<ModeDesc> m = {M(1280, 960, 29.8f, true, true, false), M(1920, 1440, 15.0f, false, true, false),
-	                           M(1600, 1200, 0.0f, false, true, false)};
-	ModeChoice c = choose_stream_mode(m);
-	CHECK(c.mode.w == 1600 && c.mode.h == 1200);
+	// No width budget: a wider STREAM mode wins.
+	std::vector<ModeDesc> m = {M(1280, 720, 30, true, true, false), M(1920, 1080, 30, false, true, false),
+	                           M(3840, 2160, 30, false, true, false)};
+	CHECK(choose_stream_mode(m).mode.w == 3840);
+	// By area, not width: 1920x1440 beats 2560x1000.
+	m = {M(2560, 1000, 30, false, true, false), M(1920, 1440, 30, false, true, false)};
+	CHECK(choose_stream_mode(m).mode.h == 1440);
 	// Same size twice: the one with the known higher rate.
 	m = {M(1920, 1440, 0.0f, false, true, false), M(1920, 1440, 29.8f, false, true, false)};
 	CHECK(choose_stream_mode(m).mode.max_rate > 29);
@@ -86,13 +90,9 @@ test_rates()
 void
 test_fallbacks()
 {
-	// Nothing <= 1920: the narrowest.
-	std::vector<ModeDesc> m = {M(4000, 3000, 30, true, true, false), M(2560, 1920, 30, false, true, false)};
-	ModeChoice c = choose_stream_mode(m);
-	CHECK(c.mode.w == 2560);
 	// Still-only modes are never streamed; none left = the default (not found).
-	m = {M(4208, 3120, 0, false, false, true)};
-	c = choose_stream_mode(m);
+	std::vector<ModeDesc> m = {M(4208, 3120, 0, false, false, true)};
+	ModeChoice c = choose_stream_mode(m);
 	CHECK(!c.found);
 	CHECK(!choose_stream_mode({}).found);
 	// Zero sizes are ignored.
@@ -105,21 +105,18 @@ void
 test_ranking()
 {
 	const ModeDesc def = M(1280, 720, 29.8f, true, true, true);
-	std::vector<ModeDesc> m = {def,
-	                           M(1280, 960, 0, false, true, true),
-	                           M(1920, 1080, 0, false, true, true),
-	                           M(1920, 1440, 0, false, true, true),
-	                           M(4096, 3072, 0, false, false, true)};
+	std::vector<ModeDesc> m = tablet_rear(17.88f, 0);
+	m[0] = def;
 	std::vector<ModeDesc> r = rank_stream_modes(m, {}, def);
-	// 1920x1440, then 1280x960 (the taller-than-16:10 ones first), then the
-	// 16:9 ones by size, the default last.
-	CHECK(r.size() >= 3);
-	CHECK(r.front().w == 1920 && r.front().h == 1440);
-	CHECK(r[1].w == 1280 && r[1].h == 960);
+	// Largest first, the default last: 1920x1440, 1920x1080, 1280x960, 1280x720.
+	CHECK(r.size() == 4);
+	CHECK(r[0].w == 1920 && r[0].h == 1440);
+	CHECK(r[1].w == 1920 && r[1].h == 1080);
+	CHECK(r[2].w == 1280 && r[2].h == 960);
 	CHECK(r.back().is_default && r.back().w == 1280 && r.back().h == 720);
-	// A refused mode is skipped; the default stays last.
+	// A mode that cannot be opened is skipped: the next largest; the default stays last.
 	r = rank_stream_modes(m, {M(1920, 1440, 0, false, true, true)}, def);
-	CHECK(r.front().w == 1280 && r.front().h == 960);
+	CHECK(r.front().w == 1920 && r.front().h == 1080);
 	CHECK(r.back().is_default);
 	// Everything refused: the default alone.
 	r = rank_stream_modes(m, {M(1920, 1440, 0, false, true, true), M(1280, 960, 0, false, true, true),
@@ -183,8 +180,7 @@ main()
 	test_camera_path();
 	test_rear_pair();
 	test_front_pair();
-	test_aspect_rule();
-	test_rates();
+	test_largest_always();
 	test_fallbacks();
 	return CHECK_DONE();
 }
