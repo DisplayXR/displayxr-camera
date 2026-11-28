@@ -36,6 +36,7 @@ struct HostUiState
 	bool thumbnail = false;       //!< a last-capture image is bound to kSlotThumbnail
 	float thumbnail_aspect = 1.0f;
 	std::string notice;           //!< a one-line notice in the hint pill (empty = none)
+	CaptureSettings sizes;        //!< the photo / video sizes the user chose (persisted, capture_settings.h)
 };
 
 //! FORMAT/DESIGN: the DisplayXR Gallery takes clips up to this long; the

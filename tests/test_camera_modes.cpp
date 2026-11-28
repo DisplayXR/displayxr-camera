@@ -108,24 +108,30 @@ test_ranking()
 	std::vector<ModeDesc> m = tablet_rear(17.88f, 0);
 	m[0] = def;
 	std::vector<ModeDesc> r = rank_stream_modes(m, {}, def);
-	// Largest first, the default last: 1920x1440, 1920x1080, 1280x960, 1280x720.
-	CHECK(r.size() == 4);
+	// Largest first, crops (1920x1080) never, the default last: 1920x1440, 1280x960, 1280x720.
+	CHECK(r.size() == 3);
 	CHECK(r[0].w == 1920 && r[0].h == 1440);
-	CHECK(r[1].w == 1920 && r[1].h == 1080);
-	CHECK(r[2].w == 1280 && r[2].h == 960);
+	CHECK(r[1].w == 1280 && r[1].h == 960);
 	CHECK(r.back().is_default && r.back().w == 1280 && r.back().h == 720);
+	for (size_t i = 0; i + 1 < r.size(); i++) {
+		CHECK(same_field_of_view(r[i], r[0])); // only the default may be a crop
+	}
 	// A mode that cannot be opened is skipped: the next largest; the default stays last.
 	r = rank_stream_modes(m, {M(1920, 1440, 0, false, true, true)}, def);
-	CHECK(r.front().w == 1920 && r.front().h == 1080);
+	CHECK(r.front().w == 1280 && r.front().h == 960);
 	CHECK(r.back().is_default);
 	// Everything refused: the default alone.
-	r = rank_stream_modes(m, {M(1920, 1440, 0, false, true, true), M(1280, 960, 0, false, true, true),
-	                          M(1920, 1080, 0, false, true, true)},
-	                      def);
+	r = rank_stream_modes(m, {M(1920, 1440, 0, false, true, true), M(1280, 960, 0, false, true, true)}, def);
 	CHECK(r.size() == 1 && r[0].is_default);
 	// No modes listed (a v7-like camera): the default alone.
 	r = rank_stream_modes({}, {}, def);
 	CHECK(r.size() == 1 && r[0].w == 1280);
+	// Smooth: 1280x960 first, then the larger one, the default last.
+	r = rank_stream_modes(m, {}, def, StreamSize::Smooth);
+	CHECK(r.size() == 3);
+	CHECK(r[0].w == 1280 && r[0].h == 960);
+	CHECK(r[1].w == 1920 && r[1].h == 1440);
+	CHECK(r.back().is_default);
 	// No mode is ever listed twice.
 	r = rank_stream_modes(m, {}, def);
 	for (size_t i = 0; i < r.size(); i++) {
@@ -133,6 +139,41 @@ test_ranking()
 			CHECK(!(r[i].w == r[j].w && r[i].h == r[j].h));
 		}
 	}
+}
+
+void
+test_never_crop()
+{
+	CHECK(same_field_of_view(1920, 1440, 1280, 960));
+	CHECK(same_field_of_view(4096, 3072, 1920, 1440));
+	CHECK(same_field_of_view(4208, 3120, 4096, 3036)); // within 0.5 %
+	CHECK(!same_field_of_view(1920, 1440, 1920, 1080)); // a 16:9 crop of 4:3
+	CHECK(!same_field_of_view(1920, 1440, 1280, 720));
+	CHECK(!same_field_of_view(0, 0, 1280, 720));
+	// Tablet rear: Smooth = 1280x960 (not the larger-area but cropped 1920x1080).
+	std::vector<ModeDesc> m = tablet_rear(17.88f, 26.29f);
+	ModeChoice c = choose_smooth_mode(m);
+	CHECK(c.found && c.mode.w == 1280 && c.mode.h == 960);
+	CHECK(choose_stream_mode(m, StreamSize::Smooth).mode.h == 960);
+	CHECK(choose_stream_mode(m, StreamSize::Full).mode.h == 1440);
+	// Tablet front (1280x720 default + 1280x960): no Smooth (720 is a crop); Smooth asks for Full.
+	std::vector<ModeDesc> f = {M(1280, 720, 30, true, true, true), M(1280, 960, 0, false, true, true)};
+	CHECK(!choose_smooth_mode(f).found);
+	CHECK(choose_stream_mode(f, StreamSize::Smooth).mode.h == 960);
+	// Only one mode: no Smooth.
+	CHECK(!choose_smooth_mode({M(1280, 720, 30, true, true, false)}).found);
+	// The Full still: the largest STILL of the stream's field of view, larger than it.
+	ModeChoice st = choose_still_mode(m, M(1920, 1440, 0, false, true, false));
+	CHECK(st.found && st.mode.w == 4096 && st.mode.h == 3072);
+	st = choose_still_mode(m, M(1280, 960, 0, false, true, false)); // Smooth stream: same still
+	CHECK(st.found && st.mode.w == 4096);
+	// A larger still that is a crop is never chosen.
+	std::vector<ModeDesc> crop = {M(1920, 1440, 0, false, true, false), M(4096, 2304, 0, false, false, true)};
+	CHECK(!choose_still_mode(crop, M(1920, 1440, 0, false, true, false)).found);
+	// The front pair: no still larger than the stream -> Fast photos only.
+	CHECK(!choose_still_mode(f, M(1280, 960, 0, false, true, true)).found);
+	// No stills at all (the phone, a v7 runtime).
+	CHECK(!choose_still_mode({}, M(720, 1280, 0, true, true, false)).found);
 }
 
 void
@@ -177,6 +218,7 @@ int
 main()
 {
 	test_ranking();
+	test_never_crop();
 	test_camera_path();
 	test_rear_pair();
 	test_front_pair();

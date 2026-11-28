@@ -131,6 +131,18 @@ still_wait_why(StillWait w)
 	return "";
 }
 
+std::string
+still_saving_notice(int full_pending, int64_t waiting_ns)
+{
+	if (full_pending > 1) {
+		return "Saving " + std::to_string(full_pending) + " full-resolution photos\xE2\x80\xA6";
+	}
+	if (full_pending == 1 && waiting_ns >= kStillNoticeAfterNs) {
+		return "Saving full resolution\xE2\x80\xA6";
+	}
+	return std::string();
+}
+
 StillChoice
 choose_still_source(bool still_ok, bool same_stream, bool still_usable, bool frame_ok, const std::string &why_no_still)
 {

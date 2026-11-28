@@ -108,6 +108,12 @@ const char *kCapLock = "Focus held";
 const char *kCapManual = "Depth plane follows the focus";
 const char *kGrid = "Grid", *kKeep = "Keep originals", *kKeepSub = "Also save the unprocessed pair";
 const char *kGuide = "Depth guide";
+const char *kPhotoSize = "PHOTO SIZE", *kVideoSize = "VIDEO SIZE";
+const char *kSizeFull = "Full", *kSizeFast = "Fast", *kSizeSmooth = "Smooth";
+const char *kCapPhotoFull = "Full resolution, takes a few seconds";
+const char *kCapPhotoFast = "Viewfinder resolution, saved at once";
+const char *kCapVideoFull = "Most detail";
+const char *kCapVideoSmooth = "Smoother in low light";
 const char *kCamera = "Camera";
 const char *kBlur = "BACKGROUND BLUR", *kClip = "CLIP", *kAsShot = "As shot";
 const char *kBlurOff = "Off", *kBlurSoft = "Soft", *kBlurMedium = "Medium", *kBlurStrong = "Strong";
@@ -385,6 +391,10 @@ void Ui::Impl::fire(int id, const State &st)
 	case kCtlGrid: emit(IntentKind::SetGrid, st.pro.grid ? 0.0f : 1.0f); break;
 	case kCtlKeepOriginals: emit(IntentKind::SetKeepOriginals, st.pro.keep_originals ? 0.0f : 1.0f); break;
 	case kCtlDepthGuide: emit(IntentKind::SetDepthGuide, st.pro.depth_guide ? 0.0f : 1.0f); break;
+	case kCtlPhotoFull: emit(IntentKind::SetPhotoSize, (float)PhotoSize::Full); break;
+	case kCtlPhotoFast: emit(IntentKind::SetPhotoSize, (float)PhotoSize::Fast); break;
+	case kCtlVideoFull: emit(IntentKind::SetVideoSize, (float)VideoSize::Full); break;
+	case kCtlVideoSmooth: emit(IntentKind::SetVideoSize, (float)VideoSize::Smooth); break;
 	case kCtlWarningAction: emit(IntentKind::WarningAction); break;
 	case kCtlCameraCardAction: emit(IntentKind::CameraCardAction); break;
 	case kCtlBack: emit(IntentKind::Back); break;
@@ -1437,6 +1447,36 @@ float Ui::Impl::pro_content(Painter &p, const State &st, float x, float y0, floa
 		slider_ui(p, kCtlExposureSlider, {x, y, w, 28}, (st.pro.ev - st.pro.ev_min) / range, false, centre,
 		          rgb(0xFFFFFF, 0.5f), live);
 		y += 28 + 22;
+	}
+	// Capture sizes: a two-segment control each, the chosen size per eye in
+	// the header, one caption. Shown only when the camera offers both sizes.
+	auto size_section = [&](const char *title, int sel, const char *const labels2[2], const int ids2[2],
+	                        uint32_t w0, uint32_t h0, uint32_t w1, uint32_t h1, const char *const caps[2]) {
+		if (w0 == 0 || h0 == 0 || w1 == 0 || h1 == 0) return;
+		char v[48];
+		std::snprintf(v, sizeof(v), "%u \xC3\x97 %u", sel == 0 ? w0 : w1, sel == 0 ? h0 : h1);
+		slider_header(p, x, y, w, title, v, ts::section, ts::section_value);
+		y += hdr + 10;
+		const char *l[2] = {labels2[0], labels2[1]};
+		int ids[2] = {ids2[0], ids2[1]};
+		segmented(p, {x, y, w, 52}, l, ids, 2, sel, 12, 9, tok::segment_bg_panel);
+		y += 52 + 10;
+		p.text(x, y, fit(caps[sel == 0 ? 0 : 1], ts::caption, w), ts::caption);
+		y += lh(11) + 22;
+	};
+	{
+		const char *labels2[2] = {str::kSizeFull, str::kSizeFast};
+		const int ids2[2] = {kCtlPhotoFull, kCtlPhotoFast};
+		const char *caps[2] = {str::kCapPhotoFull, str::kCapPhotoFast};
+		size_section(str::kPhotoSize, (int)st.pro.photo_size, labels2, ids2, st.pro.photo_full_w, st.pro.photo_full_h,
+		             st.pro.photo_fast_w, st.pro.photo_fast_h, caps);
+	}
+	{
+		const char *labels2[2] = {str::kSizeFull, str::kSizeSmooth};
+		const int ids2[2] = {kCtlVideoFull, kCtlVideoSmooth};
+		const char *caps[2] = {str::kCapVideoFull, str::kCapVideoSmooth};
+		size_section(str::kVideoSize, (int)st.pro.video_size, labels2, ids2, st.pro.video_full_w, st.pro.video_full_h,
+		             st.pro.video_smooth_w, st.pro.video_smooth_h, caps);
 	}
 	{
 		p.line_h(x, x + w, y, 1, tok::divider);

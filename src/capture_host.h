@@ -60,6 +60,7 @@ struct ShotContext
 	uint32_t rotation_cw = 0; //!< view_math.h upright_rotation of that frame (its own stream's orientation)
 	WallTime time;
 	int64_t t_ns = 0;         //!< CLOCK_MONOTONIC at the shutter
+	bool full_resolution = false; //!< Photo Full: ask the runtime for the full still (else Fast: this frame; capture_settings.h)
 };
 
 } // namespace dxrcam

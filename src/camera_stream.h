@@ -186,6 +186,14 @@ public:
 	CardAction
 	card_action();
 
+	/*!
+	 * The video / viewfinder size the user chose (Pro panel, any thread). When
+	 * it changes the open stream's mode, the stream is reopened in the new
+	 * one (the panel is not shown while recording).
+	 */
+	void
+	set_stream_size(StreamSize size);
+
 	//! Frames are only asked for once the app holds CAMERA and its session is visible.
 	void
 	set_gate(bool permission_granted, bool permission_permanently_denied, bool session_visible);
@@ -352,6 +360,11 @@ private:
 	bool raw_ = false;          //!< this stream is RAW (the app rectifies)
 	ModeDesc mode_;
 	bool mode_chained_ = false;
+	StreamSize stream_size_ = StreamSize::Full; //!< the user's (mutex_)
+	ModeDesc mode_full_, mode_smooth_;          //!< what each size asks for on the open camera (w == 0: none)
+	bool size_reopen_logged_ = false;
+	StreamSize open_size_ = StreamSize::Full;   //!< the size the open stream was opened for
+	ModeDesc still_mode_;                       //!< the Full photo size of the open stream (w == 0: none; mutex_)
 	std::shared_ptr<const Rectification> rect_;
 	int64_t start_ns_ = 0;      //!< the start call returned (first-frame latency)
 	int32_t cam_state_ = 0;     //!< last XrStereoCameraStateDXR seen

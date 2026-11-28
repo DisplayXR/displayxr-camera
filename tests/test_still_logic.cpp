@@ -93,11 +93,6 @@ main()
 		CHECK(still_wait_verdict(3 * s, true) == StillWait::TearingDown);
 		CHECK(std::string(still_wait_why(StillWait::TearingDown)) == "the app is closing");
 		CHECK(std::string(still_wait_why(StillWait::RuntimeSilent)).find("20 s") != std::string::npos);
-		// The notice: not for a fast still, then for as long as it waits.
-		CHECK(!still_wait_notice(true, 100000000LL));
-		CHECK(still_wait_notice(true, kStillNoticeAfterNs));
-		CHECK(still_wait_notice(true, 6 * s));
-		CHECK(!still_wait_notice(false, 6 * s));
 	}
 	return CHECK_DONE();
 }

@@ -27,31 +27,54 @@
    measurement.
 4. Stills: the full-resolution pair through the same rectification, then JPEG.
 
-## Resolution: always the largest
+## Resolution: full field of view always, two sizes each
 
-Every camera records at full resolution, always (2026-11-28). This replaces
-the earlier stream-mode policy (the largest mode at most 1920 wide and 16:10
-tall, skipping any mode whose measured rate was below 24 Hz), which reopened
-the tablet's rear pair at 1280x960 per eye after 1920x1440 measured 17.9 fps in
-low light.
+Every camera captures its full field of view, both eyes full width, never a
+crop (2026-11-28). This replaces the earlier stream-mode policy (the largest
+mode at most 1920 wide and 16:10 tall, skipping any mode whose measured rate
+was below 24 Hz), which reopened the tablet's rear pair at 1280x960 per eye
+after 1920x1440 measured 17.9 fps in low light: the app never moves to a
+smaller mode by itself. The user picks a size in the Pro panel (docs/UI.md),
+kept across launches (`src/capture_settings.h`):
 
-- **Viewfinder and video:** the largest STREAM mode (per-eye area) the runtime
-  lists for the open camera, front and rear (`src/camera_modes.h`). A measured
-  rate never moves it down; it only breaks a tie between two modes of one
-  size. The next smaller mode is used only when a mode cannot be opened at all
-  (refused as busy, invalid or unsupported, or its RAW calibration rejected by
-  the rectifier); the log names the mode and why.
-- **Stills:** the runtime's largest STILL mode, waited for for as long as the
-  runtime is taking it (a dark scene measured 6.44 s on the tablet's rear
-  pair). The shutter's sound and tap fire at the press, and after 0.5 s the
-  viewfinder says "Saving full resolution…". The stream frame on screen is
-  stored instead (`dxr:PixelSource="stream"`, the reason logged) only when the
-  still cannot come: the runtime reports it failed or refuses the request, the
-  stream closes (the app left the foreground, the camera was switched or
-  lost), the app is tearing down, or the runtime gives neither a still nor a
-  failure for 20 s (a safety net, three times the slowest still seen). A
-  shutter press while a still is pending is ignored (logged).
+- **Never crop.** Every mode of a camera has the same horizontal field of
+  view (spec v8 §5.5), so a mode of another aspect is a vertical crop:
+  `same_field_of_view` (equal aspect, 0.5 %) gates every choice
+  (`src/camera_modes.h`). The only exception is the default mode, which the
+  runtime streams when no mode can be asked for (a v7 runtime, every mode
+  refused); the log says when it is a crop.
+- **Video / viewfinder.** Full (default): the largest STREAM mode the runtime
+  lists for the open camera, front and rear. Smooth: the next smaller STREAM
+  mode of the same field of view (1280x960 on the tablet's rear pair; none on
+  its front pair, whose only other mode is a 16:9 crop), for frame rate in
+  low light. A measured rate never changes the choice; it only breaks a tie
+  between two modes of one size. The next mode in the list is used only when
+  a mode cannot be opened at all (busy, invalid or unsupported, or its RAW
+  calibration rejected by the rectifier), each logged. Changing the size
+  reopens the stream (the panel is not shown while recording).
+- **Photo Fast** (default): the stream frame on screen at the shutter, at
+  the stream's size, saved at once (`dxr:PixelSource="stream"`).
+- **Photo Full:** the largest STILL mode of the stream's field of view,
+  larger than the stream (4096x3072 per eye on the tablet's rear pair; 8.4 s
+  shutter-to-file measured in dim light, 2.1-2.3 s in good light). Offered
+  only when such a still exists. The shutter's sound and tap fire at the
+  press. The still is waited for for as long as the runtime is taking it;
+  after 0.5 s the viewfinder says "Saving full resolution…". The stream frame
+  on screen is stored instead (`dxr:PixelSource="stream"`, the reason
+  logged) only when the still cannot come: the runtime reports it failed or
+  refuses the request, the stream closes (the app left the foreground, the
+  camera was switched or lost), the app is tearing down, the still is not
+  the stream's field of view, or the runtime gives neither a still nor a
+  failure for 20 s (a safety net, about three times the slowest still seen).
   `src/still_logic.h`.
+- **Photos in a row.** The runtime takes one still at a time, so the app
+  queues: up to three photos outstanding (one being saved, two waiting,
+  `kMaxPendingStills`), the notice counting them ("Saving 2 full-resolution
+  photos…"); a press beyond that is refused with "One moment: still saving
+  the last photos". A queued Full photo's still is taken when the one before
+  it is done, so it is a moment later than its press; its stream frame (the
+  fallback, and the rectification) is the one at the press. At tear-down the
+  queued photos are saved from their stream frames.
 
 ## Screen topology
 

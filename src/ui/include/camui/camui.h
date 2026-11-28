@@ -25,6 +25,9 @@ enum class Mode { Photo, Video };
 enum class RecState { Idle, Recording, Paused };
 enum class FocusMode { Linked, Lock, Manual };
 enum class DepthPlaneMode { FollowSubject, Hold };
+// Capture sizes (Pro panel; both keep the full field of view, both eyes full width).
+enum class PhotoSize { Full, Fast };    // Full: the camera's full still (a few seconds); Fast: the stream frame, at once
+enum class VideoSize { Full, Smooth };  // Full: the largest stream mode; Smooth: the next smaller one (low light)
 enum class Warning { None, TooNear, TooDeep };
 // WaitingForPermission (appended): the camera waits for the user's permission
 // (the app's CAMERA permission, or the runtime's consent dialog); the card's
@@ -73,6 +76,12 @@ struct ProState {
 	float depth_plane_m = 1.4f;    // shown as "Held · 1.4 m" when Hold
 	float ev = 0.0f, ev_min = -3.0f, ev_max = 3.0f;
 	bool grid = false, keep_originals = false, depth_guide = true;
+	// Capture sizes (appended), per eye. A section is shown only when both of
+	// its sizes are non-zero (the host zeroes them when the camera offers one).
+	PhotoSize photo_size = PhotoSize::Fast;
+	uint32_t photo_full_w = 0, photo_full_h = 0, photo_fast_w = 0, photo_fast_h = 0;
+	VideoSize video_size = VideoSize::Full;
+	uint32_t video_full_w = 0, video_full_h = 0, video_smooth_w = 0, video_smooth_h = 0;
 };
 
 struct ReviewState {
@@ -173,6 +182,8 @@ enum class IntentKind {
 	PlayPause,          // Review, clips: play / pause
 	ConfirmDelete,      // the confirmation card's Delete
 	CancelDelete,       // the confirmation card's Cancel
+	SetPhotoSize,       // value: (int)PhotoSize
+	SetVideoSize,       // value: (int)VideoSize
 };
 
 // Slider gestures: Begin, Change..., then End (commit) or Cancel (the touch
@@ -325,6 +336,7 @@ enum ControlId : int {
 	kCtlBack, kCtlToggle2D, kCtlDelete, kCtlOpenInPlayer, kCtlPostToGallery,
 	kCtlBlurSlider, kCtlReviewPlaneSlider, kCtlScrubSlider,
 	kCtlReviewPrev, kCtlReviewNext, kCtlPlayPause, kCtlDeleteConfirm, kCtlDeleteCancel,
+	kCtlPhotoFull, kCtlPhotoFast, kCtlVideoFull, kCtlVideoSmooth,
 	kCtlCount
 };
 

@@ -65,6 +65,14 @@ build_ui_inputs(const UiSources &s)
 		std::snprintf(b, sizeof(b), "%u \xC3\x97 %u per eye", sw, sh);
 		u.capture_text = b;
 	}
+	u.sizes.stream.w = sw;
+	u.sizes.stream.h = sh;
+	if (!other) {
+		// The other sizes describe the open camera only (none mid-switch).
+		u.sizes.full = cs.full_mode;
+		u.sizes.smooth = cs.smooth_mode;
+		u.sizes.still = cs.still_mode;
+	}
 	u.exposure_text = format_exposure(cs.result.has_exposure ? cs.result.exposure_ns : 0,
 	                                  cs.result.has_iso ? cs.result.iso : 0);
 	u.viewer_tracked = s.viewer_tracked;

@@ -123,6 +123,24 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
 - The pro button is filled white while the panel is open. Grid = rule of
   thirds, 1 px, 28 % white.
 - Focus section is hidden on fixed-focus cameras.
+- Capture sizes, after Exposure, each a two-segment control like Depth plane
+  with the chosen size per eye in the header and one caption below. Every
+  option keeps the full field of view, both eyes full width (never a crop):
+  - PHOTO SIZE: Full (the camera's full still, e.g. 4096 × 3072; "Full
+    resolution, takes a few seconds") / Fast (the viewfinder frame, e.g.
+    1920 × 1440; "Viewfinder resolution, saved at once"). Default Fast.
+    Hidden when the camera has no still larger than the viewfinder (no v8
+    stills, e.g. the phone).
+  - VIDEO SIZE: Full (the largest stream mode; "Most detail") / Smooth (the
+    next smaller mode of the same field of view, e.g. 1280 × 960; "Smoother in
+    low light"). Default Full. Hidden when there is only one such mode.
+  Both are kept across launches. The capture chip shows the size the NEXT
+  photo or clip will have (the exposure while the panel is open, as drawn).
+- Full photos do not block the shutter: up to three photos may be outstanding
+  (one being saved, two waiting). While a Full photo waits for its still, the
+  hint pill reads "Saving full resolution…", or "Saving 2 full-resolution
+  photos…" when more than one is outstanding; a press beyond that shows "One
+  moment: still saving the last photos" for 2 s and takes nothing.
 
 ### Review and share (`Review`)
 - Top bar 72, scrim: back to camera, `3D` chip + time + camera, then 2D

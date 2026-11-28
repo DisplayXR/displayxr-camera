@@ -757,6 +757,42 @@ static void test_scroll_panel()
 	EXPECT(i.size() == 1 && i[0].kind == IntentKind::SetDepthGuide);
 }
 
+static void test_capture_sizes()
+{
+	// Hidden unless the camera offers both sizes (the Pro scene sets none).
+	Driver p(scene("Pro"));
+	Rect r;
+	EXPECT(!p.ui.control_rect(kCtlPhotoFull, &r) && !p.ui.control_rect(kCtlVideoSmooth, &r));
+	// The tablet's rear pair: two two-segment sections, the chosen size in the header.
+	State st = scene("ProSizes");
+	Driver d(st, 1280, 800, 1.0f);
+	EXPECT(d.ui.control_rect(kCtlPhotoFull, &r) && d.ui.control_rect(kCtlPhotoFast, &r));
+	EXPECT(d.ui.control_rect(kCtlVideoFull, &r) && d.ui.control_rect(kCtlVideoSmooth, &r));
+	auto has_text = [&](const std::string &t) {
+		for (const auto &ti : d.ui.layout_texts())
+			if (ti.text == t) return true;
+		return false;
+	};
+	EXPECT(has_text("PHOTO SIZE") && has_text("VIDEO SIZE"));
+	EXPECT(has_text("1920 \xC3\x97 1440"));  // Fast photo, Full video: the stream's size
+	EXPECT(has_text("Viewfinder resolution, saved at once"));
+	EXPECT(has_text("Most detail"));
+	// Taps (scrolling first when the panel is too short).
+	auto i = d.tap_ctl(kCtlPhotoFull);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::SetPhotoSize && i[0].value == (float)PhotoSize::Full);
+	i = d.tap_ctl(kCtlVideoSmooth);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::SetVideoSize && i[0].value == (float)VideoSize::Smooth);
+	// Full photo chosen: its size and caption.
+	d.st.pro.photo_size = PhotoSize::Full;
+	d.ui.update(d.st, d.t);
+	EXPECT(has_text("4096 \xC3\x97 3072"));
+	EXPECT(has_text("Full resolution, takes a few seconds"));
+	// One size missing hides that section only.
+	d.st.pro.video_smooth_w = 0;
+	d.ui.update(d.st, d.t);
+	EXPECT(!d.ui.control_rect(kCtlVideoSmooth, &r) && d.ui.control_rect(kCtlPhotoFull, &r));
+}
+
 static int stage_of(Ui &ui)
 {
 	// pro button in the rail? thumbnail in the rail? (rail = right 132 dp / bottom 132 dp)
@@ -1211,6 +1247,7 @@ int main()
 	test_input_robustness();
 	test_slider_cancel();
 	test_scroll_panel();
+	test_capture_sizes();
 	test_compact_rail();
 	test_portrait();
 	test_portrait_screens();
