@@ -160,12 +160,34 @@ still_wait_verdict(int64_t elapsed_ns, bool tearing_down);
 const char *
 still_wait_why(StillWait w);
 
-//! Show "Saving full resolution…": a still is being waited for, for a noticeable while.
+/*!
+ * Photos the shutter may have outstanding at once (one being saved and the
+ * ones waiting behind it): a Full still takes seconds, so the shutter is not
+ * blocked by one (David, 2026-11-28). The runtime takes one still at a time
+ * (CameraStream::request_still), so the app queues; a queued photo's full
+ * still is taken when the one before it is done. Beyond this, the press is
+ * refused with kStillQueueFullNotice.
+ */
+constexpr int kMaxPendingStills = 3;
+constexpr const char *kStillQueueFullNotice = "One moment: still saving the last photos";
+
+//! The shutter in Photo with @p pending photos outstanding: take (queue) it?
 inline bool
-still_wait_notice(bool waiting, int64_t elapsed_ns)
+still_queue_accepts(int pending)
 {
-	return waiting && elapsed_ns >= kStillNoticeAfterNs;
+	return pending < kMaxPendingStills;
 }
+
+/*!
+ * The viewfinder notice while Full photos are being saved: "" (none),
+ * "Saving full resolution…" (one, waited for longer than
+ * kStillNoticeAfterNs), "Saving 2 full-resolution photos…" (more than one
+ * outstanding, at once: the user pressed again).
+ * @param full_pending  Full photos outstanding (being saved + queued)
+ * @param waiting_ns    how long the one being saved has waited for its still (0 = not waiting)
+ */
+std::string
+still_saving_notice(int full_pending, int64_t waiting_ns);
 
 //! Which pixels a still is made from (review #10).
 enum class StillSource

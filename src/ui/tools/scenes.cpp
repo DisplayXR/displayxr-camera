@@ -124,6 +124,17 @@ std::vector<Scene> scenes()
 		v.push_back({"FrontCameraPro", "", "Pro", s});
 	}
 	{
+		// The tablet's rear pair: both capture sizes offered (Fast photo, Full video).
+		State s;
+		for (const Scene &e : v)
+			if (e.name == "Pro") s = e.state;
+		s.pro.photo_size = PhotoSize::Fast;
+		s.pro.photo_full_w = 4096, s.pro.photo_full_h = 3072, s.pro.photo_fast_w = 1920, s.pro.photo_fast_h = 1440;
+		s.pro.video_size = VideoSize::Full;
+		s.pro.video_full_w = 1920, s.pro.video_full_h = 1440, s.pro.video_smooth_w = 1280, s.pro.video_smooth_h = 960;
+		v.push_back({"ProSizes", "", "Pro", s});
+	}
+	{
 		// A device with a front pair only (a phone): no flip button.
 		State s = main_state();
 		s.camera_name = "Front camera";

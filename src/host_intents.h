@@ -40,6 +40,7 @@ struct HostCommands
 	bool shutter = false;        //!< take a still (Photo) / start or stop recording (Video): the mode is host->mode
 	bool pause_resume = false;   //!< recording: pause or resume
 	bool open_review = false;    //!< the thumbnail was tapped (the Review screen is the next stage)
+	bool sizes_changed = false;  //!< host->sizes changed (Pro panel): save them; apply the video size
 	std::vector<std::string> log; //!< one line per intent (WARN: user actions are rare)
 };
 

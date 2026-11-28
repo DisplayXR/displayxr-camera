@@ -88,6 +88,20 @@ apply_intents(const std::vector<camui::Intent> &intents,
 			c.log.push_back(host->keep_originals ? "ui: keep originals on (not written yet: the raw pair is a later stage)"
 			                                     : "ui: keep originals off");
 			break;
+		case camui::IntentKind::SetPhotoSize: {
+			const PhotoSize ps = (int)it.value == (int)camui::PhotoSize::Full ? PhotoSize::Full : PhotoSize::Fast;
+			c.sizes_changed = c.sizes_changed || ps != host->sizes.photo;
+			host->sizes.photo = ps;
+			c.log.push_back(ps == PhotoSize::Full ? "ui: photo size Full" : "ui: photo size Fast");
+			break;
+		}
+		case camui::IntentKind::SetVideoSize: {
+			const StreamSize vs = (int)it.value == (int)camui::VideoSize::Smooth ? StreamSize::Smooth : StreamSize::Full;
+			c.sizes_changed = c.sizes_changed || vs != host->sizes.video;
+			host->sizes.video = vs;
+			c.log.push_back(vs == StreamSize::Smooth ? "ui: video size Smooth" : "ui: video size Full");
+			break;
+		}
 		case camui::IntentKind::Shutter:
 			c.shutter = true;
 			c.log.push_back(host->mode == camui::Mode::Video

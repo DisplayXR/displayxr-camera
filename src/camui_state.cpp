@@ -37,6 +37,14 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.thumbnail_available = host.thumbnail;
 	s.thumbnail_aspect = host.thumbnail_aspect > 0 ? host.thumbnail_aspect : 1.0f;
 	s.notice = host.notice;
+	// The chip shows the size the NEXT photo or clip will have (capture_settings.h).
+	{
+		uint32_t w = 0, h = 0;
+		next_capture_size(host.mode == camui::Mode::Photo, host.sizes, in.sizes, &w, &h);
+		if (w > 0) {
+			s.capture_text = format_per_eye(w, h);
+		}
+	}
 
 	// Reticle: canvas -> the UI's picture rect; hidden when it falls outside.
 	if (in.reticle.visible && pic.w > 0 && pic.h > 0) {
@@ -97,6 +105,17 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.pro.grid = host.grid;
 	s.pro.keep_originals = host.keep_originals;
 	s.pro.depth_guide = host.depth_guide;
+	// Capture sizes: a section only when the camera offers both of its sizes.
+	s.pro.photo_size = host.sizes.photo == PhotoSize::Full ? camui::PhotoSize::Full : camui::PhotoSize::Fast;
+	if (in.sizes.still.w > 0 && in.sizes.stream.w > 0) {
+		s.pro.photo_full_w = in.sizes.still.w, s.pro.photo_full_h = in.sizes.still.h;
+		s.pro.photo_fast_w = in.sizes.stream.w, s.pro.photo_fast_h = in.sizes.stream.h;
+	}
+	s.pro.video_size = host.sizes.video == StreamSize::Smooth ? camui::VideoSize::Smooth : camui::VideoSize::Full;
+	if (in.sizes.smooth.w > 0 && in.sizes.full.w > 0) {
+		s.pro.video_full_w = in.sizes.full.w, s.pro.video_full_h = in.sizes.full.h;
+		s.pro.video_smooth_w = in.sizes.smooth.w, s.pro.video_smooth_h = in.sizes.smooth.h;
+	}
 	// The approved Pro mock-up hides the meter and reticle while the panel is open.
 	if (host.pro_open) {
 		s.meter.visible = false;

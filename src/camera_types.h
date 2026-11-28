@@ -155,6 +155,10 @@ struct CameraStats
 	std::string path_why;        //!< why this path (one line)
 	ModeDesc mode;               //!< the stream's mode (the default on v7)
 	bool mode_chained = false;   //!< asked for explicitly
+	// The sizes the user can choose (Pro panel), for the open camera; w == 0 = none.
+	ModeDesc full_mode;          //!< Video Full: the largest STREAM mode
+	ModeDesc smooth_mode;        //!< Video Smooth (none: the option is hidden)
+	ModeDesc still_mode;         //!< Photo Full: the full still (none: Fast photos only, the option is hidden)
 	RawCalibration raw_calib;    //!< RAW path: the runtime's RAW calibration of the stream's mode
 	Rectification rect;          //!< RAW path: the rectification applied (incl. the vertical refinement: rect.v_offset / v_slope)
 	RefinementReport refinement; //!< RAW path: the service's latest vertical refinement, as reported

@@ -321,6 +321,14 @@ CameraStream::card_action()
 }
 
 void
+CameraStream::set_stream_size(StreamSize size)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	stream_size_ = size;
+	wake_cv_.notify_all();
+}
+
+void
 CameraStream::set_gate(bool permission_granted, bool permission_permanently_denied, bool session_visible)
 {
 	std::lock_guard<std::mutex> lk(mutex_);
@@ -893,7 +901,22 @@ CameraStream::open_stream(Facing want, double now)
 				refused.push_back(rm.second);
 			}
 		}
-		const std::vector<ModeDesc> ranked = rank_stream_modes(ms, refused, def);
+		StreamSize size;
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			size = stream_size_;
+		}
+		const std::vector<ModeDesc> ranked = rank_stream_modes(ms, refused, def, size);
+		ModeDesc want_full, want_smooth;
+		{
+			std::vector<ModeDesc> all = ms;
+			if (all.empty()) {
+				all.push_back(def);
+			}
+			const ModeChoice f = choose_stream_mode(all), sm = choose_smooth_mode(all);
+			want_full = f.found ? f.mode : def;
+			want_smooth = sm.found ? sm.mode : ModeDesc();
+		}
 		const PathFacts &facts = cand_facts[pick];
 
 		size_t mode_i = 0;
@@ -1042,6 +1065,21 @@ CameraStream::open_stream(Facing want, double now)
 		}
 		last_start_failure_.clear();
 		start_ns_ = mono_ns();
+		// Never crop (camera_modes.h): every option is the full field of view.
+		// Only the default can be another (it is what a stream gets when no
+		// mode can be asked for); say so.
+		if (!same_field_of_view(mode, want_full)) {
+			LOGW("camera: \"%s\": %s is NOT the full field of view of %s (the default: no other mode could be opened)",
+			     cam.displayName, describe(mode).c_str(), describe(want_full).c_str());
+		}
+		ModeDesc still_mode;
+		if (v8_) {
+			const ModeChoice sc = choose_still_mode(ms, mode);
+			still_mode = sc.found ? sc.mode : ModeDesc();
+			LOGW("camera: \"%s\": %s; video %s: Full %ux%u, Smooth %s", cam.displayName, sc.why.c_str(),
+			     size == StreamSize::Smooth ? "Smooth" : "Full", want_full.w, want_full.h,
+			     want_smooth.w > 0 ? describe(want_smooth).c_str() : "none");
+		}
 		LOGW("camera: stream started on \"%s\" (%s, %s %ux%u per eye) in %.0f ms", cam.displayName,
 		     want == Facing::Front ? "front" : "rear", raw ? "RAW" : "RECTIFIED", mode.w, mode.h, (start_ns_ - t0) / 1e6);
 
@@ -1096,6 +1134,9 @@ CameraStream::open_stream(Facing want, double now)
 		raw_ = raw;
 		mode_ = mode;
 		mode_chained_ = chain;
+		mode_full_ = want_full;
+		mode_smooth_ = want_smooth;
+		open_size_ = size;
 		rect_ = raw ? std::make_shared<const Rectification>(rect) : nullptr;
 		raw_cal_ = rcal;
 		ramp_ = CorrectionRamp();
@@ -1120,6 +1161,10 @@ CameraStream::open_stream(Facing want, double now)
 		stats_.path_why = why;
 		stats_.mode = mode;
 		stats_.mode_chained = chain;
+		stats_.full_mode = want_full;
+		stats_.smooth_mode = want_smooth;
+		stats_.still_mode = still_mode;
+		still_mode_ = still_mode;
 		stats_.raw_calib = raw ? rcal : RawCalibration();
 		stats_.rect = raw ? rect : Rectification();
 		stats_.refinement = raw ? refinement_ : RefinementReport();
@@ -1141,6 +1186,7 @@ CameraStream::open_stream(Facing want, double now)
 void
 CameraStream::close_stream(double now)
 {
+	size_reopen_logged_ = false;
 	if (map_ != nullptr) {
 		munmap(map_, map_size_);
 		map_ = nullptr;
@@ -1521,7 +1567,14 @@ CameraStream::service_still()
 		return;
 	}
 	XrStereoCameraStillRequestDXR req = {XR_TYPE_STEREO_CAMERA_STILL_REQUEST_DXR};
-	req.eyeExtent = {0, 0}; // the largest STILL mode
+	ModeDesc sm;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		sm = still_mode_;
+	}
+	// The Full photo size (the stream's field of view, camera_modes.h); none
+	// listed: {0, 0}, the largest STILL mode.
+	req.eyeExtent = {(int32_t)sm.w, (int32_t)sm.h};
 	req.output = raw_ ? XR_STEREO_CAMERA_OUTPUT_RAW_DXR : XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
 	req.format = XR_STEREO_CAMERA_FORMAT_NV12_DXR;
 	uint64_t id = 0;
@@ -1536,8 +1589,8 @@ CameraStream::service_still()
 		still_done(std::move(res));
 		return;
 	}
-	LOGW("camera: still requested (id %llu, %s, NV12, largest still mode)", (unsigned long long)id,
-	     raw_ ? "RAW" : "RECTIFIED");
+	LOGW("camera: still requested (id %llu, %s, NV12, %ux%u per eye%s)", (unsigned long long)id, raw_ ? "RAW" : "RECTIFIED",
+	     sm.w, sm.h, sm.w == 0 ? ": the largest still mode" : "");
 	std::lock_guard<std::mutex> lk(mutex_);
 	if (still_ticket_ == 0) {
 		// Cancelled while the request was being made: release it right away, once.
@@ -1716,6 +1769,23 @@ CameraStream::run()
 		{
 			std::lock_guard<std::mutex> lk(mutex_);
 			close_now = stream_ != XR_NULL_HANDLE && ctl_.should_close();
+			if (stream_ != XR_NULL_HANDLE && !close_now && stream_size_ != open_size_) {
+				// The user chose another video size: reopen when it asks for another
+				// mode than the one the stream was opened for (never in a loop: a
+				// stream that could not get its mode is not reopened for it).
+				auto want_of = [this](StreamSize z) -> const ModeDesc & {
+					return z == StreamSize::Smooth && mode_smooth_.w > 0 ? mode_smooth_ : mode_full_;
+				};
+				const ModeDesc &want = want_of(stream_size_), &had = want_of(open_size_);
+				if (want.w != had.w || want.h != had.h) {
+					if (!size_reopen_logged_) {
+						LOGW("camera: video size %s: reopening at %ux%u per eye",
+						     stream_size_ == StreamSize::Smooth ? "Smooth" : "Full", want.w, want.h);
+						size_reopen_logged_ = true;
+					}
+					close_now = true;
+				}
+			}
 			open_now = stream_ == XR_NULL_HANDLE && ctl_.should_open(now);
 			want = ctl_.wanted();
 		}

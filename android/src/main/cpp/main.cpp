@@ -54,6 +54,7 @@
 #include "debug_hud.h"
 #include "depth_math.h"
 #include "focus_controller.h"
+#include "capture_settings.h"
 #include "host_intents.h"
 #include "log.h"
 #include "nv12_pair_source.h"
@@ -124,7 +125,13 @@ std::atomic<bool> g_natural_portrait{true};
 //! orientation (sensorLandscape / sensorPortrait); a process-lifetime fact.
 std::atomic<int> g_required_class{-1};
 //! The hint pill while the runtime does not weave 3D for the screen as held.
-const char *const kSavingFullRes = "Saving full resolution…";
+//! The capture sizes file (capture_settings.h), in the app's private storage.
+std::string
+settings_path()
+{
+	return g_files_dir.empty() ? std::string() : g_files_dir + "/capture_settings.txt";
+}
+
 const char *const kNoStereoHere = "3D is not available in this orientation: showing 2D";
 std::atomic<bool> g_permission{false};
 std::atomic<bool> g_permission_denied{false}; //!< "don't ask again": only the settings page can grant it
@@ -1545,6 +1552,12 @@ struct Run
 			g_reticle_serial++;
 		}
 		apply_focus_commands(c);
+		if (c.sizes_changed) {
+			if (!save_settings(settings_path(), g_host_ui.sizes)) {
+				LOGW("capture sizes: could not be saved to %s", settings_path().c_str());
+			}
+			g_camera->set_stream_size(g_host_ui.sizes.video);
+		}
 		if (c.shutter) {
 			on_shutter();
 		}
@@ -1741,8 +1754,11 @@ struct Run
 			return;
 		}
 		if (g_host_ui.mode == camui::Mode::Photo) {
-			if (g_still.busy()) {
-				LOGW("still: still being taken: shutter ignored");
+			if (!g_still.can_shoot()) {
+				// kMaxPendingStills outstanding: say so, take nothing (still_logic.h).
+				LOGW("still: %d photos outstanding: shutter refused", g_still.pending());
+				g_host_ui.notice = kStillQueueFullNotice;
+				notice_until_ns = mono_ns() + 2000000000LL;
 				return;
 			}
 			ShotContext ctx;
@@ -1750,6 +1766,10 @@ struct Run
 				LOGW("still: NOT taken: no camera picture yet");
 				g_feedback = (int)CaptureFeedback::Failed;
 				return;
+			}
+			{
+				std::lock_guard<std::mutex> lk(g_ui_mutex);
+				ctx.full_resolution = effective_photo_size(g_host_ui.sizes, g_ui_inputs.sizes) == PhotoSize::Full;
 			}
 			if (g_still.shoot(ctx)) {
 				g_feedback = (int)CaptureFeedback::StillTaken; // sound + tap at the press (review #18)
@@ -1887,10 +1907,12 @@ struct Run
 			g_host_ui.notice = notice;
 			notice_until_ns = mono_ns() + 4000000000LL;
 			g_feedback = (int)CaptureFeedback::RecordingStopped;
-		} else if (g_still.saving_full_resolution(mono_ns())) {
-			// The shutter fired at the press; the full-resolution still is still on
-			// its way (still_logic.h: waited for, never a timeout to a stream frame).
-			g_host_ui.notice = kSavingFullRes; // for as long as it holds
+		} else if (notice_until_ns != 0 && mono_ns() < notice_until_ns) {
+			// a timed notice (the shutter refused, a clip stopped) holds its time
+		} else if (const std::string saving = g_still.saving_notice(mono_ns()); !saving.empty()) {
+			// The shutter fired at the press; Full stills are still on their way
+			// (still_logic.h: waited for, never a timeout to a stream frame).
+			g_host_ui.notice = saving; // for as long as it holds
 			notice_until_ns = 0;
 		} else if (g_wrong_3d) {
 			g_host_ui.notice = kNoStereoHere; // for as long as it holds
@@ -2485,6 +2507,11 @@ struct Run
 			LOGW("launch intent: no %s camera is listed: ignored", facing == Facing::Front ? "front" : "rear");
 			facing = g_camera->stats().facing;
 		}
+		// The capture sizes the user chose, kept across launches (capture_settings.h).
+		g_host_ui.sizes = load_settings(settings_path());
+		LOGW("capture sizes: photo %s, video %s", g_host_ui.sizes.photo == PhotoSize::Full ? "Full" : "Fast",
+		     g_host_ui.sizes.video == StreamSize::Smooth ? "Smooth" : "Full");
+		g_camera->set_stream_size(g_host_ui.sizes.video);
 		g_camera->start(facing);
 		init_capture();
 		init_review();

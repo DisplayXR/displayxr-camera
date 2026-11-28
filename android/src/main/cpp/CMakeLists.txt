@@ -84,6 +84,7 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/stereo_rectify.cpp
     ${REPO_ROOT}/src/still_capture.cpp
     ${REPO_ROOT}/src/still_logic.cpp
+    ${REPO_ROOT}/src/capture_settings.cpp
     ${REPO_ROOT}/src/thumbnail.cpp
     ${REPO_ROOT}/src/ui_inputs.cpp
     ${REPO_ROOT}/src/video_recorder.cpp

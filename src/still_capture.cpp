@@ -160,22 +160,47 @@ StillCapture::destroy()
 	cmd_ = VK_NULL_HANDLE;
 	std::lock_guard<std::mutex> lk(mutex_);
 	gate_.reset();
-	busy_ = false;
-	have_shot_ = false;
+	queue_.clear();
+	pending_ = full_pending_ = 0;
 }
 
 bool
 StillCapture::shoot(const ShotContext &ctx)
 {
-	if (busy_.exchange(true)) {
-		LOGW("still: the shutter was pressed while a still is being taken: ignored");
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (!still_queue_accepts(pending_)) {
+		LOGW("still: the shutter was pressed with %d photos outstanding: refused", pending_);
 		return false;
 	}
-	std::lock_guard<std::mutex> lk(mutex_);
-	shot_ = ctx;
-	have_shot_ = true;
+	queue_.push_back(ctx);
+	pending_++;
+	if (ctx.full_resolution) {
+		full_pending_++;
+	}
+	if (pending_ > 1) {
+		LOGW("still: queued behind %d photo(s) being saved (%s)", pending_ - 1, ctx.full_resolution ? "Full" : "Fast");
+	}
 	cv_.notify_all();
 	return true;
+}
+
+int
+StillCapture::pending() const
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	return pending_;
+}
+
+std::string
+StillCapture::saving_notice(int64_t now_ns) const
+{
+	int full;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		full = full_pending_;
+	}
+	const int64_t t0 = wait_t0_ns_.load();
+	return still_saving_notice(full, t0 != 0 ? now_ns - t0 : 0);
 }
 
 void
@@ -404,18 +429,20 @@ StillCapture::run()
 		ShotContext ctx;
 		{
 			std::unique_lock<std::mutex> lk(mutex_);
-			cv_.wait(lk, [this] { return quit_.load() || have_shot_; });
-			if (!have_shot_) {
+			cv_.wait(lk, [this] { return quit_.load() || !queue_.empty(); });
+			if (queue_.empty()) {
 				return; // quit, nothing pending
 			}
-			ctx = shot_;
-			shot_ = ShotContext();
-			have_shot_ = false;
+			ctx = queue_.front();
+			queue_.pop_front();
 		}
+		// At the tear-down the photos still queued are saved too, each from its
+		// stream frame at once (still_wait_verdict: TearingDown).
 		take(ctx);
-		busy_ = false;
-		if (quit_) {
-			return;
+		std::lock_guard<std::mutex> lk(mutex_);
+		pending_--;
+		if (ctx.full_resolution) {
+			full_pending_--;
 		}
 	}
 }
@@ -436,11 +463,12 @@ StillCapture::take(const ShotContext &ctx)
 		return;
 	}
 
-	// 1. The full-resolution still, for as long as the runtime is taking it
+	// 1. Full: the full-resolution still, for as long as the runtime is taking it
 	//    (still_logic.h: a failure, a closed stream or the tear-down end it early).
+	//    Fast (capture_settings.h): the stream frame on screen, at once.
 	StillResult still;
-	std::string why;
-	const uint64_t ticket = camera_->request_still(&why);
+	std::string why = "Fast photo size: the stream frame";
+	const uint64_t ticket = ctx.full_resolution ? camera_->request_still(&why) : 0;
 	bool got = false;
 	if (ticket != 0) {
 		const int64_t w0 = now_ns();
@@ -475,7 +503,14 @@ StillCapture::take(const ShotContext &ctx)
 	bool still_usable = false;
 	if (same_stream) {
 		const uint32_t W = still.frame->width / 2, H = still.frame->height;
-		if (still.raw) {
+		if (!same_field_of_view(W, H, ctx.frame->width / 2, ctx.frame->height)) {
+			// Never crop (camera_modes.h): a still of another field of view than the
+			// stream's is not stored (it never should come: the request names one).
+			char b[128];
+			std::snprintf(b, sizeof(b), "the still (%ux%u per eye) is not the stream's field of view (%ux%u)", W, H,
+			              ctx.frame->width / 2, ctx.frame->height);
+			how = b;
+		} else if (still.raw) {
 			const Rectification view = ctx.frame->rect ? *ctx.frame->rect : Rectification();
 			still_usable = still_rectification(view, still.raw_cal, W, H, &still_rect, &how);
 		} else {
@@ -513,7 +548,11 @@ StillCapture::take(const ShotContext &ctx)
 		}
 	}
 	if (choice.source == StillSource::StreamFrame) {
-		LOGW("still: storing the stream frame on screen instead of a full-resolution still: %s", choice.why.c_str());
+		if (ctx.full_resolution) {
+			LOGW("still: storing the stream frame on screen instead of a full-resolution still: %s", choice.why.c_str());
+		} else {
+			LOGW("still: Fast: the stream frame on screen");
+		}
 		frame = ctx.frame;
 		result = frame->result;
 		runtime_cal = frame->calib;

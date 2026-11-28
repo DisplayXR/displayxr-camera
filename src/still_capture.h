@@ -10,7 +10,9 @@
  *
  * A shutter that was pressed gives a correct file or a reported failure,
  * never a file from an unwritten buffer (review #1):
- *  - pixels: the full-resolution still; when there is none (a v7 runtime, a
+ *  - pixels (Photo Fast, capture_settings.h): the stream frame on screen at
+ *    the shutter, saved at once;
+ *  - pixels (Photo Full): the full-resolution still; when there is none (a v7 runtime, a
  *    refused or failed request, a stream that closed: the app left the
  *    foreground or the camera was switched, the tear-down, a runtime silent
  *    for 20 s, another stream; still_logic.h still_wait_verdict) or it
@@ -25,6 +27,10 @@
  *    does not depend on later frames. When no frame takes the job within 1.5 s
  *    (the app left the foreground, the tear-down) or the GPU objects cannot be
  *    had, the same map runs on the CPU (thumbnail.h rectify_to_rgba).
+ *
+ * Queue. A Full still takes seconds; the shutter queues photos behind it
+ * (still_logic.h kMaxPendingStills, one at a time to the runtime), and the
+ * tear-down saves the queued ones from their stream frames.
  *
  * Threads. shoot / record / submitted: the render thread. Everything else
  * (the runtime wait, the copies, the CPU fallback, JPEG, the file) runs on
@@ -41,6 +47,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -57,22 +64,23 @@ public:
 	void
 	destroy();
 
+	//! Photos outstanding (being saved + queued).
+	int
+	pending() const;
+	//! The shutter would be taken now (still_logic.h kMaxPendingStills).
 	bool
-	busy() const
+	can_shoot() const
 	{
-		return busy_.load();
+		return still_queue_accepts(pending());
 	}
 
-	//! Show "Saving full resolution…" (any thread): the runtime's still is being
-	//! waited for, for longer than still_logic.h kStillNoticeAfterNs.
-	bool
-	saving_full_resolution(int64_t now_ns) const
-	{
-		const int64_t t0 = wait_t0_ns_.load();
-		return still_wait_notice(t0 != 0, now_ns - t0);
-	}
+	//! The viewfinder notice while Full photos are being saved ("" = none; any
+	//! thread; still_logic.h still_saving_notice).
+	std::string
+	saving_notice(int64_t now_ns) const;
 
-	//! The shutter (render thread). False when a still is already being taken.
+	//! The shutter (render thread): queue a photo. False when kMaxPendingStills
+	//! are outstanding.
 	bool
 	shoot(const ShotContext &ctx);
 
@@ -110,12 +118,12 @@ private:
 
 	std::thread thread_;
 	std::atomic<bool> quit_{false};
-	std::atomic<bool> busy_{false};
 	std::atomic<int64_t> wait_t0_ns_{0}; //!< CLOCK_MONOTONIC of the still request while waiting for it, else 0
 	mutable std::mutex mutex_;
 	std::condition_variable cv_;
-	bool have_shot_ = false;
-	ShotContext shot_;
+	std::deque<ShotContext> queue_; //!< photos waiting behind the one being saved (mutex_)
+	int pending_ = 0;               //!< queued + being saved (mutex_)
+	int full_pending_ = 0;          //!< ... of them Full (mutex_)
 
 	// GPU job (mutex_ for the gate and draw_; the objects are the worker's).
 	GpuJobGate gate_;

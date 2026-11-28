@@ -43,6 +43,7 @@
 #pragma once
 
 #include "camera_types.h"
+#include "capture_settings.h"
 #include "convergence.h"
 #include "focus_controller.h"
 #include "view_math.h"
@@ -115,6 +116,7 @@ struct UiInputs
 {
 	std::string camera_name;  //!< "Rear camera" / "Front camera" (the UI's words; no device names)
 	std::string capture_text; //!< "1920 × 1440 per eye": the STREAM's size (its mode)
+	SizeOffer sizes;          //!< the capture sizes the open camera offers (the chip shows the NEXT capture's, camui_state.h)
 	std::string exposure_text; //!< "1/30 s · ISO 725" (the pro panel's chip); empty = unknown
 	bool viewer_tracked = false;
 	bool can_flip = true; //!< both facings listed (the flip button); false on a one-facing device
