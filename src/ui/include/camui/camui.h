@@ -90,6 +90,9 @@ struct ReviewState {
 	bool playing = false;                  // clips: the play / pause button beside the scrubber
 	bool can_open_in_player = true;        // false hides "Open in Player"
 	bool post_available = true;            // false: "Post to Gallery" dimmed; a tap still emits PostToGallery
+	bool post_busy = false;                // a post of this capture runs: the button shows post_label and a close
+	                                       // icon; a tap (PostToGallery) cancels it
+	std::string post_label;                // "" = "Post to Gallery"; e.g. "Uploading… 42 %" while busy
 	bool has_prev = false, has_next = false;  // a newer / an older capture: edge arrows, and swipes
 	bool confirm_delete = false;           // the delete confirmation card (modal)
 	std::string notice;                    // a one-line pill above the bottom bar ("" = none)

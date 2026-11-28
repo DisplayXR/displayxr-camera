@@ -134,8 +134,10 @@ T=$(now_dev); wake; review player
 if L=$(wait_log "$T" "review: open in the player" 5); then pass "Open in Player" "${L##*review: }"
 	sleep 3; ad shell am start -n "$PKG/.MainActivity" >/dev/null; sleep 2 # back to the camera
 else skip "Open in Player" "no player installed / not resolvable (the button is hidden then)"; fi
-step "Post to Gallery: coming soon (no upload)" post "review: post to gallery \(coming soon\)" 5
 step "newer capture (the clip)" prev "review: newer: " 5
+# On the CLIP only: v1 posts stills, so this never uploads (tools/device_post_check.sh
+# checks the still upload, against the mock gallery).
+step "Post to Gallery on a clip: video is coming (no upload)" post "review: post to gallery: a clip" 5
 dump review_before_delete
 
 # ---- 3. delete both test captures from Review ----------------------------------------

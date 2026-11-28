@@ -50,6 +50,11 @@ struct ReviewPlatform
 	std::function<void(const std::string &path)> dequeue_publish;
 	//! ACTION_VIEW in the player app. Render thread.
 	std::function<void(const std::string &uri, const std::string &mime)> open_player;
+	//! Post to Gallery: hand a published still to the activity's poster
+	//! (GalleryPoster.kt, its own thread). Render thread.
+	std::function<void(const std::string &uri, const std::string &name, const std::string &mime)> post_to_gallery;
+	//! Stop the post in progress. Render thread.
+	std::function<void()> cancel_post;
 	//! The app's own items in DCIM/DisplayXR, newest first: one per line,
 	//! "uri\tname\tmime\tdate_taken_ms". Loader thread.
 	std::function<std::string()> list_gallery;
@@ -99,6 +104,17 @@ public:
 	set_player_available(bool stills, bool clips)
 	{
 		model_.set_player_available(stills, clips);
+	}
+	//! The poster's progress / outcome (render thread; polled from the activity's reports).
+	void
+	post_progress(const std::string &label)
+	{
+		model_.post_progress(label);
+	}
+	void
+	post_finished(const std::string &notice, double now)
+	{
+		model_.post_finished(notice, now);
 	}
 	//! Decode stills at most this wide per eye (the tile's width).
 	void

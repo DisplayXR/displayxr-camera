@@ -22,6 +22,8 @@
 //      ContentResolver for native (openForRead / deleteUri), Open in Player
 //      (ACTION_VIEW to the DisplayXR Media Player, hidden when it is not
 //      installed), and the back key while Review is open.
+//   8. Post to Gallery (stage 4): native's requests to gallery.GalleryPoster
+//      (its own thread, process-wide), its progress back to native.
 // The DisplayXR client library (androidx.startup) wakes the runtime; nothing
 // to call from here.
 
@@ -169,6 +171,14 @@ class MainActivity : NativeActivity() {
         @JvmStatic private external fun nativeOnPublished(path: String, name: String, uri: String, ok: Boolean)
         @JvmStatic private external fun nativeNameVariant(name: String, n: Int): String
         @JvmStatic private external fun nativeCopyFastStart(src: String, dstFd: Int): Boolean
+        // ---- Post to Gallery (gallery/GalleryPoster.kt) ----
+        @JvmStatic private external fun nativeStripForUpload(srcFd: Int, dstPath: String): String
+        @JvmStatic private external fun nativeOnPostState(active: Boolean, label: String, notice: String)
+
+        private val posterNative = object : com.displayxr.camera.gallery.GalleryPoster.Native {
+            override fun state(active: Boolean, label: String, notice: String) = nativeOnPostState(active, label, notice)
+            override fun strip(fd: Int, dst: String): String = nativeStripForUpload(fd, dst)
+        }
 
         @Volatile private var publisherStarted = false
 
@@ -303,6 +313,7 @@ class MainActivity : NativeActivity() {
     private external fun nativeReviewBack()
     private external fun nativeTakePlayerRequest(): String?
     private external fun nativeSetPlayerAvailable(stills: Boolean, clips: Boolean)
+    private external fun nativeTakePostRequest(): String?
 
     private val locationOnScreen = IntArray(2)
     private var lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
@@ -322,6 +333,7 @@ class MainActivity : NativeActivity() {
                 val fb = nativeTakeFeedback()
                 if (fb != 0) shutterFeedback(fb)
                 nativeTakePlayerRequest()?.let { openInPlayer(it) }
+                nativeTakePostRequest()?.let { postRequest(it) }
             } catch (_: Throwable) {
             }
             val now = frameTimeNanos / 1_000_000
@@ -581,6 +593,15 @@ class MainActivity : NativeActivity() {
         try { nativeSetPlayerAvailable(takes("image/jpeg"), takes("video/mp4")) } catch (_: Throwable) {}
     }
 
+    // "post\nuri\nname\nmime" or "cancel", from Review's Post to Gallery button.
+    private fun postRequest(req: String) {
+        val p = req.split('\n')
+        when {
+            p[0] == "cancel" -> com.displayxr.camera.gallery.GalleryPoster.cancel()
+            p[0] == "post" && p.size >= 4 -> com.displayxr.camera.gallery.GalleryPoster.start(p[1], p[2], p[3])
+        }
+    }
+
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (event.keyCode == android.view.KeyEvent.KEYCODE_BACK) {
             val review = try { nativeReviewOpen() } catch (_: Throwable) { false }
@@ -640,6 +661,7 @@ class MainActivity : NativeActivity() {
         pushAudioPermission()
         appContext = applicationContext
         startPublisher(this)
+        com.displayxr.camera.gallery.GalleryPoster.init(this, posterNative)
         // Before the first frame: the class the camera needed last time; on the
         // first launch landscape (the app's first layout), turned once the
         // runtime says which way the stereo pair lies.
@@ -683,6 +705,7 @@ class MainActivity : NativeActivity() {
         pushPermission() // it may have changed in the settings while we were away
         pushAudioPermission()
         pushPlayerAvailable()
+        com.displayxr.camera.gallery.GalleryPoster.resumed(this) // a claim page held while away opens now
         if (!pollRunning) {
             lastRect = intArrayOf(Int.MIN_VALUE, Int.MIN_VALUE, -1, -1, -1, -1, -1)
             lastHud = null
@@ -694,6 +717,7 @@ class MainActivity : NativeActivity() {
     override fun onPause() {
         try { nativeResetInput() } catch (_: Throwable) {}
         pollRunning = false
+        com.displayxr.camera.gallery.GalleryPoster.paused()
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         super.onPause()
     }

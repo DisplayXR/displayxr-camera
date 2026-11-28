@@ -66,6 +66,9 @@ build-host && cmake --build build-host && ctest --test-dir build-host`.
 - Anything that needs a person's face or eyes in front of the device: ask the
   user first.
 - Uninstall or close what you launched when done.
+- After a reinstall the runtime's camera-consent dialog (CameraConsentActivity)
+  comes back and needs a person: device scripts detect it and stop with a clear
+  message (tools/device_post_check.sh) rather than wait for a first frame.
 
 ## Working rules
 

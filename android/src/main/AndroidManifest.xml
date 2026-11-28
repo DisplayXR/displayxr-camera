@@ -27,12 +27,21 @@
         </intent>
         <!-- Review's "Open in Player": the DisplayXR Media Player (hidden when absent). -->
         <package android:name="com.displayxr.mediaplayer_vk_android" />
+        <!-- Post to Gallery opens the claim page in a browser, the DisplayXR Browser
+             when installed (found by its manifest meta-data, gallery/GalleryPoster.kt). -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
     </queries>
 
     <!-- The runtime checks that the APP holds CAMERA before it hands it frames
          (XR_DXR_stereo_camera §7.1.2 row 4), although the app opens nothing. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Post to Gallery (HTTPS only; cleartext to localhost in debug builds: res/xml/network_security_config.xml). -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- Video sound: asked on the first video start; a refusal records silent clips. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -43,7 +52,9 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="DisplayXR Camera">
+        android:label="DisplayXR Camera"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:usesCleartextTraffic="false">
 
         <!--
             ONE OpenXR instance does both jobs: it creates the session that

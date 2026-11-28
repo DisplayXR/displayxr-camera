@@ -5,6 +5,7 @@
 #include "exif.h"
 #include "tiff.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -522,6 +523,218 @@ StillFile read_still(Bytes file) {
 		f.status = ReadStatus::NotOurs;
 	}
 	return f;
+}
+
+// ------------------------------------------------------------- shareable copy
+
+bool rewrite_still_xmp(Bytes in, const std::string& packet, std::vector<uint8_t>& out, std::string* error) {
+	out.clear();
+	const StillFile before = read_still(in);
+	if (before.status == ReadStatus::Invalid) { fail(error, "not a readable still: " + before.error); return false; }
+	const uint8_t* b = in.data;
+	const size_t n = in.size;
+	std::vector<Segment> segs;
+	size_t sos = 0;
+	std::string err;
+	if (!scanHeader(b, n, segs, sos, err)) { fail(error, err); return false; }
+	const Segment* xmp = nullptr;
+	const Segment* mpf = nullptr;
+	for (const Segment& s : segs) {
+		if (!xmp && s.marker == 0xE1 && payloadStarts(b, s, kXmpSig, sizeof(kXmpSig))) xmp = &s;
+		if (!mpf && s.marker == 0xE2 && payloadStarts(b, s, kMpfSig, 4)) mpf = &s;
+	}
+	if (!xmp) { fail(error, "no XMP segment in image 0"); return false; }
+	std::vector<uint8_t> payload(kXmpSig, kXmpSig + sizeof(kXmpSig));  // includes the NUL
+	payload.insert(payload.end(), packet.begin(), packet.end());
+	std::vector<uint8_t> seg;
+	if (!appendSegment(seg, 0xE1, payload)) { fail(error, "XMP packet over 64 KB"); return false; }
+	const int64_t delta = (int64_t)seg.size() - (int64_t)(xmp->end - xmp->pos);
+	if ((int64_t)n + delta > (int64_t)0xFFFFFFFFll) { fail(error, "file over 4 GB (MPF offsets are 32-bit)"); return false; }
+
+	out.reserve((size_t)((int64_t)n + delta));
+	out.insert(out.end(), b, b + xmp->pos);
+	out.insert(out.end(), seg.begin(), seg.end());
+	out.insert(out.end(), b + xmp->end, b + n);
+
+	if (mpf) {
+		// Where the MPF TIFF header is now, and how far the images after image 0 moved
+		// relative to it: both move with the XMP segment when it comes first (offsets
+		// unchanged), only the images move when it comes after the MPF segment.
+		const bool xmpFirst = xmp->pos < mpf->pos;
+		const int64_t move = xmpFirst ? delta : 0;
+		const size_t base = (size_t)((int64_t)mpf->payload + 4 + move);
+		const size_t segEnd = (size_t)((int64_t)mpf->end + move);
+		const int64_t offShift = xmpFirst ? 0 : delta;
+		tiff::Reader r;
+		r.b = out.data() + base;
+		r.n = segEnd - base;
+		uint32_t first = 0, next = 0;
+		std::vector<tiff::Reader::Field> fields;
+		if (!r.header(first) || !r.ifd(first, fields, next)) { fail(error, "MPF: unreadable index IFD"); out.clear(); return false; }
+		const auto* num = tiff::Reader::find(fields, kNumberOfImages);
+		const auto* ent = tiff::Reader::find(fields, kMpEntry);
+		uint32_t count = 0;
+		if (!num || !r.asU32(*num, count) || !ent) { fail(error, "MPF: no NumberOfImages / MPEntry"); out.clear(); return false; }
+		count = std::min<uint32_t>(count, (uint32_t)(ent->valueSize / 16));
+		for (uint32_t i = 0; i < count; ++i) {
+			const size_t e = ent->valueAt + (size_t)i * 16;
+			uint32_t size = 0, off = 0;
+			if (!r.u32(e + 4, size) || !r.u32(e + 8, off)) { fail(error, "MPF: MPEntry out of bounds"); out.clear(); return false; }
+			if (i == 0) {
+				const int64_t s2 = (int64_t)size + delta;
+				if (s2 <= 0 || s2 > (int64_t)0xFFFFFFFFll) { fail(error, "MPF: image 0 size out of range"); out.clear(); return false; }
+				tiff::set32(out, base + e + 4, (uint32_t)s2, r.be);
+			} else if (offShift != 0) {
+				const int64_t o2 = (int64_t)off + offShift;
+				if (o2 <= 0 || o2 > (int64_t)0xFFFFFFFFll) { fail(error, "MPF: offset out of range"); out.clear(); return false; }
+				tiff::set32(out, base + e + 8, (uint32_t)o2, r.be);
+			}
+		}
+	}
+
+	// Read it back: same images, every image after the first untouched.
+	const StillFile after = read_still(out);
+	bool same = after.status != ReadStatus::Invalid && after.images.size() == before.images.size();
+	for (size_t i = 1; same && i < after.images.size(); ++i) {
+		const ImageSpan &x = before.images[i], &y = after.images[i];
+		same = x.size == y.size && x.attribute == y.attribute && std::memcmp(b + x.offset, out.data() + y.offset, (size_t)x.size) == 0;
+	}
+	if (!same) {
+		fail(error, "internal: the rewritten file does not read back (" + after.error + ")");
+		out.clear();
+		return false;
+	}
+	return true;
+}
+
+bool strip_calibration(Bytes in, std::vector<uint8_t>& out, std::string* error, StripReport* report) {
+	out.clear();
+	if (report) *report = StripReport();
+	const StillFile f = read_still(in);
+	if (f.status != ReadStatus::Ours) {
+		fail(error, f.status == ReadStatus::Invalid ? "not a readable still: " + f.error : "not a DisplayXR still");
+		return false;
+	}
+	std::string packet;
+	if (xmp_remove_field(f.xmpPacket, "Calibration", packet) == 0) {
+		out.assign(in.data, in.data + in.size);
+		return true;
+	}
+	if (!rewrite_still_xmp(in, packet, out, error)) return false;
+	// Belt and braces: what goes out must not carry it in any form.
+	StereoMeta check;
+	const StillFile g = read_still(out);
+	xmp_parse(g.xmpPacket, check);
+	std::string rest;
+	if (g.status != ReadStatus::Ours || !check.calibrationJson.empty() || check.calibration ||
+	    xmp_remove_field(g.xmpPacket, "Calibration", rest) != 0) {
+		fail(error, "internal: dxr:Calibration survived the strip");
+		out.clear();
+		return false;
+	}
+	if (report) {
+		report->removedCalibration = true;
+		report->bytesRemoved = (int64_t)in.size - (int64_t)out.size();
+	}
+	return true;
+}
+
+const char* const kUploadDroppedFields[] = {
+	"Calibration",                                                  // per-unit lens data (FORMAT.md 1.6)
+	"RawIndex",                                                     // the raw lens images are not uploaded
+	"DisparityMapIndex", "DisparityMapNear", "DisparityMapFar", "DisparityMapEye",  // nor the disparity map
+};
+
+bool make_upload_copy(Bytes in, std::vector<uint8_t>& out, std::string* error, UploadCopyReport* report) {
+	out.clear();
+	if (report) *report = UploadCopyReport();
+	const StillFile f = read_still(in);
+	if (f.status != ReadStatus::Ours) {
+		fail(error, f.status == ReadStatus::Invalid ? "not a readable still: " + f.error : "not a DisplayXR still");
+		return false;
+	}
+	if (!f.hasMpf || f.images.size() < 2 || f.meta.stereo.layout != "mpf-pair") {
+		fail(error, "not an MPF stereo pair (dxr:Layout mpf-pair with two images)");
+		return false;
+	}
+	// The XMP without the dropped fields; every other byte of the packet kept.
+	std::string packet = f.xmpPacket;
+	int removedCal = 0;
+	for (const char* k : kUploadDroppedFields) {
+		std::string next;
+		const int n = xmp_remove_field(packet, k, next);
+		if (n > 0) packet = std::move(next);
+		if (std::strcmp(k, "Calibration") == 0) removedCal = n;
+	}
+
+	// Image 0's header rebuilt: XMP replaced, MPF index rewritten for two images; the
+	// rest of image 0 (EXIF, other segments, scan data) and image 1 copied as they are.
+	const ImageSpan &s0 = f.images[0], &s1 = f.images[1];
+	const uint8_t* b0 = in.data + s0.offset;
+	std::vector<Segment> segs;
+	size_t sos = 0;
+	std::string err;
+	if (!scanHeader(b0, (size_t)s0.size, segs, sos, err)) { fail(error, err); return false; }
+	std::vector<uint8_t> xmpPayload(kXmpSig, kXmpSig + sizeof(kXmpSig));
+	xmpPayload.insert(xmpPayload.end(), packet.begin(), packet.end());
+	const std::vector<MpEntryW> blank(2, MpEntryW{0, 0, 0});
+	const std::vector<uint8_t> mpfProbe = mpfPayload(0, blank, f.meta.stereo.baselineMm);  // size independent of values
+	std::vector<uint8_t> head = {0xFF, 0xD8};
+	size_t mpfAt = 0;
+	bool xmpDone = false, mpfDone = false;
+	for (const Segment& sg : segs) {
+		if (!xmpDone && sg.marker == 0xE1 && payloadStarts(b0, sg, kXmpSig, sizeof(kXmpSig))) {
+			if (!appendSegment(head, 0xE1, xmpPayload)) { fail(error, "XMP packet over 64 KB"); return false; }
+			xmpDone = true;
+		} else if (!mpfDone && sg.marker == 0xE2 && payloadStarts(b0, sg, kMpfSig, 4)) {
+			mpfAt = head.size();
+			if (!appendSegment(head, 0xE2, mpfProbe)) { fail(error, "MPF segment over 64 KB"); return false; }
+			mpfDone = true;
+		} else if (!(sg.marker == 0xE2 && payloadStarts(b0, sg, kMpfSig, 4))) {
+			head.insert(head.end(), b0 + sg.pos, b0 + sg.end);
+		}
+	}
+	if (!xmpDone || !mpfDone) { fail(error, "image 0 has no XMP or no MPF segment"); return false; }
+	const size_t tail0 = (size_t)s0.size - sos;  // SOS .. EOI
+	const uint64_t size0 = head.size() + tail0;
+	const uint64_t tiffBase = mpfAt + 8;  // FF E2 len len "MPF\0"
+	if (size0 + s1.size > 0xFFFFFFFFull) { fail(error, "file over 4 GB"); return false; }
+	std::vector<MpEntryW> entries = {
+	    MpEntryW{s0.attribute ? s0.attribute : kAttrPrimaryDisparity, (uint32_t)size0, 0},
+	    MpEntryW{s1.attribute ? s1.attribute : kAttrDisparity, (uint32_t)s1.size, (uint32_t)(size0 - tiffBase)},
+	};
+	const std::vector<uint8_t> mpf = mpfPayload(0, entries, f.meta.stereo.baselineMm);
+	if (mpf.size() != mpfProbe.size()) { fail(error, "internal: MPF size changed"); return false; }
+	std::copy(mpf.begin(), mpf.end(), head.begin() + (long)mpfAt + 4);
+
+	out.reserve((size_t)(size0 + s1.size));
+	out.insert(out.end(), head.begin(), head.end());
+	out.insert(out.end(), b0 + sos, b0 + s0.size);
+	out.insert(out.end(), in.data + s1.offset, in.data + s1.offset + s1.size);
+
+	// Read it back: ours, exactly the pair, the right view untouched, nothing dropped left.
+	const StillFile g = read_still(out);
+	StereoMeta m;
+	xmp_parse(g.xmpPacket, m);
+	bool ok = g.status == ReadStatus::Ours && g.hasMpf && g.images.size() == 2 && g.warnings.empty() &&
+	          g.images[1].size == s1.size &&
+	          std::memcmp(out.data() + g.images[1].offset, in.data + s1.offset, (size_t)s1.size) == 0 &&
+	          !m.calibration && m.calibrationJson.empty() && !m.rawIndex && !m.disparityMapIndex;
+	for (const char* k : kUploadDroppedFields) {
+		std::string rest;
+		ok = ok && xmp_remove_field(g.xmpPacket, k, rest) == 0;
+	}
+	if (!ok) {
+		fail(error, "internal: the upload copy does not read back as a clean pair (" + g.error + ")");
+		out.clear();
+		return false;
+	}
+	if (report) {
+		report->removedCalibration = removedCal > 0;
+		report->imagesDropped = (int)f.images.size() - 2;
+		report->bytesRemoved = (int64_t)in.size - (int64_t)out.size();
+	}
+	return true;
 }
 
 StillFile read_still_file(const std::string& path) {

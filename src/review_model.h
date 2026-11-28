@@ -218,6 +218,9 @@ struct ReviewCommands
 	double seek_s = 0;
 	bool seek_exact = false;       //!< the scrub ended: decode to the exact frame (else the nearest key frame)
 	uint64_t thumbnail_from = 0;   //!< the newest capture changed (a delete): show this one's thumbnail (0 = none)
+	bool post = false;             //!< Post to Gallery: start posting post_uri (a published still)
+	std::string post_uri, post_name, post_mime;
+	bool cancel_post = false;      //!< stop the post in progress (the user tapped the busy button)
 	std::vector<std::string> log;  //!< one line per user action (WARN)
 };
 
@@ -302,17 +305,37 @@ public:
 	float
 	plane_offset() const;
 
+	/*!
+	 * Post to Gallery (the activity's poster, src GalleryPoster.kt, runs it off
+	 * the render thread and outlives the screen). While a post runs, the posted
+	 * capture's button reads @p label ("Uploading… 42 %") and a tap cancels it.
+	 */
+	void
+	post_progress(const std::string &label);
+	//! The post ended (done, failed or cancelled): @p notice (may be empty) is
+	//! shown now, or the next time the screen opens when it is closed.
+	void
+	post_finished(const std::string &notice, double now);
+	bool
+	posting() const
+	{
+		return posting_id_ != 0;
+	}
+
 	//! What camui draws. @p now_ms / @p utc_offset_min: the wall clock for the date.
 	camui::ReviewState
 	ui_state(const std::vector<CaptureEntry> &newest_first, int64_t now_ms, int32_t utc_offset_min) const;
 
 	// Notices (one line, a few seconds).
-	static constexpr const char *kComingSoon = "Posting to the DisplayXR Gallery is coming soon.";
+	static constexpr const char *kVideoComing = "Video posting is coming.";
+	static constexpr const char *kPostBusy = "One post at a time: wait for this one to finish.";
+	static constexpr const char *kPostStarting = "Preparing\xE2\x80\xA6";
 	static constexpr const char *kNotPublished = "Still saving to the gallery. Try again in a moment.";
 	static constexpr const char *kNoPlayer = "Install the DisplayXR Media Player to open captures in it.";
 	static constexpr const char *kCannotOpen = "This capture cannot be opened.";
 	static constexpr const char *kCannotPlay = "This clip could not be played. Tap to try again.";
 	static constexpr double kNoticeSeconds = 3.0;
+	static constexpr double kPostNoticeSeconds = 5.0; //!< a post's outcome says what to do: longer
 	static constexpr double kWaitSeconds = 10.0; //!< longest wait for a capture still being saved
 
 private:
@@ -341,6 +364,11 @@ private:
 	bool hint_now_ = false;
 	std::map<uint64_t, float> offsets_; //!< per capture: the user's depth plane adjustment
 	float drag_from_ = 0;               //!< the offset before a slider drag (Cancel restores it)
+	uint64_t posting_id_ = 0;           //!< the capture being posted (0 = none)
+	std::string post_label_;
+	std::string post_pending_notice_;   //!< a post ended while the screen was closed
+	void
+	notice_for(const std::string &text, double now, double seconds);
 };
 
 } // namespace dxrcam

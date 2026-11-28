@@ -111,4 +111,53 @@ StillFile read_still_file(const std::string& path);
 
 const char* to_string(ReadStatus s);
 
+// ------------------------------------------------------------- shareable copy
+
+// Replace image 0's XMP packet (its first APP1 XMP segment) with `packet` and keep
+// every other byte: EXIF, the other images, and the MPF index, whose MPEntry values
+// are moved by the segment's change in size (image 0's size; the other images'
+// offsets when the XMP segment comes after the MPF segment, since MPF offsets are
+// relative to the MPF segment's TIFF header). The result is read back before it is
+// returned: same number of images, every image after the first byte-identical.
+// False (error set): not a readable still, no XMP segment, packet over 64 KB.
+bool rewrite_still_xmp(Bytes in, const std::string& packet, std::vector<uint8_t>& out,
+                       std::string* error = nullptr);
+
+struct StripReport {
+	bool removedCalibration = false;  // the input carried dxr:Calibration
+	int64_t bytesRemoved = 0;         // input size - output size
+};
+
+// The same file without dxr:Calibration (the per-unit raw intrinsics, distortion and
+// extrinsics), every image kept; the gallery upload uses make_upload_copy (below),
+// which also drops the images after the pair. Every
+// other XMP field, the EXIF and every image unchanged. An input without
+// dxr:Calibration is copied as is (removedCalibration false). Only files of ours
+// (ReadStatus::Ours) are accepted: a third-party file is not ours to rewrite.
+bool strip_calibration(Bytes in, std::vector<uint8_t>& out, std::string* error = nullptr,
+                       StripReport* report = nullptr);
+struct UploadCopyReport {
+	bool removedCalibration = false;
+	int imagesDropped = 0;        // images after the pair (disparity map, raw lens images)
+	int64_t bytesRemoved = 0;
+};
+
+// FORMAT.md 1.6: the copy that is UPLOADED to the gallery. Exactly the rectified pair:
+// an MPF with two images (left primary, right), image 1 byte-identical, image 0's EXIF
+// and other segments kept, its MPF index rewritten for two images. The disparity map
+// and the raw lens images ("keep originals") are dropped, and with them the XMP fields
+// that describe them (dxr:RawIndex, dxr:DisparityMap*) and dxr:Calibration; every other
+// XMP byte is kept. Only our mpf-pair stills are accepted. Read back before returning.
+bool make_upload_copy(Bytes in, std::vector<uint8_t>& out, std::string* error = nullptr,
+                      UploadCopyReport* report = nullptr);
+inline bool make_upload_copy(const std::vector<uint8_t>& in, std::vector<uint8_t>& out,
+                             std::string* error = nullptr, UploadCopyReport* report = nullptr) {
+	return make_upload_copy(Bytes(in.data(), in.size()), out, error, report);
+}
+
+inline bool strip_calibration(const std::vector<uint8_t>& in, std::vector<uint8_t>& out,
+                              std::string* error = nullptr, StripReport* report = nullptr) {
+	return strip_calibration(Bytes(in.data(), in.size()), out, error, report);
+}
+
 }  // namespace dxrmedia

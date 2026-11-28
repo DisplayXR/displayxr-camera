@@ -25,6 +25,11 @@ bool xmp_serialize(const StereoMeta& m, std::string& packet, std::string* error 
 // Returns true when the packet has a dxr:Version (i.e. it is ours, FORMAT.md 4).
 bool xmp_parse(const std::string& packet, StereoMeta& out);
 
+// Remove every dxr:<local> field (attribute form and element form; the dxr prefix is
+// found by namespace URI) from a packet, keeping every other byte as it was. Returns
+// how many occurrences were removed (0: `out` is `packet` unchanged).
+int xmp_remove_field(const std::string& packet, const std::string& local, std::string& out);
+
 // Calibration JSON, compact, one line. False when any number is non-finite.
 bool calibration_to_json(const Calibration& c, std::string& json, std::string* error = nullptr);
 // Returns false (and leaves `out` unspecified) when the text is not valid JSON or

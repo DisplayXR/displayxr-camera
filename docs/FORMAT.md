@@ -192,6 +192,26 @@ be absent (e.g. a factory block that has no raw model); readers ignore members
 they do not know. The whole JSON is absent when `dxr:CalibrationSource` is
 `none`.
 
+### 1.6 The shareable copy (gallery upload)
+
+`dxr:Calibration` describes one physical unit (raw intrinsics, distortion and
+extrinsics), and the raw lens images ("keep originals") are not for
+publication, so neither leaves the device. A still posted to the DisplayXR
+Gallery is a copy written for the upload, in the app's cache: exactly the
+rectified pair, an MPF with two images (left primary, right; the gallery
+refuses anything else). The disparity map and the raw images are dropped, and
+with them `dxr:RawIndex`, `dxr:DisparityMapIndex`, `dxr:DisparityMapNear`,
+`dxr:DisparityMapFar`, `dxr:DisparityMapEye` and `dxr:Calibration`; every other
+byte of the XMP packet is kept (`dxr:CalibrationSource` included), image 0's
+EXIF and other segments are kept, the right view is byte-identical, and image
+0's MPF index is rewritten for two images. The private original and the gallery
+file keep everything. Reference: `dxrmedia::make_upload_copy`
+(`libs/dxrmedia/tests/strip_test.cpp`); `dxrmedia::strip_calibration` drops the
+calibration alone and keeps every image (MPF offsets move with the XMP
+segment's size: only image 0's size when the XMP segment comes before the MPF
+segment, whose TIFF header is the offsets' origin; the other images' offsets too
+when it comes after).
+
 ## 2. Side-by-side still (export)
 
 One JPEG, left | right, full width each, same EXIF and XMP as section 1 with

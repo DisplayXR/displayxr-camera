@@ -906,7 +906,7 @@ static void test_review_stage()
 	e.ui.touch({TouchType::Up, 0, 500, cy, e.t + 0.2});
 	e.ui.update(e.st, e.t + 0.2);
 	EXPECT(e.ui.take_intents().empty());
-	// "Post to Gallery" is dimmed but still answers (the host says "coming soon").
+	// "Post to Gallery" answers (dimmed on a clip, where the host says video posting is coming).
 	i = d.tap_ctl(kCtlPostToGallery);
 	EXPECT(i.size() == 1 && i[0].kind == IntentKind::PostToGallery);
 	EXPECT(d.ui.control_rect(kCtlOpenInPlayer, &dummy));
@@ -916,10 +916,24 @@ static void test_review_stage()
 	auto texts = n.ui.layout_texts();
 	bool notice = false, adjusted = false;
 	for (auto &t : texts) {
-		if (t.text == "Posting to the DisplayXR Gallery is coming soon.") notice = true;
+		if (t.text == "The gallery is busy. Try again in 2 min.") notice = true;
 		if (t.text == "Adjusted") adjusted = true;  // no calibration: no distance
 	}
 	EXPECT(notice && adjusted);
+	// A post running: the same button, same size, reads its progress; a tap (cancel) is PostToGallery.
+	{
+		Driver q(scene("ReviewPosting"));
+		Driver idle(scene("ReviewNotice"));
+		Rect qb = rect_of(q.ui, kCtlPostToGallery);
+		bool progress = false;
+		for (auto &t : q.ui.layout_texts())
+			if (t.text == "Uploading\xE2\x80\xA6 42 %") progress = true;
+		EXPECT(progress);
+		Rect ib = rect_of(idle.ui, kCtlPostToGallery);
+		EXPECT(qb.w >= ib.w - 0.5f && qb.y == ib.y);
+		auto qi = q.tap_ctl(kCtlPostToGallery);
+		EXPECT(qi.size() == 1 && qi[0].kind == IntentKind::PostToGallery);
+	}
 	// Clips: play / pause beside the scrubber.
 	Driver c(scene("ReviewClip"));
 	i = c.tap_ctl(kCtlPlayPause);

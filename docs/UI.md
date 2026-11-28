@@ -93,6 +93,10 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
 - Bottom bar, scrim: Background blur slider (stills with a depth map only),
   Depth plane slider with an "as shot" mark, then two actions: Open in Player
   (outlined) and Post to Gallery (filled white, the single primary action).
+  While a post runs, the same button reads its progress ("Uploading… 42 %")
+  with a close icon, and a tap cancels it; the outcome is one notice pill
+  (what happened, what to do). On a clip it is dimmed: "Video posting is
+  coming".
 - Videos replace the blur slider with a scrubber.
 
 ## States not drawn (follow the same rules)
