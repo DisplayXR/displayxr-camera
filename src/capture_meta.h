@@ -88,6 +88,7 @@ struct CaptureFacts
 	const Rectification *rect = nullptr;
 	const RawCalibration *raw = nullptr;
 	uint32_t calibration_generation = 0;
+	uint32_t calibration_source = 0; //!< XrStereoCameraCalibrationSourceDXR of that calibration (0 = unknown)
 	// Capture state
 	ConvergenceSnapshot conv;
 	CaptureResult result;        //!< already in stored orientation (eye times swapped when turned)
@@ -110,6 +111,13 @@ rescaled(const ConvergenceSnapshot &c, double k);
 //! False for c <= 0 (infinity) or no pinhole.
 bool
 distance_mm_of(float c, const Pinhole &p, double baseline_mm, double *mm);
+
+//! FORMAT.md §1.3 dxr:CalibrationSource (and §1.5 "source") of a calibration the runtime
+//! reported: XrStereoCameraCalibrationSourceDXR 1 FACTORY -> "factory", 2 MEASURED ->
+//! "measured", anything else (UNKNOWN, a runtime before spec v8) -> "unknown". An
+//! uncalibrated pair is "none", decided by the caller.
+const char *
+calibration_source_name(uint32_t xr_source);
 
 //! FORMAT.md §1.5 from the rectification + RAW calibration (stored orientation).
 dxrmedia::Calibration

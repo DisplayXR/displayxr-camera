@@ -16,7 +16,7 @@ the DisplayXR `XR_DXR_*` extension headers, copied verbatim from the runtime.
 | | |
 |---|---|
 | Source | `DisplayXR/displayxr-runtime`, `src/external/openxr_includes/openxr/` (the same files the public `displayxr-extensions` mirror publishes) |
-| Commit | `250a441cfc297551c11f4d643b25ab62f800669f` (branch `feat/stereo-camera-v8`, PR #2803, 2026-11-24; based on `v2.70.5`) |
+| Commit | `92bb253f2ae111feab9c3cdf963e63fd5337e3ba` (branch `feat/stereo-camera-v8`, PR #2803, 2026-11-28: adds the calibration `source`; based on `v2.70.5`) |
 | OpenXR API | 1.1.63 (`XR_CURRENT_API_VERSION`); the Android loader AAR in `android/build.gradle` is pinned to the same `1.1.63` |
 | Files | every `*.h` of that directory (41) |
 
