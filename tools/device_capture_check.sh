@@ -75,9 +75,16 @@ esac
 [ -f "$APK" ] || { echo "REFUSING: no APK at $APK (./gradlew :android:assembleDebug)"; exit 99; }
 for tool in exiftool ffprobe cmake; do command -v "$tool" >/dev/null || echo "note: $tool not found: its checks are skipped"; done
 INFO_BIN=$OUT/dxm/dxrmedia-info
-if cmake -S "$REPO/libs/dxrmedia" -B "$OUT/dxm" -DCMAKE_BUILD_TYPE=Release -DDXRMEDIA_BUILD_TESTS=OFF -DDXRMEDIA_BUILD_TOOLS=ON >/dev/null 2>&1 &&
+# The format library is the public DisplayXR/displayxr-media at the tag cmake/dxrmedia.cmake pins
+# (or DXRMEDIA_SOURCE_DIR, a local checkout).
+DXM_TAG=$(grep -oE 'DXRMEDIA_GIT_TAG "v[0-9.]+"' "$REPO/cmake/dxrmedia.cmake" | grep -oE 'v[0-9.]+')
+DXM_SRC=${DXRMEDIA_SOURCE_DIR:-$OUT/dxm-src}
+if [ -z "${DXRMEDIA_SOURCE_DIR:-}" ] && [ ! -d "$DXM_SRC" ]; then
+	git clone -q --depth 1 --branch "$DXM_TAG" https://github.com/DisplayXR/displayxr-media.git "$DXM_SRC" 2>/dev/null || true
+fi
+if cmake -S "$DXM_SRC" -B "$OUT/dxm" -DCMAKE_BUILD_TYPE=Release -DDXRMEDIA_BUILD_TESTS=OFF -DDXRMEDIA_BUILD_TOOLS=ON >/dev/null 2>&1 &&
 	cmake --build "$OUT/dxm" --target dxrmedia-info -j8 >/dev/null 2>&1; then
-	info "dxrmedia-info" "built from this checkout"
+	info "dxrmedia-info" "built from displayxr-media ${DXRMEDIA_SOURCE_DIR:-$DXM_TAG}"
 else
 	INFO_BIN=""
 	fail "dxrmedia-info build"

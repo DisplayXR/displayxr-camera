@@ -45,8 +45,8 @@ target_link_libraries(dxr_autoconv PUBLIC m)
 # ── The camera UI module (src/ui, its README is the integration contract) ──
 add_subdirectory(${REPO_ROOT}/src/ui ${CMAKE_CURRENT_BINARY_DIR}/camui)
 
-# ── The file format (docs/FORMAT.md): every capture is written with it ──
-add_subdirectory(${REPO_ROOT}/libs/dxrmedia ${CMAKE_CURRENT_BINARY_DIR}/dxrmedia)
+# ── The file format (DisplayXR/displayxr-media, docs/FORMAT.md there): every capture is written with it ──
+include(${REPO_ROOT}/cmake/dxrmedia.cmake)
 
 find_package(OpenXR REQUIRED CONFIG)
 

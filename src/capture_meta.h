@@ -3,7 +3,7 @@
 /*!
  * @file
  * @brief  What the app knows at capture time -> the file's metadata
- *         (docs/FORMAT.md, written by libs/dxrmedia). Pure; host-tested.
+ *         (docs/FORMAT.md, written by dxrmedia). Pure; host-tested.
  *
  * Every disparity here is already in the FILE sign (d = x_left - x_right,
  * fraction of one upright eye's width): the app converts once, in

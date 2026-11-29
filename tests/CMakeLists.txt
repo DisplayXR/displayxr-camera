@@ -46,8 +46,8 @@ add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/review_media.cpp)
 target_include_directories(dxrcam_core PUBLIC ${REPO_ROOT}/src ${REPO_ROOT}/shaders)
 target_include_directories(dxrcam_core PRIVATE ${REPO_ROOT}/third_party/stb)
-# The format library (docs/FORMAT.md): the capture metadata is written with it.
-add_subdirectory(${REPO_ROOT}/libs/dxrmedia ${CMAKE_BINARY_DIR}/dxrmedia)
+# The format library (DisplayXR/displayxr-media): the capture metadata is written with it.
+include(${REPO_ROOT}/cmake/dxrmedia.cmake)
 # camui's core (no graphics API) for the UiInputs -> camui::State mapping.
 set(CAMUI_VULKAN OFF CACHE BOOL "" FORCE)
 set(CAMUI_PREVIEW OFF CACHE BOOL "" FORCE)
@@ -66,7 +66,7 @@ foreach(t test_convergence test_view_math test_screen_layout test_ui_inputs test
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})
 endforeach()
-target_include_directories(test_capture_sweep PRIVATE ${REPO_ROOT}/libs/dxrmedia/tests)
+target_include_directories(test_capture_sweep PRIVATE ${dxrmedia_SOURCE_DIR}/tests)
 
 
 # Cross-check against the runtime's own CPU rectifier (HOST TEST ONLY; the app

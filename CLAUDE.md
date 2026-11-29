@@ -36,7 +36,7 @@ Design (approved 2026-11-24): `docs/DESIGN.md`. File format contract:
 ```
 android/            Gradle app (Kotlin activity + native Vulkan renderer)
 src/                shared C++ (session, camera stream, rectify, preview, convergence, capture)
-libs/dxrmedia/      the format library: writer + reader for docs/FORMAT.md, no Android deps, host-tested
+cmake/dxrmedia.cmake  the format library (public DisplayXR/displayxr-media, pinned tag; docs/FORMAT.md there)
 shaders/            GLSL
 third_party/        pinned vendored code (extension headers, dxr_autoconv, stb)
 tools/              probes and scripts
@@ -51,8 +51,9 @@ git-derived `versionCode` scheme.
 ## Build
 
 `./gradlew :android:assembleDebug` (NDK 26.3, SDK at `~/Library/Android/sdk`).
-`libs/dxrmedia` also builds and tests on the host: `cmake -S libs/dxrmedia -B
-build-host && cmake --build build-host && ctest --test-dir build-host`.
+The format library is the public `DisplayXR/displayxr-media` (pinned in
+`cmake/dxrmedia.cmake`; `-DDXRMEDIA_SOURCE_DIR=<checkout>` for local work); it
+builds and tests on its own: `cmake -S . -B build && cmake --build build && ctest --test-dir build`.
 
 ## Devices (shared hardware — read before any adb command)
 
