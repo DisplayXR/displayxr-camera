@@ -56,9 +56,49 @@
 namespace dxrcam {
 
 //! One frame copied out of the ring (immutable once published).
+/*!
+ * A frame's bytes, never initialised or destroyed one by one. A
+ * std::vector<uint8_t> value-initialises on resize and destroys element by
+ * element, and in a Debug build (-O0) that is a call per byte: sizing a
+ * 4096x3072-per-eye still (38 MB) took ~350 ms on the tablet, and freeing it
+ * as long again. new[] / delete[] of uint8_t do neither in any build type.
+ */
+class FrameBytes
+{
+public:
+	uint8_t *
+	data() noexcept
+	{
+		return p_.get();
+	}
+	const uint8_t *
+	data() const noexcept
+	{
+		return p_.get();
+	}
+	size_t
+	size() const noexcept
+	{
+		return n_;
+	}
+	//! Exactly @p n bytes, contents unspecified (kept when the size does not change).
+	void
+	resize_uninit(size_t n)
+	{
+		if (n != n_) {
+			p_.reset(n != 0 ? new uint8_t[n] : nullptr);
+			n_ = n;
+		}
+	}
+
+private:
+	std::unique_ptr<uint8_t[]> p_;
+	size_t n_ = 0;
+};
+
 struct CpuStereoFrame
 {
-	std::vector<uint8_t> data; //!< Y plane, then the CbCr plane at uv_offset
+	FrameBytes data; //!< Y plane, then the CbCr plane at uv_offset
 	uint32_t width = 0;        //!< full side-by-side width
 	uint32_t height = 0;
 	uint32_t y_pitch = 0, uv_pitch = 0;
@@ -254,6 +294,8 @@ private:
 	still_ready(uint64_t request_id, XrStereoCameraStreamDXR stream);
 	void
 	still_done(StillResult r);
+	void
+	wake_worker();
 
 	XrInstance instance_ = XR_NULL_HANDLE;
 	XrSystemId system_ = XR_NULL_SYSTEM_ID;
@@ -296,6 +338,9 @@ private:
 	uint32_t slot_count_ = 0;
 	int section_fd_ = -1;
 	int wake_fd_ = -1;
+	//! The worker's own wake (a non-blocking pipe): a still request or a still
+	//! event must not wait for the next frame's wake_fd_ (or its 100 ms poll).
+	int self_wake_[2] = {-1, -1};
 	uint32_t calib_generation_ = 0;
 	bool raw_ = false;          //!< this stream is RAW (the app rectifies)
 	ModeDesc mode_;

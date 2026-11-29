@@ -29,6 +29,7 @@
 #include "frame_layout.h"
 #include "log.h"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -188,6 +189,22 @@ list_cameras_for_layout(XrInstance instance, XrSystemId system)
 CameraStream::~CameraStream()
 {
 	stop(2000);
+	for (int &fd : self_wake_) {
+		if (fd >= 0) {
+			close(fd);
+			fd = -1;
+		}
+	}
+}
+
+void
+CameraStream::wake_worker()
+{
+	wake_cv_.notify_all();
+	if (self_wake_[1] >= 0) {
+		const uint8_t b = 1;
+		(void)!write(self_wake_[1], &b, 1); // full pipe: a wake is pending anyway
+	}
 }
 
 bool
@@ -196,6 +213,9 @@ CameraStream::init(XrInstance instance, XrSystemId system, uint32_t spec_version
 	instance_ = instance;
 	system_ = system;
 	spec_ = spec_version;
+	if (self_wake_[0] < 0 && pipe2(self_wake_, O_NONBLOCK | O_CLOEXEC) != 0) {
+		self_wake_[0] = self_wake_[1] = -1; // the worker then wakes with its frames only
+	}
 	bool ok = instance != XR_NULL_HANDLE && get_fn(instance, "xrEnumerateStereoCamerasDXR", &enumerate_) &&
 	          get_fn(instance, "xrGetStereoCameraCalibrationDXR", &calib_) &&
 	          get_fn(instance, "xrCreateStereoCameraStreamDXR", &create_) &&
@@ -339,7 +359,7 @@ CameraStream::on_event(const XrEventDataBuffer &ev)
 	if (events_.size() < 64) {
 		events_.push_back(pe);
 	}
-	wake_cv_.notify_all();
+	wake_worker();
 }
 
 std::shared_ptr<const CpuStereoFrame>
@@ -1379,7 +1399,7 @@ CameraStream::request_still(std::string *why)
 	still_have_result_ = false;
 	still_result_ = StillResult();
 	still_t0_ = mono_ns();
-	wake_cv_.notify_all();
+	wake_worker();
 	return still_ticket_;
 }
 
@@ -1555,7 +1575,7 @@ CameraStream::still_ready(uint64_t request_id, XrStereoCameraStreamDXR stream)
 	} else {
 		auto f = std::make_shared<CpuStereoFrame>();
 		const size_t ysz = (size_t)nv12_plane_bytes(lay, 0), uvsz = (size_t)nv12_plane_bytes(lay, 1);
-		f->data.resize(ysz + uvsz);
+		f->data.resize_uninit(ysz + uvsz);
 		std::memcpy(f->data.data(), (const uint8_t *)map + st.planeOffset[0], ysz);
 		std::memcpy(f->data.data() + ysz, (const uint8_t *)map + st.planeOffset[1], uvsz);
 		munmap(map, st.sectionSize);
@@ -1703,12 +1723,23 @@ CameraStream::run()
 		}
 
 		if (wake_fd_ >= 0) {
-			struct pollfd pfd = {wake_fd_, POLLIN, 0};
-			if (poll(&pfd, 1, 100) > 0) {
+			// The frames' wake, and the worker's own (a still asked for or ready).
+			struct pollfd pfd[2] = {{wake_fd_, POLLIN, 0}, {self_wake_[0], POLLIN, 0}};
+			if (poll(pfd, self_wake_[0] >= 0 ? 2 : 1, 100) > 0) {
 				// POSIX wake = the read end of a non-blocking pipe, one byte per
 				// published frame: drain it all, then acquire the newest.
 				uint8_t buf[64];
 				while (read(wake_fd_, buf, sizeof(buf)) > 0) {
+				}
+				if ((pfd[1].revents & POLLIN) != 0) {
+					while (read(self_wake_[0], buf, sizeof(buf)) > 0) {
+					}
+					// A still to ask for or to acquire: now, not after this frame.
+					handle_events(mono_s());
+					service_still();
+					if (stream_ == XR_NULL_HANDLE) {
+						continue; // an event closed it
+					}
 				}
 			}
 		} else {
@@ -1813,7 +1844,7 @@ CameraStream::run()
 			const uint8_t *slot = (const uint8_t *)map_ + (size_t)fr.slot * slot_stride_;
 			const size_t ysz = (size_t)nv12_plane_bytes(lay, 0);
 			const size_t uvsz = (size_t)nv12_plane_bytes(lay, 1);
-			f.data.resize(ysz + uvsz);
+			f.data.resize_uninit(ysz + uvsz);
 			const int64_t c0 = mono_ns();
 			std::memcpy(f.data.data(), slot + fr.planeOffset[0], ysz);
 			std::memcpy(f.data.data() + ysz, slot + fr.planeOffset[1], uvsz);
