@@ -4,7 +4,7 @@
  * @file
  * @brief  What a crash or a killed process left in the app-private capture
  *         directory, put right at start-up (review #2). Pure C++ (POSIX
- *         files + libs/dxrmedia); host-tested on real files.
+ *         files + dxrmedia); host-tested on real files.
  *
  * The capture stage writes there first and publishes only finished files.
  * A clip keeps a sidecar `<name>.xmp` (its static XMP) from its start until it
