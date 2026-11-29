@@ -95,7 +95,7 @@ enum class CameraPhase : uint32_t
 {
 	Starting,             //!< nothing asked yet, or opening
 	WaitingForPermission, //!< the app does not hold CAMERA
-	WaitingForRuntime,    //!< xrStartStereoCameraStreamDXR in flight: the runtime's consent dialog
+	WaitingForRuntime,    //!< opening (calibration read + xrStartStereoCameraStreamDXR): the runtime's consent dialog may come (CameraStats::consent_dialog_possible)
 	Streaming,            //!< frames arrive
 	Suspended,            //!< open, no frames (not yet, or the runtime said SUSPENDED / WAITING)
 	Unavailable,          //!< the camera does not open now (retried with back-off)
@@ -133,6 +133,10 @@ struct CameraStats
 	std::string card_action;    //!< its button label; empty = no button
 	uint32_t card_on_action = 0; //!< CardAction
 	uint64_t stream_generation = 0; //!< bumps on the first frame of every new stream
+	//! Opening, and no start of this run was allowed yet: the runtime's consent
+	//! dialog may come. False for a reopen after an allowed start (it answers
+	//! from that decision), and never set by a calibration re-read on a live stream.
+	bool consent_dialog_possible = false;
 	bool can_flip = true;   //!< the runtime lists cameras of both facings (flip button shown)
 	bool has_front = true;  //!< a front camera is listed (the "Use front camera" offer)
 	float fps = 0;             //!< acquired by this app, last second

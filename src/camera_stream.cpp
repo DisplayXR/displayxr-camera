@@ -127,13 +127,16 @@ end_reason_of(int32_t r)
 	}
 }
 
+//! @p consent_known: a start of this run was allowed, so the runtime answers
+//! from that decision and no dialog comes (XR_DXR_stereo_camera §7.1 rows 7 / 8).
 const char *
-phase_name(CameraPhase p)
+phase_name(CameraPhase p, bool consent_known)
 {
 	switch (p) {
 	case CameraPhase::Starting: return "starting";
 	case CameraPhase::WaitingForPermission: return "waiting for the CAMERA permission";
-	case CameraPhase::WaitingForRuntime: return "waiting for the runtime (consent dialog)";
+	case CameraPhase::WaitingForRuntime:
+		return consent_known ? "opening (consent already given)" : "waiting for the runtime (consent dialog)";
 	case CameraPhase::Streaming: return "streaming";
 	case CameraPhase::Suspended: return "open, no frames";
 	case CameraPhase::Unavailable: return "unavailable (retrying)";
@@ -369,18 +372,20 @@ CameraStream::publish_card_locked()
 	stats_.card_action = c.visible ? c.action : std::string();
 	stats_.card_on_action = (uint32_t)c.on_action;
 	stats_.stream_generation = ctl_.stream_generation();
+	stats_.consent_dialog_possible = c.phase == CameraPhase::WaitingForRuntime && !ctl_.consent_known();
 	stats_.can_flip = ctl_.can_flip();
 	stats_.has_front = ctl_.has_facing(Facing::Front);
 	if (c.phase != CameraPhase::Streaming) {
 		latest_.reset(); // never a frozen picture under a card
 	}
 	// One WARN per state change, never per retry.
-	const std::string line = std::string(phase_name(c.phase)) + (c.visible ? " | " + c.message : "");
+	const char *pname = phase_name(c.phase, ctl_.consent_known());
+	const std::string line = std::string(pname) + (c.visible ? " | " + c.message : "");
 	if (line != last_logged_) {
 		last_logged_ = line;
 		LOGW("camera: %s", line.c_str());
 	}
-	stats_.status = phase_name(c.phase);
+	stats_.status = pname;
 }
 
 void
@@ -398,22 +403,24 @@ CameraStream::wait_ms(int ms)
 }
 
 bool
-CameraStream::blocking_call_begin(bool show_card_first)
+CameraStream::blocking_call_begin(const char *what, bool may_prompt)
 {
-	// Before the call that may raise the consent dialog, let the render loop
+	// Before a call that may raise the consent dialog, let the render loop
 	// present the "Waiting for camera permission" card: nothing can be drawn
 	// once the gate is taken (connection_gate.h). Measured on the tablet: 2
 	// frames (~100 ms) left the screen black under the dialog; the card fades
 	// in over 160 ms and the compositor adds its own latency, so wait for 24
-	// presented frames (~0.4 s at 60 Hz), at most 0.6 s.
-	if (show_card_first && frame_counter_ != nullptr) {
+	// presented frames (~0.4 s at 60 Hz), at most 0.6 s. A call that cannot
+	// prompt (consent already given in this run) goes straight on: the frame
+	// loop waits it out as a round trip.
+	if (may_prompt && frame_counter_ != nullptr) {
 		const uint64_t f0 = frame_counter_->load();
 		for (int i = 0; i < 60 && frame_counter_->load() < f0 + 24 && !quit_; i++) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
 	}
 	if (conn_gate_ != nullptr) {
-		conn_gate_->begin_blocking_call();
+		conn_gate_->begin_blocking_call(what, may_prompt);
 	}
 	return true;
 }
@@ -431,7 +438,9 @@ CameraStream::query_calibration(uint64_t camera_id, RectifiedCalibration *rc)
 {
 	XrStereoCameraCalibrationDXR cal = {XR_TYPE_STEREO_CAMERA_CALIBRATION_DXR};
 	cal.output = XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
-	blocking_call_begin(false); // a consent point too (§7.1), decided by the start before it
+	// A consent point too (§7.1), but only ever called after a start of this
+	// stream was allowed: answered from that decision, no dialog.
+	blocking_call_begin("xrGetStereoCameraCalibrationDXR", false);
 	const XrResult r = calib_(instance_, camera_id, &cal);
 	blocking_call_end();
 	if (XR_FAILED(r)) {
@@ -475,7 +484,9 @@ CameraStream::query_raw_calibration(uint64_t camera_id, const ModeDesc *mode, Ra
 		std::lock_guard<std::mutex> lk(mutex_);
 		consent_known = ctl_.consent_known();
 	}
-	blocking_call_begin(!consent_known); // a consent point (§7.1): the dialog may come here
+	// A consent point (§7.1): the dialog may come here before the first allowed
+	// start; a re-read on a generation bump is answered from the stored decision.
+	blocking_call_begin("xrGetStereoCameraCalibrationDXR (RAW)", !consent_known);
 	last_calib_result_ = calib_(instance_, camera_id, &cal);
 	if (last_calib_result_ == XR_ERROR_VALIDATION_FAILURE && refinement_chain_ok_) {
 		// A runtime that refuses the unknown chained struct: ask without it.
@@ -960,7 +971,7 @@ CameraStream::open_stream(Facing want, double now)
 					std::lock_guard<std::mutex> lk(mutex_);
 					consent_known = ctl_.consent_known() || raw; // the RAW calibration call already asked
 				}
-				blocking_call_begin(!consent_known); // the waiting card first only when a dialog may come
+				blocking_call_begin("xrStartStereoCameraStreamDXR", !consent_known); // the waiting card first only when a dialog may come
 				r = start_(stream);
 				blocking_call_end();
 				if (quit_) {
