@@ -442,6 +442,15 @@ struct Run
 	uint64_t dump_frame = 0;
 	int64_t fps_t0 = 0;
 	int64_t prof_wait = 0, prof_fence = 0, prof_prepare = 0, prof_submit = 0, prof_end = 0; //!< ns, per 2 s
+	/*
+	 * Camera frame -> handed to the runtime, per 2 s (the viewfinder line): for
+	 * each camera frame, at the first render frame that shows it, the time from
+	 * its capture stamp (start of exposure, CLOCK_MONOTONIC) to the moment the
+	 * render thread picked it up, and to the return of that frame's xrEndFrame.
+	 */
+	uint64_t lat_shown_index = 0;
+	int64_t lat_pending_cap_ns = 0;
+	std::vector<float> lat_pick_ms, lat_end_ms;
 	uint32_t fps_frames = 0;
 	int64_t facing_prop_checked = 0;
 	std::string facing_prop_seen;
@@ -1993,6 +2002,11 @@ struct Run
 					}
 					const int64_t tb1 = mono_ns();
 					have_pair = review ? false : g_pairs.prepare(cmd, slot, &pair);
+					if (have_pair && pair.time.frame_index != lat_shown_index && pair.time.left_ns > 0) {
+						lat_shown_index = pair.time.frame_index;
+						lat_pending_cap_ns = pair.time.left_ns;
+						lat_pick_ms.push_back((float)((double)(mono_ns() - pair.time.left_ns) / 1e6));
+					}
 					prof_fence += tb1 - tb0;
 					prof_prepare += mono_ns() - tb1;
 				}
@@ -2175,6 +2189,12 @@ struct Run
 			g_frames_presented++;
 		}
 		prof_end += mono_ns() - te0;
+		if (lat_pending_cap_ns != 0) {
+			if (rendered) {
+				lat_end_ms.push_back((float)((double)(mono_ns() - lat_pending_cap_ns) / 1e6));
+			}
+			lat_pending_cap_ns = 0;
+		}
 
 		// Render rate, and one INFO line every two seconds for measurements.
 		int64_t &t0 = fps_t0;
@@ -2198,6 +2218,28 @@ struct Run
 			     g_applied_conv.load(), s.target, (unsigned)s.mode, s.near_d, s.far_d, g_upright_rot.load(),
 			     prof_wait / fn, prof_fence / fn, prof_prepare / fn, prof_submit / fn, ov_ms, q_ms, gpu_ms,
 			     prof_end / fn);
+			{
+				auto mmm = [](std::vector<float> &v, float *lo, float *med, float *hi) {
+					*lo = *med = *hi = 0;
+					if (!v.empty()) {
+						std::sort(v.begin(), v.end());
+						*lo = v.front();
+						*med = v[v.size() / 2];
+						*hi = v.back();
+					}
+				};
+				float a0, a1, a2, b0, b1, b2;
+				const size_t n = lat_end_ms.size();
+				mmm(lat_pick_ms, &a0, &a1, &a2);
+				mmm(lat_end_ms, &b0, &b1, &b2);
+				if (n != 0) {
+					LOGI("viewfinder latency: %zu camera frames in 2 s; capture -> picked by the render thread min %.1f / "
+					     "median %.1f / max %.1f ms; capture -> xrEndFrame returned %.1f / %.1f / %.1f ms",
+					     n, a0, a1, a2, b0, b1, b2);
+				}
+				lat_pick_ms.clear();
+				lat_end_ms.clear();
+			}
 			const VideoRecorder::State vst = g_video.state();
 			if (vst == VideoRecorder::State::Recording || vst == VideoRecorder::State::Paused) {
 				LOGI("recording: viewfinder %.1f fps while recording; encoder frame CPU cost %.2f ms (%u frames in 2 s)",
