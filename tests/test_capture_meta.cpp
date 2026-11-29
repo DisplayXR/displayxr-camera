@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Capture metadata assembly: file names and EXIF times, distances, absent
 // values stay absent, the timed sample's bits, the clip median, and a whole
-// still written with libs/dxrmedia and read back.
+// still written with dxrmedia (DisplayXR/displayxr-media) and read back.
 #include "capture_meta.h"
 #include "check.h"
 #include "rectify_synth.h"
@@ -130,6 +130,17 @@ test_meta()
 	CHECK(s.cameraName == "Built-in 3D camera" && s.pixelSource == "still" && s.sourceLossy == true);
 	CHECK(s.calibrationSource == "unknown" && s.calibration.has_value());
 	CHECK(s.calibration->source == "unknown");
+	// Spec v8 reports where the calibration came from (UNKNOWN = 0 above).
+	{
+		CaptureFacts g = f;
+		g.calibration_source = 2; // MEASURED (a served per-unit record, the calibration app)
+		const dxrmedia::StereoMeta m = stereo_meta_of(g);
+		CHECK(m.calibrationSource == "measured" && m.calibration && m.calibration->source == "measured");
+		g.calibration_source = 1; // FACTORY
+		CHECK(stereo_meta_of(g).calibrationSource == "factory");
+		g.calibration_source = 7; // a value this build does not know
+		CHECK(stereo_meta_of(g).calibrationSource == "unknown");
+	}
 	CHECK(s.calibration->rectified && s.calibration->rectified->verticalOffset &&
 	      *s.calibration->rectified->verticalOffset == 0.0004);
 	CHECK(s.calibration->raw && s.calibration->raw->left.model == "radtan5" && s.calibration->raw->left.coeffs.size() == 5);

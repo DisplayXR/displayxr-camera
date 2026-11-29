@@ -5,7 +5,7 @@
  * @brief  Taking a still: a full-resolution pair from the runtime (spec v8
  *         still request), rectified with the viewfinder's rectification
  *         (vertical refinement included, capture_geometry.h), two JPEGs, one
- *         .jpg written by libs/dxrmedia (MPF second view, EXIF, XMP dxr:), in
+ *         .jpg written by dxrmedia (DisplayXR/displayxr-media) (MPF second view, EXIF, XMP dxr:), in
  *         app-private storage, then handed to the host to publish.
  *
  * A shutter that was pressed gives a correct file or a reported failure,

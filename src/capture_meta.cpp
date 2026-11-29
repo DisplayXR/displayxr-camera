@@ -170,6 +170,16 @@ distance_mm_of(float c, const Pinhole &p, double baseline_mm, double *mm)
 	return std::isfinite(*mm);
 }
 
+const char *
+calibration_source_name(uint32_t xr_source)
+{
+	switch (xr_source) {
+	case 1: return "factory";  // XR_STEREO_CAMERA_CALIBRATION_SOURCE_FACTORY_DXR
+	case 2: return "measured"; // XR_STEREO_CAMERA_CALIBRATION_SOURCE_MEASURED_DXR
+	default: return "unknown";
+	}
+}
+
 dxrmedia::Calibration
 calibration_of(const CaptureFacts &f)
 {
@@ -222,7 +232,7 @@ calibration_of(const CaptureFacts &f)
 		}
 		c.rectified = q;
 	}
-	c.source = "unknown"; // the runtime's calibration; the extension does not say measured or factory
+	c.source = calibration_source_name(f.calibration_source); // spec v8 reports it; older runtimes: unknown
 	char b[96];
 	std::snprintf(b, sizeof(b), "runtime calibration generation %u", f.calibration_generation);
 	c.sourceId = b;
@@ -275,7 +285,7 @@ stereo_meta_of(const CaptureFacts &f)
 		s.sourceLossy = f.lossy == 1;
 	}
 	const bool have_cal = (f.rect != nullptr && f.rect->valid) || f.stored.valid;
-	s.calibrationSource = have_cal ? "unknown" : "none";
+	s.calibrationSource = have_cal ? calibration_source_name(f.calibration_source) : "none";
 	if (have_cal) {
 		s.calibration = calibration_of(f);
 	}

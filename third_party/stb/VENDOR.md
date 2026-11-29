@@ -6,8 +6,8 @@
 - Used by: `src/ui` (stb_truetype, compiled with `STBTT_STATIC` so it never clashes
   with another copy in the app, e.g. Dear ImGui's); `stb_image*` only by the
   host-side `uipreview` tool, and `stb_image_write` by the viewfinder's debug dump
-  (`src/preview_renderer.cpp`); `stb_image*` also by the `libs/dxrmedia` tests
-  (making and decoding test JPEGs; the dxrmedia core never encodes or decodes pixels).
+  (`src/preview_renderer.cpp`), and by the host tests (`tests/`). (dxrmedia, now
+  DisplayXR/displayxr-media, carries its own test-only copy.)
 
 SHA-256:
 ```

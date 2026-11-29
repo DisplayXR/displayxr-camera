@@ -111,6 +111,7 @@ struct RawCalibration
 	double T_mm[3] = {0, 0, 0};
 	uint32_t generation = 0; //!< the frames' calibrationGeneration it came with
 	VerticalCorrection vc;   //!< the service's refinement to apply (spec §5.9), if any
+	uint32_t source = 0;     //!< XrStereoCameraCalibrationSourceDXR (spec v8; 0 = unknown)
 };
 
 //! The rectification the GPU pass applies (and the capture stage writes out).

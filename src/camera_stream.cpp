@@ -476,6 +476,7 @@ CameraStream::query_calibration(uint64_t camera_id, RectifiedCalibration *rc)
 	rc->cx_right = cal.eye[1].cx;
 	rc->cy = cal.eye[0].cy;
 	rc->baseline_mm = cal.baselineMm;
+	rc->source = (uint32_t)cal.source; // spec v8; a v7 runtime leaves the 0 (UNKNOWN) we set
 	LOGW("camera: rectified calibration %ux%u f=%.1f/%.1f cx=%.1f/%.1f cy=%.1f baseline %.2f mm", rc->eye_w,
 	     rc->eye_h, rc->fx, rc->fy, rc->cx_left, rc->cx_right, rc->cy, rc->baseline_mm);
 	return true;
@@ -524,6 +525,7 @@ CameraStream::query_raw_calibration(uint64_t camera_id, const ModeDesc *mode, Ra
 	RawCalibration &c = *out;
 	c = RawCalibration();
 	c.valid = true;
+	c.source = (uint32_t)cal.source; // spec v8; 0 (UNKNOWN) from a v7 runtime
 	c.width = (uint32_t)cal.eye[0].imageExtent.width;
 	c.height = (uint32_t)cal.eye[0].imageExtent.height;
 	for (int e = 0; e < 2; e++) {
@@ -1611,6 +1613,7 @@ CameraStream::still_ready(uint64_t request_id, XrStereoCameraStreamDXR stream)
 		if (res.raw) {
 			RawCalibration &c = res.raw_cal;
 			c.valid = cal.eye[0].fx > 0;
+			c.source = (uint32_t)cal.source;
 			c.width = ew;
 			c.height = eh;
 			for (int e = 0; e < 2; e++) {
@@ -1648,6 +1651,7 @@ CameraStream::still_ready(uint64_t request_id, XrStereoCameraStreamDXR stream)
 			rc.cx_right = cal.eye[1].cx;
 			rc.cy = cal.eye[0].cy;
 			rc.baseline_mm = cal.baselineMm;
+			rc.source = (uint32_t)cal.source;
 		}
 		CaptureResult &cr = res.result;
 		cr.has_focus_distance = (cres.validFields & XR_STEREO_CAMERA_CAPTURE_RESULT_FOCUS_DISTANCE_BIT_DXR) != 0;

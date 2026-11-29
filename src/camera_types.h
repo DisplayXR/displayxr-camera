@@ -28,6 +28,7 @@ struct RectifiedCalibration
 	float cx_left = 0, cx_right = 0, cy = 0;
 	float baseline_mm = 0;
 	uint32_t generation = 0; //!< bumps when the runtime's rectification changed
+	uint32_t source = 0;     //!< XrStereoCameraCalibrationSourceDXR (spec v8; 0 = unknown)
 };
 
 //! The capture state of one frame (XrStereoCameraCaptureResultDXR, spec v8).

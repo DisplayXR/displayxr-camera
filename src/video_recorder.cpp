@@ -363,6 +363,7 @@ VideoRecorder::clip_xmp(bool with_median)
 		f.raw = &raw_file;
 	}
 	f.calibration_generation = calib_generation_;
+	f.calibration_source = (app_rect_ && raw0_.valid) ? raw0_.source : cal0_.source;
 	if (with_median) {
 		std::lock_guard<std::mutex> lk(mutex_);
 		float med = 0;

@@ -580,6 +580,7 @@ StillCapture::take(const ShotContext &ctx)
 	f.rect = have_raw ? &rect_file : nullptr; // the runtime's rectification has no rotations to report
 	f.raw = have_raw ? &raw_file : nullptr;
 	f.calibration_generation = ctx.frame->calib_generation;
+	f.calibration_source = have_raw ? raw_file.source : ctx.frame->calib.source;
 	f.conv = rescaled(ctx.conv, k);
 	f.result = turn180 ? result_turned_180(result) : result;
 	f.focus_calibration = ctx.cs_matches ? ctx.cs.caps.focus_calibration : 0; // unknown lens units: no distance

@@ -5,7 +5,7 @@
  * @brief  Loading a capture for the Review screen, off the render thread:
  *         a still's two MPF views decoded and scaled to display size, and what
  *         its XMP says (convergence, scale, camera); a clip's static XMP.
- *         Pure C++ (libs/dxrmedia + stb_image); host-tested on real files.
+ *         Pure C++ (dxrmedia (DisplayXR/displayxr-media) + stb_image); host-tested on real files.
  *
  * Decoding: stb_image (the app's minimum is API 29; the platform's
  * AImageDecoder is API 30), both views on their own threads, then a box
