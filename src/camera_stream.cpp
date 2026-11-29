@@ -1693,6 +1693,7 @@ CameraStream::run()
 	int64_t window_t0 = 0;
 	uint64_t window_frames = 0;
 	double window_lat = 0;
+	std::vector<float> window_lats; //!< capture -> acquire of each frame of the window, ms
 	while (!quit_) {
 		const double now = mono_s();
 		handle_events(now);
@@ -1948,6 +1949,7 @@ CameraStream::run()
 			f.time.left_ns = f.time.right_ns = cap_ns;
 			if (cap_ns > 0) {
 				window_lat += (double)(tnow - cap_ns) / 1e6;
+				window_lats.push_back((float)((double)(tnow - cap_ns) / 1e6));
 			}
 
 			std::lock_guard<std::mutex> lk(mutex_);
@@ -2007,10 +2009,20 @@ CameraStream::run()
 				stats_.source_fps = st.sourceFrameRate;
 				stats_.service_delivered_fps = st.deliveredFrameRate;
 			}
-			LOGI("camera: %.1f fps acquired (service: source %.1f, delivered %.1f), latency %.1f ms, gaps %llu, ring "
-			     "copy %.2f ms",
-			     stats_.fps, stats_.source_fps, stats_.service_delivered_fps, stats_.mean_latency_ms,
-			     (unsigned long long)stats_.index_gaps, stats_.ring_copy_ms);
+			// capture -> acquire as min / median / max: the mean hides a stream that
+			// alternates between two delays.
+			float lat_min = 0, lat_med = 0, lat_max = 0;
+			if (!window_lats.empty()) {
+				std::sort(window_lats.begin(), window_lats.end());
+				lat_min = window_lats.front();
+				lat_med = window_lats[window_lats.size() / 2];
+				lat_max = window_lats.back();
+			}
+			window_lats.clear();
+			LOGI("camera: %.1f fps acquired (service: source %.1f, delivered %.1f), latency %.1f ms (capture -> acquire "
+			     "min %.1f / median %.1f / max %.1f), gaps %llu, ring copy %.2f ms",
+			     stats_.fps, stats_.source_fps, stats_.service_delivered_fps, stats_.mean_latency_ms, lat_min, lat_med,
+			     lat_max, (unsigned long long)stats_.index_gaps, stats_.ring_copy_ms);
 			window_t0 = tnow;
 			window_frames = 0;
 			window_lat = 0;
