@@ -2506,7 +2506,8 @@ struct Run
 		if (!init_loader(g_app)) {
 			LOGE("OpenXR loader init failed");
 		}
-		bool waiting_logged = false;
+		bool waiting_logged = false; //!< one WARN per pause (connection_gate.h)
+		ConnectionGate::clock::time_point paused_since{};
 		while (!g_render_quit) {
 			// Window changes from android_main (it hands over an acquired reference).
 			ANativeWindow *win = nullptr;
@@ -2522,11 +2523,14 @@ struct Run
 				}
 			}
 
-			// A camera call that may block (the consent dialog) owns the
-			// connection: make no OpenXR call (connection_gate.h). Nothing can be
-			// drawn meanwhile; the last frame presented showed the waiting card.
+			// A camera consent-point call holds the connection (connection_gate.h).
+			// One younger than 100 ms (a calibration re-read on a generation bump:
+			// a round trip) is waited out here. An older one is a pause: make no
+			// OpenXR call, nothing can be drawn meanwhile; the last frame presented
+			// showed the waiting card when a dialog may come. One WARN per pause.
 			const bool have_instance = g_instance != XR_NULL_HANDLE;
-			if (have_instance && !g_gate.try_enter_frame()) {
+			if (have_instance &&
+			    !g_gate.enter_frame(std::chrono::milliseconds(100), std::chrono::milliseconds(20))) {
 				if (window_changed) {
 					// Cannot tell the runtime now; keep the reference and retry next pass.
 					std::lock_guard<std::mutex> lk(g_win_mutex);
@@ -2537,15 +2541,21 @@ struct Run
 					}
 				}
 				if (!waiting_logged) {
-					waiting_logged = true;
-					LOGW("frame loop paused: the camera is waiting for the runtime (consent dialog)");
+					const ConnectionGate::Holder h = g_gate.holder();
+					if (h.active) {
+						waiting_logged = true;
+						paused_since = h.since;
+						LOGW("%s", frame_pause_message(h).c_str());
+					}
 				}
-				std::this_thread::sleep_for(std::chrono::milliseconds(20));
 				continue;
 			}
 			if (waiting_logged) {
 				waiting_logged = false;
-				LOGW("frame loop resumed");
+				const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+				                    ConnectionGate::clock::now() - paused_since)
+				                    .count();
+				LOGW("frame loop resumed (the camera call took %lld ms)", (long long)ms);
 			}
 
 			if (window_changed) {

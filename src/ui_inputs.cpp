@@ -81,8 +81,13 @@ build_ui_inputs(const UiSources &s)
 	case CameraPhase::Starting:
 	case CameraPhase::Suspended:
 	case CameraPhase::Stopped: u.camera_status = UiCameraStatus::Paused; break;
-	case CameraPhase::WaitingForPermission:
-	case CameraPhase::WaitingForRuntime: u.camera_status = UiCameraStatus::WaitingForPermission; break;
+	case CameraPhase::WaitingForPermission: u.camera_status = UiCameraStatus::WaitingForPermission; break;
+	case CameraPhase::WaitingForRuntime:
+		// A permission card only while the runtime's dialog may come; a reopen
+		// after an allowed start is just "starting".
+		u.camera_status =
+		    cs.consent_dialog_possible ? UiCameraStatus::WaitingForPermission : UiCameraStatus::Paused;
+		break;
 	case CameraPhase::Unavailable:
 	case CameraPhase::Refused:
 	case CameraPhase::NoSource: u.camera_status = UiCameraStatus::Unavailable; break;

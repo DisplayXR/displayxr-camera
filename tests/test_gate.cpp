@@ -6,6 +6,7 @@
 #include "connection_gate.h"
 
 #include <atomic>
+#include <string>
 #include <thread>
 
 using namespace dxrcam;
@@ -63,5 +64,68 @@ main()
 	stop = true;
 	loop.join();
 	CHECK(got);
+
+	using ms = std::chrono::milliseconds;
+	const auto elapsed_ms = [](ConnectionGate::clock::time_point t0) {
+		return (long long)std::chrono::duration_cast<ms>(ConnectionGate::clock::now() - t0).count();
+	};
+
+	std::printf("a short call (a calibration re-read) is waited out: no pause, no prompt wording\n");
+	{
+		std::atomic<bool> in{false};
+		std::thread w([&] {
+			g.begin_blocking_call("xrGetStereoCameraCalibrationDXR (RAW)", false);
+			in = true;
+			std::this_thread::sleep_for(ms(15)); // an IPC round trip
+			g.end_blocking_call();
+		});
+		while (!in) {
+			std::this_thread::yield();
+		}
+		const ConnectionGate::Holder h = g.holder();
+		CHECK(h.active);
+		CHECK(!h.may_prompt);
+		CHECK(std::string(h.what) == "xrGetStereoCameraCalibrationDXR (RAW)");
+		CHECK(frame_pause_message(h) ==
+		      "frame loop paused: a camera call holds the runtime connection (xrGetStereoCameraCalibrationDXR (RAW))");
+		const auto t0 = ConnectionGate::clock::now();
+		CHECK(g.enter_frame(ms(100), ms(20))); // entered once the call returned, well inside the grace
+		CHECK(elapsed_ms(t0) < 100);
+		g.leave_frame();
+		w.join();
+		CHECK(!g.holder().active);
+	}
+
+	std::printf("a long call (the consent dialog) is a pause: false after the grace, then per poll\n");
+	{
+		std::atomic<bool> in{false}, release{false};
+		std::thread w([&] {
+			g.begin_blocking_call("xrStartStereoCameraStreamDXR", true);
+			in = true;
+			while (!release) {
+				std::this_thread::sleep_for(ms(1));
+			}
+			g.end_blocking_call();
+		});
+		while (!in) {
+			std::this_thread::yield();
+		}
+		const ConnectionGate::Holder h = g.holder();
+		CHECK(h.may_prompt);
+		CHECK(frame_pause_message(h) ==
+		      "frame loop paused: the camera is waiting for the runtime's consent dialog (xrStartStereoCameraStreamDXR)");
+		auto t0 = ConnectionGate::clock::now();
+		CHECK(!g.enter_frame(ms(100), ms(20))); // waited out the grace
+		const long long first = elapsed_ms(t0);
+		CHECK(first >= 80 && first < 400);
+		t0 = ConnectionGate::clock::now();
+		CHECK(!g.enter_frame(ms(100), ms(20))); // already a pause: one poll, not another grace
+		const long long second = elapsed_ms(t0);
+		CHECK(second >= 15 && second < 80);
+		release = true;
+		w.join();
+		CHECK(g.enter_frame(ms(100), ms(20))); // the call returned: frames go on at once
+		g.leave_frame();
+	}
 	return CHECK_DONE();
 }

@@ -234,8 +234,11 @@ private:
 	wait_ms(int ms);
 	void
 	handle_events(double now);
+	//! Around a consent-point call (connection_gate.h). @p what names it for the
+	//! frame loop's log; @p may_prompt = the runtime's dialog may come (also shows
+	//! the waiting card first).
 	bool
-	blocking_call_begin(bool show_card_first);
+	blocking_call_begin(const char *what, bool may_prompt);
 	void
 	blocking_call_end();
 	bool

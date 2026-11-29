@@ -39,7 +39,10 @@ main()
 		CHECK(u.camera_status == UiCameraStatus::Live);
 		CHECK(!u.meter.visible); // no estimate yet
 		s.camera.phase = CameraPhase::WaitingForRuntime;
+		s.camera.consent_dialog_possible = true; // first open: the runtime's dialog may come
 		CHECK(build_ui_inputs(s).camera_status == UiCameraStatus::WaitingForPermission);
+		s.camera.consent_dialog_possible = false; // a reopen after an allowed start: no permission card
+		CHECK(build_ui_inputs(s).camera_status == UiCameraStatus::Paused);
 		s.camera.phase = CameraPhase::WaitingForPermission;
 		CHECK(build_ui_inputs(s).camera_status == UiCameraStatus::WaitingForPermission);
 		s.camera.phase = CameraPhase::Suspended;
