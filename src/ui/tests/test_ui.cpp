@@ -1231,8 +1231,9 @@ static void test_no_flip()
 	}
 }
 
-// The shutter blink: one black quad over the whole surface, UNDER every
-// control (first in painter's order), layout and touch untouched; and the
+// The shutter blink: one black quad over the whole surface and one white
+// frame inside the picture's edge, UNDER every control (first in painter's
+// order), layout and touch untouched; and the
 // thumbnail's pop for a new capture.
 static void test_shutter_blink()
 {
@@ -1241,7 +1242,16 @@ static void test_shutter_blink()
 	const Rect sh0 = rect_of(d.ui, kCtlShutter), th0 = rect_of(d.ui, kCtlThumbnail);
 	d.st.shutter_veil = 0.5f;
 	const DrawList &dl = d.ui.update(d.st, d.t);
-	EXPECT(dl.prims.size() == n0 + 1);
+	EXPECT(dl.prims.size() == n0 + 2); // the veil, and the white frame inside the picture's edge
+	if (dl.prims.size() > 1) {
+		// The frame: stroke only, white, at full strength from a half-closed veil, inside the picture.
+		const Prim &f = dl.prims[1];
+		const Rect pic = d.ui.picture_rect();
+		EXPECT((uint32_t)f.params[1] == (uint32_t)PrimKind::RRect && f.params[0] >= 1.0f);
+		EXPECT(f.fill[3] == 0 && f.stroke[0] > 0.99f && f.stroke[1] > 0.99f && f.stroke[2] > 0.99f);
+		NEAR(f.stroke[3] * f.params[2], 1.0, 1e-3);
+		EXPECT(f.shape[0] > pic.x && f.shape[1] > pic.y && f.shape[2] < pic.x + pic.w && f.shape[3] < pic.y + pic.h);
+	}
 	if (!dl.prims.empty()) {
 		const Prim &v = dl.prims[0];
 		EXPECT((uint32_t)v.params[1] == (uint32_t)PrimKind::RRect);
