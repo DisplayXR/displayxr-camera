@@ -26,6 +26,16 @@
  * A still that asks the runtime for nothing settles at the press and opens on
  * the next frame: the blink then lasts kMinHoldS + kOpenS and adds no wait.
  *
+ * How strong: measured on the tablet, the first version (82 % for 75 ms) was
+ * drawn and presented and still went unseen. Two reasons. A photo that does
+ * not pause the stream was dark for four frames. And in a dim room the
+ * picture is nearly black already: the veil took the screen's mean from
+ * 12 % to 4 % of white. So the hold is longer and deeper, and camui draws a
+ * white frame inside the picture's edge with the veil (seen on any picture).
+ * During a full-resolution still the frame loop itself runs at ~10 frames a
+ * second (gaps up to 0.1 s between frames), so nothing here is timed to less
+ * than that.
+ *
  * Whatever happens, the veil starts opening kTimeoutS after the press: a
  * stream that never comes back, or a still that never settles, cannot leave
  * the screen dark.
@@ -41,14 +51,14 @@ class ShutterBlink
 {
 public:
 	static constexpr double kCloseS = 0.045;    //!< press -> closed
-	static constexpr double kMinHoldS = 0.075;  //!< never opens earlier than this after the press
-	static constexpr double kRelaxAtS = 0.14;   //!< a hold longer than this relaxes from kPeak to kHold ...
+	static constexpr double kMinHoldS = 0.14;   //!< never opens earlier than this after the press
+	static constexpr double kRelaxAtS = 0.22;   //!< a hold longer than this relaxes from kPeak to kHold ...
 	static constexpr double kRelaxS = 0.18;     //!< ... over this long
 	static constexpr double kOpenS = 0.16;      //!< release -> clear
 	static constexpr double kStallGapS = 0.12;  //!< no new camera frame for this long = the stream paused
 	static constexpr double kTimeoutS = 0.8;    //!< opens this long after the press at the latest
-	static constexpr float kPeak = 0.82f;       //!< the closed shutter's opacity
-	static constexpr float kHold = 0.5f;        //!< a long hold's opacity (the held picture shows)
+	static constexpr float kPeak = 0.92f;       //!< the closed shutter's opacity
+	static constexpr float kHold = 0.66f;       //!< a long hold's opacity (the held picture shows)
 
 	//! A still was started (the shutter).
 	void

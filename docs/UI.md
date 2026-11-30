@@ -157,16 +157,18 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
 ## States not drawn (follow the same rules)
 
 - Taking a photo (the shutter blink): at the press the picture closes like a
-  shutter (a black veil to 82 % in 45 ms) and opens again (160 ms) on the
-  first new camera frame after the still. A photo that does not pause the
-  camera's stream blinks for about a quarter of a second and waits for
-  nothing. A photo that does (a sensor leaving its preview mode for one full
-  read-out) stays closed for the pause, relaxing to a 50 % dim so the last
-  picture shows through, with the shutter's disc held in. The veil is one
-  flat quad under every control, the same in both eyes; the frame loop never
-  stops. It opens 0.8 s after the press at the latest, whatever the camera
-  does. A new capture's thumbnail pops once in the rail (114 % to 100 %,
-  180 ms). Rules and numbers: `src/shutter_blink.h`.
+  shutter (a black veil to 92 % in 45 ms, with a 3 px white frame inside the
+  picture's edge so it shows on a dark picture too) and opens again (160 ms)
+  on the first new camera frame after the still, never sooner than 140 ms
+  after the press. A photo that does not pause the camera's stream blinks for
+  about a third of a second and waits for nothing. A photo that does (a
+  sensor leaving its preview mode for one full read-out) stays closed for the
+  pause, relaxing to a 66 % dim so the last picture shows through, with the
+  shutter's disc held in. The veil and the frame are flat, under every
+  control, the same in both eyes; the frame loop never stops. It opens 0.8 s
+  after the press at the latest, whatever the camera does. A new capture's
+  thumbnail pops once in the rail (114 % to 100 %, 180 ms). Rules and
+  numbers: `src/shutter_blink.h`.
 - Viewer lost: `3D` chip becomes `2D` (dim), one hint pill "Showing 2D until
   your eyes are found"; nothing else changes.
 - Camera paused / unavailable: centred card in the picture area, panel style,

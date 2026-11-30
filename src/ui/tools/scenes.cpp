@@ -95,6 +95,12 @@ std::vector<Scene> scenes()
 	{
 		State s = main_state();
 		s.hint_visible = false;
+		s.shutter_veil = 0.92f;  // the shutter closed (src/shutter_blink.h kPeak)
+		v.push_back({"ShutterClosed", "", "Main", s});
+	}
+	{
+		State s = main_state();
+		s.hint_visible = false;
 		s.camera_status = CameraStatus::Paused;
 		v.push_back({"CameraPaused", "", "Main", s});
 	}

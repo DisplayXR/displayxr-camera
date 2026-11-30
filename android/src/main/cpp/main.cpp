@@ -403,6 +403,10 @@ struct Run
 	uint64_t blink_frame_index = 0, blink_frame_gen = 0; //!< the camera frame last seen on screen
 	uint32_t blink_settled_seen = 0;                     //!< StillCapture::settled_count() last seen
 	bool blink_logged = true;
+	// What was actually DRAWN of the running blink (a veil nobody presented is no blink).
+	uint32_t blink_frames = 0, blink_dark_frames = 0; //!< frames drawn with a veil; with at least half the peak
+	float blink_max_veil = 0;
+	int64_t blink_last_ns = 0, blink_max_gap_ns = 0, blink_press_ns = 0, blink_first_dark_ns = 0;
 	std::atomic<uint32_t> g_thumb_serial{0};             //!< one per new capture thumbnail (it pops in the rail)
 	VideoRecorder g_video;
 	VideoVulkanCaps g_video_caps;
@@ -1783,6 +1787,10 @@ struct Run
 				g_feedback = (int)CaptureFeedback::StillTaken; // sound + tap at the press (review #18)
 				g_blink.press((double)mono_ns() / 1e9);        // and the viewfinder closes, drawn from the next frame
 				blink_logged = false;
+				blink_frames = blink_dark_frames = 0;
+				blink_max_veil = 0;
+				blink_max_gap_ns = blink_first_dark_ns = 0;
+				blink_press_ns = blink_last_ns = mono_ns();
 			}
 			return;
 		}
@@ -1919,14 +1927,38 @@ struct Run
 	update_capture_ui()
 	{
 		// The blink's opacity for this frame; one line per still says how long it held and why it opened.
-		g_host_ui.shutter_veil = g_blink.veil((double)mono_ns() / 1e9);
-		if (!blink_logged && g_blink.opened() != ShutterBlink::Opened::NotYet) {
+		const int64_t bnow = mono_ns();
+		g_host_ui.shutter_veil = g_blink.veil((double)bnow / 1e9);
+		if (!blink_logged) {
+			// Per frame of the blink: what this frame draws, and how long the loop took to get here.
+			if (blink_last_ns != 0) {
+				blink_max_gap_ns = std::max(blink_max_gap_ns, bnow - blink_last_ns);
+			}
+			blink_last_ns = bnow;
+			if (g_host_ui.shutter_veil > 0.01f) {
+				blink_frames++;
+				blink_max_veil = std::max(blink_max_veil, g_host_ui.shutter_veil);
+				if (g_host_ui.shutter_veil >= 0.5f * ShutterBlink::kPeak) {
+					blink_dark_frames++;
+					if (blink_first_dark_ns == 0) {
+						blink_first_dark_ns = bnow;
+					}
+				}
+			}
+		}
+		if (!blink_logged && !g_blink.active()) {
 			blink_logged = true;
 			const ShutterBlink::Opened o = g_blink.opened();
-			LOGW("shutter blink: held %.0f ms, opened %s", g_blink.held_s() * 1e3,
+			LOGW("shutter blink: held %.0f ms, opened %s; DRAWN: %u frame(s) with the veil, %u of them dark (>= half "
+			     "the peak), darkest %.0f %%, first dark frame %.0f ms after the press, longest gap between two frames "
+			     "of the loop %.0f ms",
+			     g_blink.held_s() * 1e3,
 			     o == ShutterBlink::Opened::AfterStall     ? "on the first camera frame after the stream paused"
 			     : o == ShutterBlink::Opened::AfterSettled ? "on the next camera frame (the stream did not pause)"
-			                                               : "on the TIMEOUT (no new camera frame, or the still never settled)");
+			                                               : "on the TIMEOUT (no new camera frame, or the still never settled)",
+			     blink_frames, blink_dark_frames, blink_max_veil * 100.0f,
+			     blink_first_dark_ns != 0 ? (double)(blink_first_dark_ns - blink_press_ns) / 1e6 : -1.0,
+			     (double)blink_max_gap_ns / 1e6);
 		}
 		g_host_ui.thumbnail_serial = g_thumb_serial.load();
 		poll_capture_trigger();

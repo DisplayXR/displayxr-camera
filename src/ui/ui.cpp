@@ -1611,7 +1611,15 @@ void Ui::Impl::paint_viewfinder(Painter &p, const State &st, double t)
 	// The shutter blink: one black quad over the whole surface, under every
 	// control (the rail's scrim and the chips stay as they are).
 	if (st.shutter_veil > 0) {
-		p.rrect({0, 0, W(), H()}, 0, rgb(0x000000, std::min(1.0f, st.shutter_veil)));
+		float v = std::min(1.0f, st.shutter_veil);
+		p.rrect({0, 0, W(), H()}, 0, rgb(0x000000, v));
+		// And a white frame inside the picture's edge. A black veil over a
+		// dark picture is next to nothing (a dim room at night: the picture's
+		// mean is 12 % of white, and 82 % black over it changed the screen by
+		// 8 %); a white line is seen against any picture. It is at full
+		// strength as soon as the veil is half closed and fades with it.
+		float fa = std::min(1.0f, v * 2.0f);
+		p.rrect({pic.x + 10, pic.y + 10, pic.w - 20, pic.h - 20}, 14, tok::clear, rgb(0xFFFFFF, fa), 3);
 	}
 
 	if (st.pro.grid && live) {
