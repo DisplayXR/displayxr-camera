@@ -59,6 +59,7 @@
 #include "log.h"
 #include "nv12_pair_source.h"
 #include "preview_renderer.h"
+#include "pair_sync.h"
 #include "rate_limit.h"
 #include "recording.h"
 #include "review_host.h"
@@ -134,6 +135,8 @@ settings_path()
 }
 
 const char *const kNoStereoHere = "3D is not available in this orientation: showing 2D";
+//! A press while the camera's two lenses are not lined up yet (src/pair_sync.h).
+const char *const kLensSyncNotice = "One moment: the camera is starting";
 std::atomic<bool> g_permission{false};
 std::atomic<bool> g_permission_denied{false}; //!< "don't ask again": only the settings page can grant it
 std::atomic<bool> g_settings_request{false};  //!< the camera card asks the activity to open the app's settings
@@ -416,6 +419,13 @@ struct Run
 	uint32_t g_last_cuts = 0;
 	uint64_t g_frame_conv_gen = 0;             //!< the stream g_frame_conv belongs to
 	int64_t notice_until_ns = 0;
+	// Capture waits for the two lenses (src/pair_sync.h): a source may publish
+	// frames before it lined them up; a press in that time is carried out when
+	// they are (or when the source turns out not to line them up).
+	PairSync g_sync;
+	bool shutter_deferred = false;
+	int64_t shutter_deferred_ns = 0;
+	uint64_t shutter_deferred_gen = 0;
 	float idle_fps = 0, rec_fps_sum = 0;       //!< viewfinder rate before / while recording
 	uint32_t rec_fps_n = 0;
 	float rec_fps_before = 0;
@@ -1794,11 +1804,54 @@ struct Run
 		g_feedback = (int)CaptureFeedback::RecordingStopped;
 	}
 
+	//! Every frame (render thread): the newest camera frame into g_sync, and a
+	//! press that waited for the lenses is carried out once they are lined up.
+	void
+	sync_observe()
+	{
+		const int64_t now = mono_ns();
+		auto lf = g_camera->latest();
+		if (lf && lf->id.valid) {
+			g_sync.on_frame(lf->id.generation, lf->time.frame_index, now, lf->result.has_eye_times,
+			                lf->result.eye_ns[1] - lf->result.eye_ns[0]);
+		}
+		if (!shutter_deferred) {
+			return;
+		}
+		if (g_sync.generation() != shutter_deferred_gen) {
+			shutter_deferred = false; // another camera now: the press was for the one that is gone
+			LOGW("capture: the press that waited for the lenses is dropped (the camera changed)");
+			return;
+		}
+		if (!g_sync.settling(now)) {
+			shutter_deferred = false;
+			LOGW("capture: the press waited %.0f ms for the camera's two lenses (now %.3f ms apart)",
+			     (double)(now - shutter_deferred_ns) / 1e6, (double)g_sync.gap_ns() / 1e6);
+			on_shutter();
+		}
+	}
+
 	void
 	on_shutter()
 	{
 		if (!g_capture_ready) {
 			LOGW("capture: not available (no storage directory or no GPU pass)");
+			return;
+		}
+		// A press that starts a capture (a photo, a recording) while the camera's
+		// two lenses are not lined up yet waits for them (sync_observe).
+		const bool starts = g_host_ui.mode == camui::Mode::Photo || g_video.state() == VideoRecorder::State::Idle;
+		if (starts && g_sync.settling(mono_ns())) {
+			if (!shutter_deferred) {
+				shutter_deferred = true;
+				shutter_deferred_ns = mono_ns();
+				shutter_deferred_gen = g_sync.generation();
+				LOGW("capture: the camera's two lenses are not lined up yet (eyes exposed %.3f ms apart): the %s "
+				     "waits for them",
+				     (double)g_sync.gap_ns() / 1e6, g_host_ui.mode == camui::Mode::Photo ? "photo" : "recording");
+				g_host_ui.notice = kLensSyncNotice;
+				notice_until_ns = mono_ns() + 1500000000LL;
+			}
 			return;
 		}
 		if (g_host_ui.mode == camui::Mode::Photo) {
@@ -2164,6 +2217,7 @@ struct Run
 					have_pair = review ? false : g_pairs.prepare(cmd, slot, &pair);
 					blink_observe(have_pair, pair);
 					held_pair = have_pair && pair.held;
+					sync_observe();
 					if (have_pair && pair.time.frame_index != lat_shown_index && pair.time.left_ns > 0) {
 						lat_shown_index = pair.time.frame_index;
 						lat_pending_cap_ns = pair.time.left_ns;
