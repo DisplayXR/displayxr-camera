@@ -291,22 +291,30 @@ CameraStream::stop(int max_wait_ms)
 void
 CameraStream::flip()
 {
-	std::lock_guard<std::mutex> lk(mutex_);
-	ctl_.flip(mono_s());
-	LOGW("camera: the user wants the %s camera", ctl_.wanted() == Facing::Front ? "front" : "rear");
-	publish_card_locked();
-	wake_cv_.notify_all();
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		ctl_.flip(mono_s());
+		LOGW("camera: the user wants the %s camera", ctl_.wanted() == Facing::Front ? "front" : "rear");
+		publish_card_locked();
+	}
+	wake_worker(); // now, not at the next frame's wake
 }
 
 void
 CameraStream::set_wanted(Facing facing)
 {
-	std::lock_guard<std::mutex> lk(mutex_);
-	if (ctl_.wanted() != facing) {
-		ctl_.set_wanted(facing, mono_s());
-		LOGW("camera: the user wants the %s camera", facing == Facing::Front ? "front" : "rear");
-		publish_card_locked();
-		wake_cv_.notify_all();
+	bool changed = false;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		if (ctl_.wanted() != facing) {
+			ctl_.set_wanted(facing, mono_s());
+			LOGW("camera: the user wants the %s camera", facing == Facing::Front ? "front" : "rear");
+			publish_card_locked();
+			changed = true;
+		}
+	}
+	if (changed) {
+		wake_worker(); // now, not at the next frame's wake
 	}
 }
 
@@ -374,6 +382,28 @@ CameraStream::on_event(const XrEventDataBuffer &ev)
 }
 
 std::shared_ptr<const CpuStereoFrame>
+CameraStream::held() const
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	if (held_ != nullptr && mono_s() - held_since_ > kHeldMaxS) {
+		return nullptr; // whatever keeps the next stream away, not a still picture for ever
+	}
+	return held_;
+}
+
+void
+CameraStream::set_state_dir(const std::string &dir)
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	consent_marker_ = dir.empty() ? std::string() : dir + "/camera_allowed";
+	if (!consent_marker_.empty() && access(consent_marker_.c_str(), F_OK) == 0) {
+		consent_marker_written_ = true;
+		ctl_.set_consent_known(true);
+		LOGW("camera: a start was allowed in an earlier run: the first start shows \"starting\", not the permission card");
+	}
+}
+
+std::shared_ptr<const CpuStereoFrame>
 CameraStream::latest() const
 {
 	std::lock_guard<std::mutex> lk(mutex_);
@@ -401,6 +431,23 @@ CameraStream::publish_card_locked()
 	stats_.card_on_action = (uint32_t)c.on_action;
 	stats_.stream_generation = ctl_.stream_generation();
 	stats_.consent_dialog_possible = c.phase == CameraPhase::WaitingForRuntime && !ctl_.consent_known();
+	stats_.busy = c.visible && c.busy;
+	if (!stats_.busy) {
+		held_.reset(); // streaming again, or the camera needs the user: nothing held under either
+	}
+	// What the next run starts from (set_state_dir): written once a start was
+	// allowed, removed when the runtime refuses.
+	if (!consent_marker_.empty() && ctl_.consent_known() != consent_marker_written_) {
+		consent_marker_written_ = ctl_.consent_known();
+		if (consent_marker_written_) {
+			const int fd = ::open(consent_marker_.c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+			if (fd >= 0) {
+				close(fd);
+			}
+		} else {
+			unlink(consent_marker_.c_str());
+		}
+	}
 	stats_.can_flip = ctl_.can_flip();
 	stats_.has_front = ctl_.has_facing(Facing::Front);
 	if (c.phase != CameraPhase::Streaming) {
@@ -1234,6 +1281,12 @@ CameraStream::close_stream(double now)
 	std::lock_guard<std::mutex> lk(mutex_);
 	stats_.fps = 0;
 	stats_.source_fps = stats_.service_delivered_fps = 0;
+	// Replaced by another stream right away (the user's flip, another size):
+	// its last frame stays for the screen until the new one delivers (held()).
+	if (latest_ != nullptr && ctl_.will_reopen() && !quit_) {
+		held_ = latest_;
+		held_since_ = now;
+	}
 	ctl_.on_closed(now);
 	latest_.reset();
 	publish_card_locked();

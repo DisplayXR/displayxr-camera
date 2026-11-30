@@ -87,6 +87,44 @@ main()
 		d.set_available_facings(true, true, 10);
 		CHECK(d.can_flip() && d.wanted() == Facing::Front);
 	}
+	std::printf("starting / switching is 'busy' (a progress mark, no card); anything the user must read is not\n");
+	{
+		CameraController c = ready();
+		CHECK(c.card().visible && c.card().busy); // Starting
+		c.on_opening(0);
+		CHECK(c.card().message == "Waiting for camera permission." && !c.card().busy); // the dialog may come
+		c.on_open_result(OpenResult::Ok, Facing::Rear, 0.1);
+		CHECK(c.card().busy); // open, no frame yet
+		c.on_first_frame();
+		CHECK(!c.card().visible && !c.card().busy);
+		c.on_camera_state(3); // SUSPENDED by the runtime: "The camera is paused." is a sentence to read
+		CHECK(c.card().visible && !c.card().busy);
+		c.on_camera_state(1);
+		// The flip: closed, opening, open, all busy; the stream being replaced "will reopen".
+		c.flip(1);
+		CHECK(c.will_reopen());
+		c.on_closed(1);
+		CHECK(c.card().busy);
+		c.on_opening(1);
+		CHECK(c.card().busy && c.card().message.find("Starting") != std::string::npos); // consent known: no permission card
+		c.on_open_result(OpenResult::Busy, Facing::Front, 1.1);
+		CHECK(c.card().visible && !c.card().busy); // "not available": a card
+		// A user stop is not a switch.
+		CameraController d = ready();
+		d.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		d.on_first_frame();
+		d.on_stream_ended(EndReason::UserStopped, 1);
+		CHECK(!d.will_reopen() && !d.card().busy);
+	}
+	std::printf("consent learned in an earlier run: the first start says 'starting', a refusal forgets it\n");
+	{
+		CameraController c = ready();
+		c.set_consent_known(true);
+		c.on_opening(0);
+		CHECK(c.card().busy && c.card().message.find("Starting") != std::string::npos);
+		c.on_open_result(OpenResult::ConsentRefused, Facing::Rear, 0.1);
+		CHECK(!c.consent_known() && !c.card().busy);
+	}
 	std::printf("no extension: 'no 3D camera source', no button, never opens\n");
 	{
 		CameraController c = ready();
@@ -106,7 +144,10 @@ main()
 		CHECK(c.wanted() == Facing::Front);
 		CHECK(c.should_close()); // the rear stream is not what the user wants now
 		c.on_closed(1);
-		CHECK(!c.should_open(1.2)); // never reopen sooner than 0.5 s after a close
+		CHECK(c.should_open(1.0)); // the camera the user switched to opens at once, no 0.5 s of nothing
+		c.on_opening(1.0);
+		c.on_open_result(OpenResult::Busy, Facing::Front, 1.1);
+		CHECK(!c.should_open(1.2)); // its retry is a retry: back-off, and never sooner than 0.5 s after a close
 		CHECK(c.should_open(1.6));
 		c.on_open_result(OpenResult::Busy, Facing::Front, 1.6);
 		CHECK(c.wanted() == Facing::Front); // a failure never changes what the user asked for

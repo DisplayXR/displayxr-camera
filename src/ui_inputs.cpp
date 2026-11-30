@@ -105,6 +105,7 @@ build_ui_inputs(const UiSources &s)
 	u.camera_message = cs.card_message;
 	u.camera_action = cs.card_action;
 	u.camera_action_hidden = cs.card_action.empty();
+	u.camera_busy = cs.busy && u.camera_status != UiCameraStatus::Live;
 	u.status_detail = cs.status;
 	u.convergence = s.applied_convergence;
 	u.convergence_valid = s.convergence_valid;

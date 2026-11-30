@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <thread>
 
@@ -687,6 +688,7 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		             : pair->kind == PixelKind::Nv12Video ? 3
 		                                                  : 0;
 		p.flags[1] = srgb_ ? 1 : 0;
+		p.flags[2] = (int32_t)std::lround((1.0f - std::min(1.0f, std::max(0.0f, picture_gain_))) * 1024.0f);
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[slot][es.source_half], 0,
 		                        nullptr);

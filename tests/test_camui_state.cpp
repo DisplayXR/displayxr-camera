@@ -14,6 +14,7 @@ main()
 	in.capture_text = "1280 \xC3\x97 720 per eye";
 	in.viewer_tracked = true;
 	in.camera_status = UiCameraStatus::WaitingForPermission;
+	in.camera_busy = true;
 	in.reticle.visible = true;
 	in.reticle.x = 0.4f;
 	in.reticle.y = 0.5f;
@@ -32,6 +33,7 @@ main()
 
 	camui::State s = to_camui_state(in, host, pic);
 	CHECK(s.camera_status == camui::CameraStatus::WaitingForPermission);
+	CHECK(s.camera_busy);
 	CHECK(s.camera_name == "Rear camera" && s.viewer_tracked);
 	CHECK(s.reticle.visible);
 	CHECK_NEAR(s.reticle.x, 0.5, 1e-6); // 0.4 of the canvas = half of the picture

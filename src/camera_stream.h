@@ -222,6 +222,28 @@ public:
 	std::shared_ptr<const CpuStereoFrame>
 	latest() const;
 
+	/*!
+	 * The last frame of the stream that was just closed to open another one
+	 * (the user's flip, another video size), while that other one is on its
+	 * way: something to keep on screen instead of black. Null as soon as the
+	 * new stream delivers, when the camera needs the user (any card with a
+	 * sentence), and kHeldMaxS after the close whatever happens. It is NOT a
+	 * camera frame to measure, focus on, photograph or record: only latest() is.
+	 */
+	std::shared_ptr<const CpuStereoFrame>
+	held() const;
+	static constexpr double kHeldMaxS = 6.0;
+
+	/*!
+	 * Where the app keeps what it learned across runs (its private files
+	 * directory; before start()). Today one fact: the runtime allowed a start
+	 * for this app, so the next run's first start shows "starting", not
+	 * "waiting for permission", and does not wait for that card to be
+	 * presented (camera_controller.h set_consent_known()).
+	 */
+	void
+	set_state_dir(const std::string &dir);
+
 	CameraStats
 	stats() const;
 
@@ -405,6 +427,10 @@ private:
 	CameraController ctl_;
 	std::deque<PendingEvent> events_;
 	std::shared_ptr<const CpuStereoFrame> latest_;
+	std::shared_ptr<const CpuStereoFrame> held_; //!< held(): the closed stream's last frame
+	double held_since_ = 0;
+	std::string consent_marker_;                 //!< set_state_dir(): the file that says "allowed before"
+	bool consent_marker_written_ = false;
 	CameraStats stats_;
 	std::string last_logged_;
 	ControlWish wish_;          //!< what the app wants (set_controls)

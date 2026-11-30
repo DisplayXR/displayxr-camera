@@ -84,6 +84,10 @@ struct RectifiedStereoPair
 	//! ... and its generation: a new conversion is a new number even when the
 	//! driver hands back a handle value it used before.
 	uint64_t ycbcr_gen = 0;
+	//! Not a live picture: the last frame of a stream that was closed to open
+	//! another one (CameraStream::held()), kept on screen meanwhile. Shown
+	//! dimmed and flat; never measured, photographed or recorded.
+	bool held = false;
 };
 
 //! Luma of both eyes of one pair, kept alive by @ref keepalive.

@@ -133,6 +133,7 @@ struct UiInputs
 	std::string camera_message; //!< the camera card's sentence (camera_controller.h)
 	std::string camera_action;  //!< its button label
 	bool camera_action_hidden = true;
+	bool camera_busy = false; //!< starting / switching: a progress mark, not the card (CameraStats::busy)
 	UiReticle reticle;
 	UiMeter meter;
 	UiWarningState warning;

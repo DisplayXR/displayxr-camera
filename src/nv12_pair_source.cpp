@@ -37,14 +37,20 @@ bool
 Nv12PairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *out)
 {
 	auto f = camera_->latest();
+	const bool held = !f;
+	if (held) {
+		f = camera_->held(); // switching cameras: the closed stream's last frame, not black
+	}
 	if (!f) {
-		// Not streaming (closed, reopening, paused): no picture rather than a
-		// frozen one; the UI shows the camera card.
+		// Not streaming and nothing held (paused, refused, unavailable): no
+		// picture rather than a frozen one; the UI shows the camera card.
 		have_ = false;
 		uploaded_index_ = 0;
 		return false;
 	}
-	if (f->time.frame_index != uploaded_index_ && f->width >= 2 && f->height >= 2 && slot < slots_) {
+	pair_.held = held;
+	if ((f->time.frame_index != uploaded_index_ || f->stream_generation != uploaded_gen_) && f->width >= 2 &&
+	    f->height >= 2 && slot < slots_) {
 		const uint32_t w = f->width, h = f->height;
 		if (y_.w != w || y_.h != h) {
 			// A new stream size: the GPU must be done with the old images.
@@ -70,6 +76,7 @@ Nv12PairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair 
 		vk_record_upload(cmd, st.buffer, 0, f->y_pitch, &y_);
 		vk_record_upload(cmd, st.buffer, f->uv_offset, f->uv_pitch / 2, &uv_);
 		uploaded_index_ = f->time.frame_index;
+		uploaded_gen_ = f->stream_generation;
 
 		pair_.kind = PixelKind::Nv12;
 		pair_.eye_w = w / 2;

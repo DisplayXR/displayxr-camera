@@ -248,9 +248,11 @@ struct Ui::Impl {
 	float pro_scroll = 0, pro_scroll_max = 0;  // dp
 
 	// motion
-	Anim pro_open, rec_on, video, warn_on, reticle_on, reticle_pop, hint_on, review_hint_on, card_on, thumb_pop;
+	Anim pro_open, rec_on, video, warn_on, reticle_on, reticle_pop, hint_on, review_hint_on, card_on, thumb_pop, busy_on;
 	uint32_t thumb_serial = 0;
 	bool thumb_serial_seen = false;
+	bool busy_seen = false;
+	double busy_since = 0;
 	std::unordered_map<int, Anim> press;   // per control
 	std::unordered_map<int, Anim> toggles; // switch knobs / segment highlights
 	uint32_t reticle_serial = 0;
@@ -283,6 +285,7 @@ struct Ui::Impl {
 		card_on.dur = 0.16f;
 		thumb_pop.dur = 0.18f;
 		thumb_pop.snap(1.0f);
+		busy_on.dur = 0.18f;
 	}
 
 	float W() const { return (float)w / s; }
@@ -596,13 +599,19 @@ void Ui::Impl::animate(const State &st, double t)
 	video.set(st.mode == Mode::Video ? 1.0f : 0.0f, t);
 	if (st.warning.kind != Warning::None) last_warning = st.warning.kind;
 	warn_on.set(vf && live && st.warning.kind != Warning::None ? 1.0f : 0.0f, t);
-	if (!live) {
+	bool busy = vf && !live && st.camera_busy;
+	if (!live && !busy) {
 		last_status = st.camera_status;
 		last_card_message = st.camera_message;
 		last_card_action = st.camera_action;
 		last_card_action_hidden = st.camera_action_hidden;
 	}
-	card_on.set(vf && !live ? 1.0f : 0.0f, t);
+	card_on.set(vf && !live && !busy ? 1.0f : 0.0f, t);
+	// Starting / switching: no card. The dots only after a moment, so a
+	// switch that takes a few frames shows nothing.
+	if (busy && !busy_seen) busy_since = t;
+	busy_seen = busy;
+	busy_on.set(busy && t - busy_since >= 0.25 ? 1.0f : 0.0f, t);
 
 	bool hint = vf && (!st.notice.empty() ||
 	                   (live && (!st.viewer_tracked || (st.hint_visible && st.rec == RecState::Idle && !st.pro.open &&
@@ -641,7 +650,7 @@ void Ui::Impl::animate(const State &st, double t)
 
 	if (settle_next) {
 		for (Anim *a : {&pro_open, &rec_on, &video, &warn_on, &reticle_on, &reticle_pop, &hint_on, &review_hint_on,
-		                &card_on, &thumb_pop})
+		                &card_on, &thumb_pop, &busy_on})
 			a->snap(a->to);
 		for (auto &kv : press) kv.second.snap(kv.second.to);
 		for (auto &kv : toggles) kv.second.snap(kv.second.to);
@@ -1652,6 +1661,17 @@ void Ui::Impl::paint_viewfinder(Painter &p, const State &st, double t)
 	record_pill(p, st);
 	warning_card(p, st);
 	camera_card(p, st, pic);
+	if (float ba = busy_on.value(t); ba > 0) {
+		// Three dots, one after the other, in the middle of the picture: flat,
+		// small, no words (UI.md "States not drawn").
+		for (int i = 0; i < 3; i++) {
+			float ph = (float)std::fmod(t * 1.25 - 0.16 * i, 1.0);
+			if (ph < 0) ph += 1.0f;
+			float pulse = ph < 0.5f ? std::sin(ph * 2.0f * 3.14159265f) : 0.0f;
+			p.circle(pic.x + pic.w * 0.5f + (float)(i - 1) * 18.0f, pic.y + pic.h * 0.5f, 7.0f,
+			         rgb(0xFFFFFF, ba * (0.30f + 0.60f * pulse)));
+		}
+	}
 	rail(p, st, t);
 	pro_panel(p, st, t);
 }

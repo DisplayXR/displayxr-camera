@@ -961,6 +961,13 @@ static void test_camera_card_overrides()
 	EXPECT(wide.w >= 44 && wide.h >= 44);
 	EXPECT(has(b.tap_ctl(kCtlCameraCardAction), IntentKind::CameraCardAction));
 
+	// Starting / switching: no card at all (three dots instead), so no action to tap.
+	State busy = scene("CameraPaused");
+	busy.camera_busy = true;
+	Driver d(busy);
+	Rect gone;
+	EXPECT(!d.ui.control_rect(kCtlCameraCardAction, &gone));
+
 	s.camera_message = "This device has no 3D camera source.";
 	s.camera_action.clear();
 	s.camera_action_hidden = true;
