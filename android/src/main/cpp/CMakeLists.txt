@@ -90,6 +90,7 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/video_recorder.cpp
     ${REPO_ROOT}/src/view_math.cpp
     ${REPO_ROOT}/src/screen_layout.cpp
+    ${REPO_ROOT}/src/shutter_blink.cpp
     ${REPO_ROOT}/src/vk_util.cpp
     ${SHADER_HEADERS})
 

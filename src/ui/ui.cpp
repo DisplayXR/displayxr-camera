@@ -248,7 +248,9 @@ struct Ui::Impl {
 	float pro_scroll = 0, pro_scroll_max = 0;  // dp
 
 	// motion
-	Anim pro_open, rec_on, video, warn_on, reticle_on, reticle_pop, hint_on, review_hint_on, card_on;
+	Anim pro_open, rec_on, video, warn_on, reticle_on, reticle_pop, hint_on, review_hint_on, card_on, thumb_pop;
+	uint32_t thumb_serial = 0;
+	bool thumb_serial_seen = false;
 	std::unordered_map<int, Anim> press;   // per control
 	std::unordered_map<int, Anim> toggles; // switch knobs / segment highlights
 	uint32_t reticle_serial = 0;
@@ -279,6 +281,8 @@ struct Ui::Impl {
 		hint_on.dur = 0.15f;
 		review_hint_on.dur = 0.15f;
 		card_on.dur = 0.16f;
+		thumb_pop.dur = 0.18f;
+		thumb_pop.snap(1.0f);
 	}
 
 	float W() const { return (float)w / s; }
@@ -620,6 +624,14 @@ void Ui::Impl::animate(const State &st, double t)
 	reticle_visible = rv;
 	reticle_on.set(rv ? 1.0f : 0.0f, t);
 
+	// A new capture's thumbnail pops once (not the one the session starts with).
+	if (thumb_serial_seen && st.thumbnail_serial != thumb_serial && st.thumbnail_available) {
+		thumb_pop.snap(1.14f);
+		thumb_pop.set(1.0f, t);
+	}
+	thumb_serial = st.thumbnail_serial;
+	thumb_serial_seen = true;
+
 	for (int id = 1; id < kCtlCount; id++) {
 		if (id == pressed)
 			press_anim(id).set(1.0f, t);
@@ -629,7 +641,7 @@ void Ui::Impl::animate(const State &st, double t)
 
 	if (settle_next) {
 		for (Anim *a : {&pro_open, &rec_on, &video, &warn_on, &reticle_on, &reticle_pop, &hint_on, &review_hint_on,
-		                &card_on})
+		                &card_on, &thumb_pop})
 			a->snap(a->to);
 		for (auto &kv : press) kv.second.snap(kv.second.to);
 		for (auto &kv : toggles) kv.second.snap(kv.second.to);
@@ -1322,10 +1334,13 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 		Rect r = R.thumb_r;
 		float pr = press_anim(kCtlThumbnail).value(t);
 		if (st.thumbnail_available) {
-			p.rrect(r, 14, rgb(0xFFFFFF, 0.06f));
-			p.image(kSlotThumbnail, {r.x + 2, r.y + 2, r.w - 4, r.h - 4}, 12, st.thumbnail_aspect);
-			if (pr > 0) p.rrect(r, 14, rgb(0x000000, 0.25f * pr));
-			p.rrect(r, 14, tok::clear, tok::ink, 2);
+			// A new capture: drawn a little larger for a moment (the touch target stays put).
+			float pop = thumb_pop.value(t);
+			Rect d = {r.x - r.w * (pop - 1) * 0.5f, r.y - r.h * (pop - 1) * 0.5f, r.w * pop, r.h * pop};
+			p.rrect(d, 14, rgb(0xFFFFFF, 0.06f));
+			p.image(kSlotThumbnail, {d.x + 2, d.y + 2, d.w - 4, d.h - 4}, 12, st.thumbnail_aspect);
+			if (pr > 0) p.rrect(d, 14, rgb(0x000000, 0.25f * pr));
+			p.rrect(d, 14, tok::clear, tok::ink, 2);
 			if (idle) p.hit(kCtlThumbnail, r);
 		} else {
 			p.rrect(r, 14, rgb(0xFFFFFF, 0.06f), rgb(0xFFFFFF, 0.35f), 2);
@@ -1365,7 +1380,8 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 		float cx = R.shutter_idle.x + (R.shutter_rec.x - R.shutter_idle.x) * rec;
 		float cy = R.shutter_idle.y + (R.shutter_rec.y - R.shutter_idle.y) * rec;
 		p.circle(cx, cy, lay::kShutter, tok::clear, tok::ink, 4);
-		float pr = press_anim(kCtlShutter).value(t);
+		// Pressed in under the finger, and for as long as the shutter blink is up.
+		float pr = std::max(press_anim(kCtlShutter).value(t), std::min(1.0f, std::max(0.0f, st.shutter_veil) * 2.0f));
 		float d = (66.0f + (32.0f - 66.0f) * rec) * (1.0f - 0.1f * pr);
 		float rad = (33.0f + (8.0f - 33.0f) * rec) * (1.0f - 0.1f * pr);
 		Color c = mix(mix(tok::ink, tok::record, vid), tok::record, rec);
@@ -1591,6 +1607,12 @@ void Ui::Impl::paint_viewfinder(Painter &p, const State &st, double t)
 	Rect pic = L.pic;
 	picture = {pic.x * s, pic.y * s, pic.w * s, pic.h * s};
 	bool live = st.camera_status == CameraStatus::Live;
+
+	// The shutter blink: one black quad over the whole surface, under every
+	// control (the rail's scrim and the chips stay as they are).
+	if (st.shutter_veil > 0) {
+		p.rrect({0, 0, W(), H()}, 0, rgb(0x000000, std::min(1.0f, st.shutter_veil)));
+	}
 
 	if (st.pro.grid && live) {
 		// Rule of thirds over the picture: 1 px, 28 % white.

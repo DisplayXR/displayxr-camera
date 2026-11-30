@@ -1231,8 +1231,58 @@ static void test_no_flip()
 	}
 }
 
+// The shutter blink: one black quad over the whole surface, UNDER every
+// control (first in painter's order), layout and touch untouched; and the
+// thumbnail's pop for a new capture.
+static void test_shutter_blink()
+{
+	Driver d(scene("Main"));
+	const size_t n0 = d.ui.update(d.st, d.t).prims.size();
+	const Rect sh0 = rect_of(d.ui, kCtlShutter), th0 = rect_of(d.ui, kCtlThumbnail);
+	d.st.shutter_veil = 0.5f;
+	const DrawList &dl = d.ui.update(d.st, d.t);
+	EXPECT(dl.prims.size() == n0 + 1);
+	if (!dl.prims.empty()) {
+		const Prim &v = dl.prims[0];
+		EXPECT((uint32_t)v.params[1] == (uint32_t)PrimKind::RRect);
+		EXPECT(v.quad[0] <= 0 && v.quad[1] <= 0 && v.quad[2] >= 1280 && v.quad[3] >= 800);
+		EXPECT(v.fill[0] == 0 && v.fill[1] == 0 && v.fill[2] == 0);
+		NEAR(v.fill[3] * v.params[2], 0.5, 1e-3);
+	}
+	// Nothing moved, and the controls still answer under the veil.
+	const Rect sh1 = rect_of(d.ui, kCtlShutter), th1 = rect_of(d.ui, kCtlThumbnail);
+	EXPECT(sh0.x == sh1.x && sh0.y == sh1.y && sh0.w == sh1.w && th0.x == th1.x && th0.y == th1.y);
+	EXPECT(has(d.tap_ctl(kCtlShutter), IntentKind::Shutter));
+	EXPECT(has(d.tap_ctl(kCtlFlip), IntentKind::Flip));
+	d.st.shutter_veil = 0.0f;
+	EXPECT(d.ui.update(d.st, d.t).prims.size() == n0);
+
+	// The thumbnail's image as drawn (px width).
+	auto thumb_w = [&](const DrawList &l) {
+		for (const Prim &p : l.prims)
+			if ((uint32_t)p.params[1] == (uint32_t)PrimKind::Image && p.image == kSlotThumbnail) return p.shape[2] - p.shape[0];
+		return -1.0f;
+	};
+	const float w0 = thumb_w(d.ui.update(d.st, d.t));
+	EXPECT(w0 > 0);
+	d.st.thumbnail_serial++;  // a new capture
+	const float w_pop = thumb_w(d.ui.update(d.st, d.t));
+	EXPECT(w_pop > w0 * 1.08f);
+	const Rect th2 = rect_of(d.ui, kCtlThumbnail);
+	EXPECT(th2.x == th0.x && th2.w == th0.w);  // the touch target stays put
+	d.t += 0.5;
+	NEAR(thumb_w(d.ui.update(d.st, d.t)), w0, 1e-3);
+	// The session's first thumbnail (whatever its serial) does not pop.
+	State s2 = scene("Main");
+	s2.thumbnail_serial = 7;
+	Driver e(s2);
+	e.t += 0.01;
+	NEAR(thumb_w(e.ui.update(e.st, e.t)), w0, 1e-3);
+}
+
 int main()
 {
+	test_shutter_blink();
 	test_focus_relative();
 	test_review_stage();
 	test_layout_matches_mockups();

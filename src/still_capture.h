@@ -79,6 +79,17 @@ public:
 	std::string
 	saving_notice(int64_t now_ns) const;
 
+	/*!
+	 * How many stills are past the camera: the pixels arrived, or there are
+	 * none to wait for (no request, refused, failed). Any thread. The shutter
+	 * blink opens on the first new stream frame after it moves (shutter_blink.h).
+	 */
+	uint32_t
+	settled_count() const
+	{
+		return settled_.load();
+	}
+
 	//! The shutter (render thread): queue a photo. False when kMaxPendingStills
 	//! are outstanding.
 	bool
@@ -119,6 +130,7 @@ private:
 	std::thread thread_;
 	std::atomic<bool> quit_{false};
 	std::atomic<int64_t> wait_t0_ns_{0}; //!< CLOCK_MONOTONIC of the still request while waiting for it, else 0
+	std::atomic<uint32_t> settled_{0};
 	mutable std::mutex mutex_;
 	std::condition_variable cv_;
 	std::deque<ShotContext> queue_; //!< photos waiting behind the one being saved (mutex_)

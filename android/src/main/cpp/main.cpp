@@ -62,6 +62,7 @@
 #include "rate_limit.h"
 #include "recording.h"
 #include "review_host.h"
+#include "shutter_blink.h"
 #include "still_capture.h"
 #include "video_recorder.h"
 
@@ -396,6 +397,13 @@ struct Run
 	// Capture (src/still_capture.h, src/video_recorder.h).
 	CaptureHost g_capture_host;
 	StillCapture g_still;
+	// The shutter blink (src/shutter_blink.h): the viewfinder closes at the press
+	// and opens on the first new camera frame after the still. Render thread.
+	ShutterBlink g_blink;
+	uint64_t blink_frame_index = 0, blink_frame_gen = 0; //!< the camera frame last seen on screen
+	uint32_t blink_settled_seen = 0;                     //!< StillCapture::settled_count() last seen
+	bool blink_logged = true;
+	std::atomic<uint32_t> g_thumb_serial{0};             //!< one per new capture thumbnail (it pops in the rail)
 	VideoRecorder g_video;
 	VideoVulkanCaps g_video_caps;
 	bool g_capture_ready = false;
@@ -1773,6 +1781,8 @@ struct Run
 			}
 			if (g_still.shoot(ctx)) {
 				g_feedback = (int)CaptureFeedback::StillTaken; // sound + tap at the press (review #18)
+				g_blink.press((double)mono_ns() / 1e9);        // and the viewfinder closes, drawn from the next frame
+				blink_logged = false;
 			}
 			return;
 		}
@@ -1886,9 +1896,39 @@ struct Run
 #endif
 	}
 
+	//! The shutter blink's view of this frame (render thread, every frame, right
+	//! after the pair source's prepare): the capture stage settling first, so a
+	//! camera frame new in the same frame counts as coming after it.
+	void
+	blink_observe(bool have_pair, const RectifiedStereoPair &pair)
+	{
+		const double now = (double)mono_ns() / 1e9;
+		const uint32_t settled = g_still.settled_count();
+		if (settled != blink_settled_seen) {
+			blink_settled_seen = settled;
+			g_blink.settled(now);
+		}
+		if (have_pair && (pair.time.frame_index != blink_frame_index || pair.id.generation != blink_frame_gen)) {
+			blink_frame_index = pair.time.frame_index;
+			blink_frame_gen = pair.id.generation;
+			g_blink.new_frame(now);
+		}
+	}
+
 	void
 	update_capture_ui()
 	{
+		// The blink's opacity for this frame; one line per still says how long it held and why it opened.
+		g_host_ui.shutter_veil = g_blink.veil((double)mono_ns() / 1e9);
+		if (!blink_logged && g_blink.opened() != ShutterBlink::Opened::NotYet) {
+			blink_logged = true;
+			const ShutterBlink::Opened o = g_blink.opened();
+			LOGW("shutter blink: held %.0f ms, opened %s", g_blink.held_s() * 1e3,
+			     o == ShutterBlink::Opened::AfterStall     ? "on the first camera frame after the stream paused"
+			     : o == ShutterBlink::Opened::AfterSettled ? "on the next camera frame (the stream did not pause)"
+			                                               : "on the TIMEOUT (no new camera frame, or the still never settled)");
+		}
+		g_host_ui.thumbnail_serial = g_thumb_serial.load();
 		poll_capture_trigger();
 		poll_review_trigger();
 		if (g_record_after_audio_answer && g_audio_decided.load()) {
@@ -2053,6 +2093,7 @@ struct Run
 					}
 					const int64_t tb1 = mono_ns();
 					have_pair = review ? false : g_pairs.prepare(cmd, slot, &pair);
+					blink_observe(have_pair, pair);
 					if (have_pair && pair.time.frame_index != lat_shown_index && pair.time.left_ns > 0) {
 						lat_shown_index = pair.time.frame_index;
 						lat_pending_cap_ns = pair.time.left_ns;
@@ -2445,6 +2486,7 @@ struct Run
 		g_capture_host.thumbnail = [this](const std::string &path, std::vector<uint8_t> px, uint32_t w, uint32_t h) {
 			g_captures.set_pending_thumbnail(path, px, w, h); // kept with ITS capture (a delete in Review brings it back)
 			g_cam_ui.set_thumbnail(std::move(px), w, h);
+			g_thumb_serial++; // a new capture: the rail's thumbnail pops once
 		};
 		g_capture_host.feedback = [](CaptureFeedback f) { g_feedback = (int)f; };
 		const bool still_ok = g_still.init(g_vk, g_camera, &g_capture_host, kFramesInFlight);

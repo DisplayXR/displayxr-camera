@@ -36,6 +36,8 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.clip_target_s = host.rec == camui::RecState::Idle ? 0.0 : host.clip_target_s;
 	s.thumbnail_available = host.thumbnail;
 	s.thumbnail_aspect = host.thumbnail_aspect > 0 ? host.thumbnail_aspect : 1.0f;
+	s.thumbnail_serial = host.thumbnail_serial;
+	s.shutter_veil = host.shutter_veil;
 	s.notice = host.notice;
 	// The chip shows the size the NEXT photo or clip will have (capture_settings.h).
 	{
