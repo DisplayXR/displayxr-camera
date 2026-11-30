@@ -190,13 +190,43 @@ raw_calibration_turned_180(const RawCalibration &c)
 	return o;
 }
 
+StoredWindow
+aspect_window(uint32_t w, uint32_t h, double aspect, uint32_t align)
+{
+	StoredWindow s = full_window(w, h);
+	if (w == 0 || h == 0 || !(aspect > 0) || !std::isfinite(aspect)) {
+		return s;
+	}
+	const uint32_t a = std::max(1u, align);
+	auto nearest = [a](double v) { return (uint32_t)std::llround(v / a) * a; };
+	if ((double)w > aspect * (double)h) {
+		// Wider than the shape: the sides go.
+		const uint32_t ow = nearest(aspect * (double)h);
+		if (ow >= a && ow + a <= w) {
+			s.out_w = ow;
+			s.crop_x = ((double)w - ow) * 0.5;
+		}
+	} else {
+		// Taller: the top and the bottom go.
+		const uint32_t oh = nearest((double)w / aspect);
+		if (oh >= a && oh + a <= h) {
+			s.out_h = oh;
+			s.crop_y = ((double)h - oh) * 0.5;
+		}
+	}
+	return s;
+}
+
 SbsLayout
-choose_sbs_layout(uint32_t eye_w, uint32_t eye_h, const VideoLimits &lim)
+choose_sbs_layout(uint32_t full_w, uint32_t full_h, const VideoLimits &lim, double crop_aspect)
 {
 	SbsLayout l;
-	if (eye_w == 0 || eye_h == 0) {
+	if (full_w == 0 || full_h == 0) {
 		return l;
 	}
+	// The shape first (what the viewfinder showed), then the encoder's limits.
+	const StoredWindow shape = aspect_window(full_w, full_h, crop_aspect, 2);
+	const uint32_t eye_w = shape.out_w, eye_h = shape.out_h;
 	const uint32_t a = std::max(1u, lim.align);
 	double s = 1.0;
 	s = std::min(s, (double)lim.max_w / (2.0 * eye_w));
@@ -217,8 +247,8 @@ choose_sbs_layout(uint32_t eye_w, uint32_t eye_h, const VideoLimits &lim)
 	l.window.out_w = ew;
 	l.window.out_h = eh;
 	l.window.scale = s;
-	l.window.crop_x = ((double)eye_w - ew / s) * 0.5;
-	l.window.crop_y = ((double)eye_h - eh / s) * 0.5;
+	l.window.crop_x = shape.crop_x + ((double)eye_w - ew / s) * 0.5;
+	l.window.crop_y = shape.crop_y + ((double)eye_h - eh / s) * 0.5;
 	l.cropped = l.window.crop_x > 1e-6 || l.window.crop_y > 1e-6;
 	return l;
 }

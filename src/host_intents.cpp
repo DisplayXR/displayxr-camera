@@ -40,6 +40,11 @@ apply_intents(const std::vector<camui::Intent> &intents,
 				break;
 			}
 			canvas_to_upright_left(view, cx, cy, &c.tap_u, &c.tap_v);
+			if (view.fit && (c.tap_u < 0.0f || c.tap_u > 1.0f || c.tap_v < 0.0f || c.tap_v > 1.0f)) {
+				// Beside a picture shown whole (the bars around it): nothing to aim at.
+				c.log.push_back("ui: tap ignored: outside the picture");
+				break;
+			}
 			c.converge_on_tap = true;
 			c.focus_on_tap = true; // a tap sets both: the plane and the focus on the subject
 			c.automatic = false;
@@ -100,6 +105,19 @@ apply_intents(const std::vector<camui::Intent> &intents,
 			c.sizes_changed = c.sizes_changed || vs != host->sizes.video;
 			host->sizes.video = vs;
 			c.log.push_back(vs == StreamSize::Smooth ? "ui: video size Smooth" : "ui: video size Full");
+			break;
+		}
+		case camui::IntentKind::SetPictureShape: {
+			if (host->rec != camui::RecState::Idle) {
+				c.log.push_back("ui: picture shape ignored while recording");
+				break;
+			}
+			const PictureShape sh = it.value > 0.5f ? PictureShape::Fill : PictureShape::Whole;
+			c.sizes_changed = c.sizes_changed || sh != host->sizes.shape;
+			host->sizes.shape = sh;
+			c.log.push_back(sh == PictureShape::Fill
+			                    ? "ui: picture shape: fills the screen (the photo is cut to it)"
+			                    : "ui: picture shape: the camera's whole picture");
 			break;
 		}
 		case camui::IntentKind::Shutter:

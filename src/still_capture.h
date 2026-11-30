@@ -114,9 +114,11 @@ private:
 	void
 	take(const ShotContext &ctx);
 	bool
-	render(const CpuStereoFrame &f, const Rectification &rect, bool turn180, Rendered *out, std::string *why);
+	render(const CpuStereoFrame &f, const Rectification &rect, const StoredWindow &win, bool turn180, Rendered *out,
+	       std::string *why);
 	bool
-	prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, bool turn180, std::string *why);
+	prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, const StoredWindow &win, bool turn180,
+	            std::string *why);
 	void
 	free_gpu();
 

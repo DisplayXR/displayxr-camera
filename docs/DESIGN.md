@@ -67,6 +67,29 @@ kept across launches (`src/capture_settings.h`):
   the stream's field of view, or the runtime gives neither a still nor a
   failure for 20 s (a safety net, about three times the slowest still seen).
   `src/still_logic.h`.
+- **Picture shape: what is saved is what the viewfinder framed.** A button
+  in the rail (docs/UI.md), kept across launches with the sizes:
+  - **Whole** (default; reads `4:3` on the tablet): the viewfinder shows the
+    camera's whole picture, nothing cut, beside the controls (on the 16:10
+    tablet about 83 % of the screen's width, against the rail), and the photo
+    is the whole picture.
+  - **Fill** (reads `16:10` on the tablet): the picture fills the screen (the
+    viewfinder's fill + centre crop, `src/view_math.h`) and the photo is cut
+    to exactly that part: one centred window, the SAME on both eyes, so the
+    pair stays row-aligned and unconverged (`aspect_window`,
+    `src/capture_geometry.h`): 4096x3072 becomes 4096x2560. This is the one
+    crop, and only because the user framed it; "never crop" above is about
+    the modes the app picks.
+  - **A clip always fills the screen** and is cut to it, in both shapes: in
+    Video mode the viewfinder fills (1920x1440 is recorded 1920x1200 per eye).
+  - The stored pinhole (`dxr:CxFrac` / `dxr:CyFrac`, the rectified
+    calibration) describes the cut pixels; the focal fraction and every
+    disparity are fractions of the eye's width, which a cut of rows leaves
+    unchanged (a cut of the sides rescales them, `window_disparity_scale`).
+  - The preview is converged and the file is not (rule 3): each eye of the
+    viewfinder is shifted by half the convergence, so along the left and right
+    edges the file holds up to that much (a percent or two of the width) more
+    or less than one eye showed. Top and bottom match exactly.
 - **Photos in a row.** The runtime takes one still at a time, so the app
   queues: up to three photos outstanding (one being saved, two waiting,
   `kMaxPendingStills`), the notice counting them ("Saving 2 full-resolution

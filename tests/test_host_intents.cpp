@@ -120,5 +120,34 @@ main()
 		c = apply_intents({intent(camui::IntentKind::TapPicture, 0, 0.5f, 0.5f)}, vp, pic, &h);
 		CHECK(c.converge_on_tap && c.focus_on_tap);
 	}
+	std::printf("the picture shape button; a tap beside a picture shown whole\n");
+	{
+		HostUiState h;
+		HostCommands c = apply_intents({intent(camui::IntentKind::SetPictureShape, 1)}, vp, pic, &h);
+		CHECK(c.sizes_changed && h.sizes.shape == PictureShape::Fill);
+		c = apply_intents({intent(camui::IntentKind::SetPictureShape, 1)}, vp, pic, &h);
+		CHECK(!c.sizes_changed); // unchanged: nothing to save
+		h.rec = camui::RecState::Recording;
+		c = apply_intents({intent(camui::IntentKind::SetPictureShape, 0)}, vp, pic, &h);
+		CHECK(!c.sizes_changed && h.sizes.shape == PictureShape::Fill); // not while recording
+		h.rec = camui::RecState::Idle;
+		c = apply_intents({intent(camui::IntentKind::SetPictureShape, 0)}, vp, pic, &h);
+		CHECK(c.sizes_changed && h.sizes.shape == PictureShape::Whole);
+		// The whole picture in the right-hand 5/6 of the canvas: a tap in the bar on the left aims at nothing.
+		ViewParams w = vp;
+		w.mirror = false;
+		w.convergence = 0;
+		w.fit = true;
+		w.area.x = 1.0f / 6.0f;
+		w.area.w = 5.0f / 6.0f;
+		w.canvas_aspect = (float)w.eye_w / (float)w.eye_h * 6.0f / 5.0f;
+		const PictureRect whole_canvas{0, 0, 1, 1};
+		c = apply_intents({intent(camui::IntentKind::TapPicture, 0, 0.05f, 0.5f)}, w, whole_canvas, &h);
+		CHECK(!c.converge_on_tap && !c.focus_on_tap);
+		c = apply_intents({intent(camui::IntentKind::TapPicture, 0, 1.0f / 6.0f + 0.5f * 5.0f / 6.0f, 0.5f)}, w, whole_canvas, &h);
+		CHECK(c.converge_on_tap && c.focus_on_tap);
+		CHECK_NEAR(c.tap_u, 0.5, 1e-5);
+		CHECK_NEAR(c.tap_v, 0.5, 1e-5);
+	}
 	return CHECK_DONE();
 }

@@ -7,6 +7,9 @@
 
 #include "capture_settings.h"
 
+#include "capture_geometry.h"
+
+#include <cmath>
 #include <cstdio>
 #include <sstream>
 
@@ -18,6 +21,7 @@ format_settings(const CaptureSettings &s)
 	std::string t;
 	t += std::string("photo=") + (s.photo == PhotoSize::Full ? "full" : "fast") + "\n";
 	t += std::string("video=") + (s.video == StreamSize::Smooth ? "smooth" : "full") + "\n";
+	t += std::string("shape=") + (s.shape == PictureShape::Fill ? "fill" : "whole") + "\n";
 	return t;
 }
 
@@ -39,6 +43,10 @@ parse_settings(const std::string &text)
 			s.video = StreamSize::Full;
 		} else if (line == "video=smooth") {
 			s.video = StreamSize::Smooth;
+		} else if (line == "shape=whole") {
+			s.shape = PictureShape::Whole;
+		} else if (line == "shape=fill") {
+			s.shape = PictureShape::Fill;
 		}
 	}
 	return s;
@@ -85,12 +93,80 @@ effective_photo_size(const CaptureSettings &s, const SizeOffer &o)
 	return s.photo == PhotoSize::Full && o.still.w > 0 ? PhotoSize::Full : PhotoSize::Fast;
 }
 
+bool
+viewfinder_fills(const CaptureSettings &s, bool photo_mode)
+{
+	return !photo_mode || s.shape == PictureShape::Fill;
+}
+
+double
+capture_crop_aspect(const CaptureSettings &s, bool photo_mode, float canvas_aspect)
+{
+	return viewfinder_fills(s, photo_mode) && canvas_aspect > 0.0f ? (double)canvas_aspect : 0.0;
+}
+
 void
-next_capture_size(bool photo_mode, const CaptureSettings &s, const SizeOffer &o, uint32_t *w, uint32_t *h)
+next_capture_size(bool photo_mode, const CaptureSettings &s, const SizeOffer &o, uint32_t *w, uint32_t *h,
+                  double crop_aspect)
 {
 	const ModeDesc &m = photo_mode && effective_photo_size(s, o) == PhotoSize::Full ? o.still : o.stream;
-	*w = m.w;
-	*h = m.h;
+	const StoredWindow win = aspect_window(m.w, m.h, crop_aspect);
+	*w = win.out_w;
+	*h = win.out_h;
+}
+
+std::string
+shape_label(double w, double h)
+{
+	if (!(w > 0) || !(h > 0)) {
+		return std::string();
+	}
+	static const int kCommon[][2] = {{1, 1}, {5, 4}, {4, 3}, {3, 2}, {16, 10}, {5, 3}, {16, 9},
+	                                 {2, 1}, {19, 9}, {20, 9}, {21, 9}};
+	const bool tall = h > w;
+	const double r = tall ? h / w : w / h;
+	char b[32];
+	for (const auto &c : kCommon) {
+		const double q = (double)c[0] / c[1];
+		if (std::fabs(r - q) <= 0.01 * q) {
+			std::snprintf(b, sizeof(b), "%d:%d", tall ? c[1] : c[0], tall ? c[0] : c[1]);
+			return b;
+		}
+	}
+	std::snprintf(b, sizeof(b), tall ? "1:%.2f" : "%.2f:1", r);
+	return b;
+}
+
+CanvasRect
+whole_picture_frame(const CanvasRect &pic, uint32_t canvas_w, uint32_t canvas_h, float content_aspect, bool rail_below)
+{
+	if (canvas_w == 0 || canvas_h == 0 || !(content_aspect > 0.0f) || !(pic.w > 0.0f) || !(pic.h > 0.0f)) {
+		return pic;
+	}
+	// In pixels.
+	const double px = (double)pic.x * canvas_w, py = (double)pic.y * canvas_h;
+	const double pw = (double)pic.w * canvas_w, ph = (double)pic.h * canvas_h;
+	double fw = pw, fh = ph;
+	if ((double)content_aspect * ph < pw) {
+		fw = (double)content_aspect * ph; // bars left / right
+	} else {
+		fh = pw / (double)content_aspect; // bars above / below
+	}
+	// Against the rail; centred the other way.
+	double x0 = rail_below ? px + (pw - fw) * 0.5 : px + pw - fw;
+	double y0 = rail_below ? py + ph - fh : py + (ph - fh) * 0.5;
+	double x1 = x0 + fw, y1 = y0 + fh;
+	// Whole pixels, never smaller than the picture's shape needs.
+	x0 = std::floor(x0 + 1e-4);
+	y0 = std::floor(y0 + 1e-4);
+	x1 = std::ceil(x1 - 1e-4);
+	y1 = std::ceil(y1 - 1e-4);
+	CanvasRect f;
+	f.x = (float)(x0 / canvas_w);
+	f.y = (float)(y0 / canvas_h);
+	f.w = (float)((x1 - x0) / canvas_w);
+	f.h = (float)((y1 - y0) / canvas_h);
+	return f;
 }
 
 std::string

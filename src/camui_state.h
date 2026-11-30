@@ -38,7 +38,11 @@ struct HostUiState
 	uint32_t thumbnail_serial = 0; //!< bumped for every new capture's thumbnail (it pops once)
 	float shutter_veil = 0;       //!< the shutter blink's opacity this frame (shutter_blink.h)
 	std::string notice;           //!< a one-line notice in the hint pill (empty = none)
-	CaptureSettings sizes;        //!< the photo / video sizes the user chose (persisted, capture_settings.h)
+	CaptureSettings sizes;        //!< the photo / video sizes and the picture shape the user chose (persisted, capture_settings.h)
+	// The picture shape's geometry (the frame loop sets these every frame).
+	uint32_t canvas_w = 0, canvas_h = 0; //!< the window the viewfinder fills, pixels (0 = unknown)
+	bool framed = false;                 //!< the whole picture is shown inside @c frame (the Whole shape, Photo mode)
+	CanvasRect frame;                    //!< whole_picture_frame(), fractions of the canvas
 };
 
 //! FORMAT/DESIGN: the DisplayXR Gallery takes clips up to this long; the

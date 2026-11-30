@@ -107,7 +107,11 @@ compute_view_mapping(const ViewParams &p)
 	m.upright_w = (float)(quarter ? p.eye_h : p.eye_w);
 	m.upright_h = (float)(quarter ? p.eye_w : p.eye_h);
 	const float content_aspect = (m.upright_h > 0.0f) ? m.upright_w / m.upright_h : 1.0f;
-	const float canvas = p.canvas_aspect > 0.0f ? p.canvas_aspect : content_aspect;
+	// The picture is laid out in p.area of the canvas (the whole of it by default).
+	const bool has_area = p.area.w > 0.0f && p.area.h > 0.0f;
+	const float ax = has_area ? p.area.x : 0.0f, ay = has_area ? p.area.y : 0.0f;
+	const float aw = has_area ? p.area.w : 1.0f, ah = has_area ? p.area.h : 1.0f;
+	const float canvas = p.canvas_aspect > 0.0f ? p.canvas_aspect * aw / ah : content_aspect;
 	// Fill + centre crop: the picture covers the canvas, the excess is cut evenly.
 	// Fit (Review): the picture inside the canvas, the rest of the canvas black.
 	if ((content_aspect > canvas) != p.fit) {
@@ -146,8 +150,9 @@ compute_view_mapping(const ViewParams &p)
 		// Both eyes show one lens after a quarter turn: no stereo, no shift.
 		const float conv = m.stereo ? p.convergence : 0.0f;
 		const float shift = (e == 0 ? 0.5f : -0.5f) * conv;
-		Lin u = lin(m.visible_u, 0.0f, 0.5f - 0.5f * m.visible_u + shift);
-		const Lin v = lin(0.0f, m.visible_v, 0.5f - 0.5f * m.visible_v);
+		//    (the tile's x, y first taken into the picture's area.)
+		Lin u = lin(m.visible_u / aw, 0.0f, 0.5f - 0.5f * m.visible_u + shift - m.visible_u * ax / aw);
+		const Lin v = lin(0.0f, m.visible_v / ah, 0.5f - 0.5f * m.visible_v - m.visible_v * ay / ah);
 
 		// 2. Displayed eye -> upright eye. A mirror flips the picture AND swaps
 		//    the eyes (each lens is now seen by the other eye).
@@ -200,6 +205,10 @@ canvas_to_upright_left(const ViewParams &p, float cx, float cy, float *u, float 
 {
 	const ViewMapping m = compute_view_mapping(p);
 	const float c = m.stereo ? p.convergence : 0.0f;
+	if (p.area.w > 0.0f && p.area.h > 0.0f) {
+		cx = (cx - p.area.x) / p.area.w;
+		cy = (cy - p.area.y) / p.area.h;
+	}
 	const float cu = 0.5f + (cx - 0.5f) * m.visible_u; // displayed content position
 	// The upright LEFT eye U0 as it is shown at this canvas point. Unmirrored it
 	// is the displayed left eye, which shows content from cu + c/2. Mirrored,
@@ -216,6 +225,10 @@ upright_left_to_canvas(const ViewParams &p, float u, float v, float *cx, float *
 	const float cu = p.mirror ? 1.0f - u + 0.5f * c : u - 0.5f * c;
 	*cx = 0.5f + (cu - 0.5f) / m.visible_u;
 	*cy = 0.5f + (v - 0.5f) / m.visible_v;
+	if (p.area.w > 0.0f && p.area.h > 0.0f) {
+		*cx = p.area.x + *cx * p.area.w;
+		*cy = p.area.y + *cy * p.area.h;
+	}
 }
 
 ViewParams

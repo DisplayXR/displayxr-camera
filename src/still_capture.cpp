@@ -283,9 +283,11 @@ StillCapture::submit()
 }
 
 bool
-StillCapture::prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, bool turn180, std::string *why)
+StillCapture::prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, const StoredWindow &win, bool turn180,
+                          std::string *why)
 {
 	const uint32_t W = f.width / 2, H = f.height;
+	const uint32_t OW = win.out_w, OH = win.out_h; // one stored eye
 	if (!pass_ok_) {
 		*why = "no GPU pass";
 		return false;
@@ -303,10 +305,10 @@ StillCapture::prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, bo
 	}
 	free_gpu();
 	if (!vk_create_host_buffer(ctx_, uv_off + uvsz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &staging_) ||
-	    !vk_create_readback_buffer(ctx_, (VkDeviceSize)f.width * H * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_) ||
+	    !vk_create_readback_buffer(ctx_, (VkDeviceSize)OW * 2 * OH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &readback_) ||
 	    !vk_create_sampled_image(ctx_, f.width, H, VK_FORMAT_R8_UNORM, &y_) ||
 	    !vk_create_sampled_image(ctx_, W, (H + 1) / 2, VK_FORMAT_R8G8_UNORM, &uv_) ||
-	    !create_target(ctx_, f.width, H, &target_, &target_mem_, &target_view_)) {
+	    !create_target(ctx_, OW * 2, OH, &target_, &target_mem_, &target_view_)) {
 		free_gpu();
 		*why = "no GPU memory for it";
 		return false;
@@ -323,12 +325,12 @@ StillCapture::prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, bo
 	rectify_uniforms(rect, &draw_.rect);
 	draw_.target_image = target_;
 	draw_.target = target_view_;
-	draw_.target_w = f.width;
-	draw_.target_h = H;
-	draw_.eye_w = W;
-	draw_.eye_h = H;
+	draw_.target_w = OW * 2;
+	draw_.target_h = OH;
+	draw_.eye_w = OW;
+	draw_.eye_h = OH;
 	for (uint32_t e = 0; e < 2; e++) {
-		draw_.map[e] = stored_eye_map(e, full_window(W, H), turn180);
+		draw_.map[e] = stored_eye_map(e, win, turn180);
 	}
 	gate_.reset();
 	gate_.post();
@@ -336,12 +338,14 @@ StillCapture::prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, bo
 }
 
 bool
-StillCapture::render(const CpuStereoFrame &f, const Rectification &rect, bool turn180, Rendered *out, std::string *why)
+StillCapture::render(const CpuStereoFrame &f, const Rectification &rect, const StoredWindow &win, bool turn180,
+                     Rendered *out, std::string *why)
 {
 	const uint32_t W = f.width / 2, H = f.height;
+	const uint32_t OW = win.out_w, OH = win.out_h; // one stored eye (the whole rectified eye, or its cut)
 	std::string gwhy;
 	const int64_t t0 = now_ns();
-	if (!quit_ && prepare_gpu(f, rect, turn180, &gwhy)) {
+	if (!quit_ && prepare_gpu(f, rect, win, turn180, &gwhy)) {
 		// Wait for a frame to take it (1.5 s), then for the GPU (5 s).
 		bool done = false, cancelled = false;
 		{
@@ -393,9 +397,10 @@ StillCapture::render(const CpuStereoFrame &f, const Rectification &rect, bool tu
 		if (done) {
 			vk_invalidate(ctx_, readback_);
 			out->px = (const uint8_t *)readback_.mapped;
-			out->stride = W * 2 * 4;
+			out->stride = OW * 2 * 4;
 			out->gpu = true;
-			LOGI("still: GPU rectification %ux%u x2 in %.0f ms (queue to event)", W, H, (now_ns() - t0) / 1e6);
+			LOGI("still: GPU rectification %ux%u x2 (of %ux%u) in %.0f ms (queue to event)", OW, OH, W, H,
+			     (now_ns() - t0) / 1e6);
 			return true;
 		}
 		free_gpu();
@@ -404,21 +409,21 @@ StillCapture::render(const CpuStereoFrame &f, const Rectification &rect, bool tu
 	LOGW("still: rectifying on the CPU (%s)", gwhy.c_str());
 	const int64_t c0 = now_ns();
 	try {
-		out->cpu.assign((size_t)W * 2 * 4 * H, 0);
+		out->cpu.assign((size_t)OW * 2 * 4 * OH, 0);
 	} catch (const std::bad_alloc &) {
 		*why = "no memory for the CPU rectification";
 		return false;
 	}
 	Nv12Image img{f.data.data(), f.data.data() + f.uv_offset, f.y_pitch, f.uv_pitch, W, H};
 	const uint32_t threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
-	if (!rectify_to_rgba(img, rect, full_window(W, H), turn180, out->cpu.data(), W * 2 * 4, threads)) {
+	if (!rectify_to_rgba(img, rect, win, turn180, out->cpu.data(), OW * 2 * 4, threads)) {
 		*why = "the CPU rectification refused the frame";
 		return false;
 	}
 	out->px = out->cpu.data();
-	out->stride = W * 2 * 4;
+	out->stride = OW * 2 * 4;
 	out->gpu = false;
-	LOGW("still: CPU rectification %ux%u x2 in %.0f ms (%u threads)", W, H, (now_ns() - c0) / 1e6, threads);
+	LOGW("still: CPU rectification %ux%u x2 in %.0f ms (%u threads)", OW, OH, (now_ns() - c0) / 1e6, threads);
 	return true;
 }
 
@@ -561,7 +566,8 @@ StillCapture::take(const ShotContext &ctx)
 		     (still.source_flags & XR_STEREO_CAMERA_STILL_SOURCE_LOSSY_BIT_DXR) ? "LOSSY source" : "lossless source",
 		     how.c_str());
 		std::string rwhy;
-		if (!render(*frame, rect, turn180, &px, &rwhy)) {
+		if (!render(*frame, rect, aspect_window(frame->width / 2, frame->height, ctx.crop_aspect), turn180, &px,
+		            &rwhy)) {
 			choice.source = ctx.frame ? StillSource::StreamFrame : StillSource::None;
 			choice.why = "the full-resolution still could not be rendered: " + rwhy;
 		}
@@ -583,7 +589,8 @@ StillCapture::take(const ShotContext &ctx)
 			rect = identity_rectification(frame->calib, frame->width / 2, frame->height);
 		}
 		std::string rwhy;
-		if (!render(*frame, rect, turn180, &px, &rwhy)) {
+		if (!render(*frame, rect, aspect_window(frame->width / 2, frame->height, ctx.crop_aspect), turn180, &px,
+		            &rwhy)) {
 			fail("the stream frame could not be rendered either: " + rwhy);
 			free_gpu();
 			return;
@@ -594,7 +601,11 @@ StillCapture::take(const ShotContext &ctx)
 		return;
 	}
 	const bool full = choice.source == StillSource::FullResolution;
-	const uint32_t W = frame->width / 2, H = frame->height;
+	// RW x RH: the rectified eye; W x H: the stored eye, the whole of it or the
+	// part the filling viewfinder showed (the same window on both eyes).
+	const uint32_t RW = frame->width / 2, RH = frame->height;
+	const StoredWindow win = aspect_window(RW, RH, ctx.crop_aspect);
+	const uint32_t W = win.out_w, H = win.out_h;
 	const int64_t t_px = now_ns();
 
 	// 4. Two JPEGs (in parallel), the thumbnail.
@@ -617,12 +628,13 @@ StillCapture::take(const ShotContext &ctx)
 
 	// 5. Metadata, in the STORED orientation and geometry.
 	const StoredGeometry geo =
-	    stored_geometry(app_rect ? &rect : nullptr, runtime_cal, W, H, full_window(W, H), turn180);
+	    stored_geometry(app_rect ? &rect : nullptr, runtime_cal, RW, RH, win, turn180);
 	// The convergence was measured on the frame on screen: carry it to these pixels (review #9).
 	const StoredGeometry shown = stored_geometry(ctx.frame->rect.get(), ctx.frame->calib, ctx.frame->width / 2,
 	                                             ctx.frame->height, full_window(ctx.frame->width / 2, ctx.frame->height),
 	                                             false);
-	const double k = full ? disparity_scale(shown.source, geo.stored) : 1.0; // the stream frame: the same pixels
+	// The stream frame: the same pixels, so only its window counts (1 unless its sides were cut).
+	const double k = full ? disparity_scale(shown.source, geo.stored) : window_disparity_scale(win, RW);
 	const Rectification rect_file = turn180 ? rectification_turned_180(rect) : rect;
 	RawCalibration raw_file;
 	const bool have_raw = app_rect && raw_store.valid;
@@ -680,6 +692,10 @@ StillCapture::take(const ShotContext &ctx)
 		return;
 	}
 	const int64_t t_end = now_ns();
+	if (W != RW || H != RH) {
+		LOGW("still: cut to the screen's shape as framed: %ux%u of %ux%u per eye (the same window on both eyes)", W, H,
+		     RW, RH);
+	}
 	LOGW("still: saved %s (%.2f MB, %ux%u per eye, %s, %s rectification, turned %d, disparity scale %.5f): shutter -> "
 	     "pixels %.0f ms, rectify %.0f ms, JPEG x2 %.0f ms (%s), write %.0f ms, total %.0f ms",
 	     name.c_str(), file.size() / 1048576.0, W, H, f.pixel_source.c_str(), px.gpu ? "GPU" : "CPU", (int)turn180, k,

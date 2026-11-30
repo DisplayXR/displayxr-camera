@@ -109,6 +109,20 @@ full_window(uint32_t w, uint32_t h)
 	return s;
 }
 
+/*!
+ * The centred window of a @p w x @p h rectified eye that has the shape
+ * @p aspect (width / height), unscaled: what a viewfinder that FILLS a window
+ * of that shape shows of the eye (view_math.h: fill + centre crop), so a
+ * capture stores what was framed. The eye is cut on one axis only, evenly on
+ * both sides, and the SAME window is used for both eyes (the pair stays
+ * aligned row for row, and a point at infinity keeps one x in both). The cut
+ * dimension is the nearest multiple of @p align (4096x3072 at 16:10 is
+ * 4096x2560). @p aspect <= 0, or a shape within one alignment step of the
+ * eye's own: the whole eye (full_window).
+ */
+StoredWindow
+aspect_window(uint32_t w, uint32_t h, double aspect, uint32_t align = 2);
+
 //! Where the eyes go in a stored side-by-side image.
 struct SbsLayout
 {
@@ -116,7 +130,7 @@ struct SbsLayout
 	uint32_t width = 0, height = 0; //!< the stored frame (2 * eye_w x eye_h)
 	uint32_t eye_w = 0, eye_h = 0;  //!< one stored eye
 	bool scaled = false;            //!< smaller than the rectified eye (limits)
-	bool cropped = false;           //!< a few edge pixels left out (alignment)
+	bool cropped = false;           //!< less than the whole rectified eye (a shape cut, alignment)
 	StoredWindow window;            //!< the window of the rectified eye each stored eye shows
 };
 
@@ -125,9 +139,13 @@ struct SbsLayout
  * that fits the limits. Each stored dimension is then a multiple of
  * lim.align; what that rounding leaves over is cropped symmetrically, never
  * stretched (square pixels; the crop shows in the stored pinhole's cx / cy).
+ *
+ * @p crop_aspect > 0 (width / height): the eye is first cut to that shape
+ * (aspect_window: a clip stores what the filling viewfinder showed); the
+ * scale and the alignment then apply to the cut eye.
  */
 SbsLayout
-choose_sbs_layout(uint32_t eye_w, uint32_t eye_h, const VideoLimits &lim);
+choose_sbs_layout(uint32_t eye_w, uint32_t eye_h, const VideoLimits &lim, double crop_aspect = 0);
 
 /*!
  * How a stored eye samples the rectified pair: stored pixel (u, v) of stored

@@ -50,6 +50,22 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
 - Right rail, 132 wide, full height, scrim. Top: pro button. Centre group:
   Photo/Video segmented switch (vertical), shutter, flip camera. Bottom:
   last-capture thumbnail (60, 2 px white border).
+- Picture shape button (added 2026-11-30): a round 48 control in the rail
+  under the pro button, reading the shape in force, `4:3` or `16:10`; a tap
+  switches. The mode switch, shutter and flip keep their approved places. Shown
+  only when the screen's shape is not the camera's; hidden in Video mode and
+  while recording (a clip always fills the screen). On a rail too short for it
+  (stage 5) it sits under the pro button on the picture's right edge.
+  - `4:3` (default): the camera's whole picture, nothing cut, against the
+    rail; the strip left of it and the rail are opaque black, so the shutter,
+    flip, mode switch, pro button, thumbnail and the depth meter sit beside the
+    picture, not over it. The chips, the hint pill, the reticle and cards stay
+    over the picture. The grid divides the picture. A tap in the strip does
+    nothing.
+  - `16:10`: the picture fills the screen under the rail's scrim (the approved
+    mock-up) and the photo is cut to the screen's shape.
+  - The capture chip shows the size the next photo or clip will have, cut
+    included (`4096 × 2560 per eye`).
 - Top-left chips: `3D` (white chip, dark text; reads `2D` in dim style when
   the viewer is lost), camera name, capture size.
 - Depth meter, left edge, 420 tall: a 6 px bar; an outlined box = the

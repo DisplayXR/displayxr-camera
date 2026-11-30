@@ -1765,6 +1765,12 @@ struct Run
 		                                    ctx->frame->height);
 		ctx->time = wall_time_now();
 		ctx->t_ns = mono_ns();
+		// What is stored is what the viewfinder framed (capture_settings.h): cut
+		// to the screen's shape when the viewfinder fills it, else the whole picture.
+		const bool photo_mode = g_host_ui.mode == camui::Mode::Photo;
+		const float canvas_aspect =
+		    g_host_ui.canvas_h > 0 ? (float)g_host_ui.canvas_w / (float)g_host_ui.canvas_h : 0.0f;
+		ctx->crop_aspect = capture_crop_aspect(g_host_ui.sizes, photo_mode, canvas_aspect);
 		return true;
 	}
 
@@ -1779,6 +1785,11 @@ struct Run
 			rec_fps_before = idle_fps;
 			rec_fps_sum = 0;
 			rec_fps_n = 0;
+			// A clip always fills the screen, whatever the picture shape.
+			ctx.crop_aspect = capture_crop_aspect(g_host_ui.sizes, false,
+			                                      g_host_ui.canvas_h > 0
+			                                          ? (float)g_host_ui.canvas_w / (float)g_host_ui.canvas_h
+			                                          : 0.0f);
 			if (g_video.start(ctx, ctx.frame->width / 2, ctx.frame->height, g_audio_granted.load(), &why)) {
 				g_feedback = (int)CaptureFeedback::RecordingStarted; // at the press (review #18)
 				return;
@@ -2268,6 +2279,32 @@ struct Run
 					vp.convergence = 0.0f;
 					vp.edge_crop = kViewfinderEdgeCrop; // the same geometry as a frame's (view_for_stream)
 				}
+				// The picture shape (capture_settings.h). Whole, in Photo mode: the
+				// camera's whole picture inside the part of the canvas the rail leaves
+				// free, the UI opaque around it. Else the picture fills the canvas (as
+				// a clip is recorded, and as the Fill shape's photo is cut).
+				g_host_ui.canvas_w = wr.w > 0 ? (uint32_t)wr.w : big;
+				g_host_ui.canvas_h = wr.h > 0 ? (uint32_t)wr.h : small;
+				g_host_ui.framed = false;
+				if (!review && vp.eye_w > 0 && vp.eye_h > 0 &&
+				    !viewfinder_fills(g_host_ui.sizes, g_host_ui.mode == camui::Mode::Photo)) {
+					const bool quarter = vp.rotation_cw == 90 || vp.rotation_cw == 270;
+					const float content = quarter ? (float)vp.eye_h / (float)vp.eye_w : (float)vp.eye_w / (float)vp.eye_h;
+					float px0, py0, px1, py1;
+					g_cam_ui.picture_to_canvas(0, 0, &px0, &py0);
+					g_cam_ui.picture_to_canvas(1, 1, &px1, &py1);
+					CanvasRect free_rect;
+					free_rect.x = px0, free_rect.y = py0, free_rect.w = px1 - px0, free_rect.h = py1 - py0;
+					const CanvasRect frame =
+					    whole_picture_frame(free_rect, g_host_ui.canvas_w, g_host_ui.canvas_h, content,
+					                        g_host_ui.canvas_h > g_host_ui.canvas_w);
+					vp.fit = true;
+					if (frame.w > 0.0f && frame.h > 0.0f) {
+						vp.area = frame;
+						g_host_ui.framed = true;
+						g_host_ui.frame = frame;
+					}
+				}
 				g_applied_conv = vp.convergence;
 				g_conv_valid = cv;
 				g_upright_rot = vp.rotation_cw;
@@ -2309,7 +2346,8 @@ struct Run
 					const float long_m = std::max(g_panel_w_m, g_panel_h_m), short_m = std::min(g_panel_w_m, g_panel_h_m);
 					const float width_m = screen == ScreenClass::Portrait ? short_m : long_m;
 					const float canvas_m = (wr.w > 0 && wr.pw > 0) ? width_m * (float)wr.w / (float)wr.pw : width_m;
-					update_comfort(comfort, canvas_m, mapping.visible_u);
+					// A picture shown whole spans its frame, not the canvas.
+					update_comfort(comfort, canvas_m * (g_host_ui.framed ? vp.area.w : 1.0f), mapping.visible_u);
 				}
 
 				// The frame's UI state (what camui will get; the debug HUD prints it).
@@ -2686,8 +2724,10 @@ struct Run
 		}
 		// The capture sizes the user chose, kept across launches (capture_settings.h).
 		g_host_ui.sizes = load_settings(settings_path());
-		LOGW("capture sizes: photo %s, video %s", g_host_ui.sizes.photo == PhotoSize::Full ? "Full" : "Fast",
-		     g_host_ui.sizes.video == StreamSize::Smooth ? "Smooth" : "Full");
+		LOGW("capture sizes: photo %s, video %s; picture shape %s",
+		     g_host_ui.sizes.photo == PhotoSize::Full ? "Full" : "Fast",
+		     g_host_ui.sizes.video == StreamSize::Smooth ? "Smooth" : "Full",
+		     g_host_ui.sizes.shape == PictureShape::Fill ? "fills the screen" : "the camera's whole picture");
 		g_camera->set_stream_size(g_host_ui.sizes.video);
 		g_camera->start(facing);
 		init_capture();

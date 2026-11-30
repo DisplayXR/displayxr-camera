@@ -157,11 +157,132 @@ test_still_queue()
 	CHECK(std::string(kStillQueueFullNotice).find("One moment") == 0);
 }
 
+// The picture shape: persisted, default Whole; what the viewfinder shows and what is stored.
+void
+test_picture_shape()
+{
+	CaptureSettings s;
+	CHECK(s.shape == PictureShape::Whole); // the default: the camera's whole picture
+	CHECK(format_settings(s).find("shape=whole\n") != std::string::npos);
+	s.shape = PictureShape::Fill;
+	CHECK(format_settings(s).find("shape=fill\n") != std::string::npos);
+	CHECK(parse_settings(format_settings(s)) == s);
+	CHECK(parse_settings("photo=full\nvideo=smooth\n").shape == PictureShape::Whole); // an older file
+	CHECK(parse_settings("shape=fill\n").shape == PictureShape::Fill);
+	CHECK(parse_settings("shape=16:9\n").shape == PictureShape::Whole); // unknown: the default
+	{
+		const std::string path = "test_capture_settings_shape.txt";
+		CHECK(save_settings(path, s));
+		CHECK(load_settings(path).shape == PictureShape::Fill); // across launches
+		std::remove(path.c_str());
+	}
+
+	// Whole: the viewfinder shows the whole picture in Photo mode; a clip always fills.
+	const float screen = 2560.0f / 1600.0f;
+	CaptureSettings whole, fill;
+	fill.shape = PictureShape::Fill;
+	CHECK(!viewfinder_fills(whole, true) && viewfinder_fills(whole, false));
+	CHECK(viewfinder_fills(fill, true) && viewfinder_fills(fill, false));
+	CHECK(capture_crop_aspect(whole, true, screen) == 0.0);
+	CHECK_NEAR(capture_crop_aspect(whole, false, screen), 1.6, 1e-6);
+	CHECK_NEAR(capture_crop_aspect(fill, true, screen), 1.6, 1e-6);
+	CHECK(capture_crop_aspect(fill, true, 0.0f) == 0.0); // the screen's shape unknown: nothing is cut
+
+	// The sizes on the 16:10 tablet, per eye. Rear: stream 1920x1440 (video Full) or
+	// 1280x960 (video Smooth), Full still 4096x3072. Front: stream 1280x960, no Full still.
+	struct Row
+	{
+		const char *what;
+		uint32_t stream_w, stream_h, still_w, still_h;
+		PhotoSize photo;
+		bool photo_mode;
+		PictureShape shape;
+		uint32_t w, h;
+	};
+	const Row rows[] = {
+	    {"rear Full photo, 4:3", 1920, 1440, 4096, 3072, PhotoSize::Full, true, PictureShape::Whole, 4096, 3072},
+	    {"rear Full photo, 16:10", 1920, 1440, 4096, 3072, PhotoSize::Full, true, PictureShape::Fill, 4096, 2560},
+	    {"rear Fast photo, 4:3", 1920, 1440, 4096, 3072, PhotoSize::Fast, true, PictureShape::Whole, 1920, 1440},
+	    {"rear Fast photo, 16:10", 1920, 1440, 4096, 3072, PhotoSize::Fast, true, PictureShape::Fill, 1920, 1200},
+	    {"rear Fast photo on the Smooth stream, 4:3", 1280, 960, 4096, 3072, PhotoSize::Fast, true, PictureShape::Whole, 1280, 960},
+	    {"rear Fast photo on the Smooth stream, 16:10", 1280, 960, 4096, 3072, PhotoSize::Fast, true, PictureShape::Fill, 1280, 800},
+	    {"rear clip Full, either shape", 1920, 1440, 4096, 3072, PhotoSize::Full, false, PictureShape::Whole, 1920, 1200},
+	    {"rear clip Full, either shape", 1920, 1440, 4096, 3072, PhotoSize::Fast, false, PictureShape::Fill, 1920, 1200},
+	    {"rear clip Smooth", 1280, 960, 4096, 3072, PhotoSize::Fast, false, PictureShape::Whole, 1280, 800},
+	    {"front photo (Fast only), 4:3", 1280, 960, 0, 0, PhotoSize::Full, true, PictureShape::Whole, 1280, 960},
+	    {"front photo (Fast only), 16:10", 1280, 960, 0, 0, PhotoSize::Full, true, PictureShape::Fill, 1280, 800},
+	    {"front clip", 1280, 960, 0, 0, PhotoSize::Fast, false, PictureShape::Whole, 1280, 800},
+	};
+	for (const Row &r : rows) {
+		CaptureSettings cs;
+		cs.photo = r.photo;
+		cs.shape = r.shape;
+		SizeOffer o;
+		o.stream.w = r.stream_w, o.stream.h = r.stream_h;
+		o.still.w = r.still_w, o.still.h = r.still_h;
+		uint32_t w = 0, h = 0;
+		next_capture_size(r.photo_mode, cs, o, &w, &h, capture_crop_aspect(cs, r.photo_mode, screen));
+		if (w != r.w || h != r.h) {
+			std::printf("  %s: %ux%u, expected %ux%u\n", r.what, w, h, r.w, r.h);
+		}
+		CHECK(w == r.w && h == r.h);
+	}
+
+	// The button's label.
+	CHECK(shape_label(4096, 3072) == "4:3" && shape_label(1920, 1440) == "4:3" && shape_label(1280, 960) == "4:3");
+	CHECK(shape_label(2560, 1600) == "16:10" && shape_label(1920, 1080) == "16:9");
+	CHECK(shape_label(720, 1280) == "9:16" && shape_label(1080, 2400) == "9:20");
+	CHECK(shape_label(2560, 1504) == "1.70:1"); // no common name: the number
+	CHECK(shape_label(0, 100).empty());
+}
+
+// Where the whole picture is shown: inside what the rail leaves, against the rail.
+void
+test_whole_picture_frame()
+{
+	// The 2560x1600 tablet, the rail 132 dp of 1280 on the right: 4:3 at full
+	// height is 2133.33 px wide; its right edge is the rail's (2296 px), its
+	// left edge the pixel at or left of 162.67.
+	CanvasRect pic;
+	pic.w = (1280.0f - 132.0f) / 1280.0f;
+	const CanvasRect f = whole_picture_frame(pic, 2560, 1600, 4.0f / 3.0f, false);
+	CHECK_NEAR(f.y, 0.0, 1e-6);
+	CHECK_NEAR(f.h, 1.0, 1e-6);
+	CHECK_NEAR((f.x + f.w) * 2560, 2296.0, 1e-3);
+	CHECK_NEAR(f.x * 2560, 162.0, 1e-3);
+	CHECK(f.w * 2560 >= 1600.0 * 4 / 3 - 1e-3 && f.w * 2560 < 1600.0 * 4 / 3 + 1.0); // never narrower than 4:3, under a pixel wider
+	CHECK_NEAR(f.w, 0.8333, 0.001); // about 83 % of the screen's width
+	// The whole picture really is inside: the view mapping shows all of it (view_math.h).
+	ViewParams vp;
+	vp.eye_w = 1920, vp.eye_h = 1440;
+	vp.canvas_aspect = 1.6f;
+	vp.fit = true;
+	vp.area = f;
+	const ViewMapping m = compute_view_mapping(vp);
+	CHECK(m.visible_u >= 1.0f - 1e-6f && m.visible_v >= 1.0f - 1e-6f); // nothing cut
+	CHECK(m.visible_u < 1.001f && m.visible_v < 1.001f);                // and no visible bar inside the frame
+	// A phone in portrait (rail below): a 9:16 eye on a 9:20 screen sits on the rail, centred across.
+	CanvasRect pp;
+	pp.h = (1280.0f - 132.0f) / 1280.0f;
+	const CanvasRect g = whole_picture_frame(pp, 1080, 2400, 9.0f / 16.0f, true);
+	CHECK_NEAR(g.x, 0.0, 1e-6);
+	CHECK_NEAR(g.w, 1.0, 1e-6);
+	CHECK_NEAR((g.y + g.h) * 2400, pp.h * 2400, 1.0);
+	CHECK_NEAR(g.h * 2400, 1920.0, 1.01);
+	// A picture of the free part's own shape fills it; unknown sizes give the free part back.
+	const CanvasRect same = whole_picture_frame(pic, 2560, 1600, pic.w * 1.6f, false);
+	CHECK_NEAR(same.x, 0.0, 1e-3);
+	CHECK_NEAR(same.w, pic.w, 1e-3);
+	CHECK(whole_picture_frame(pic, 0, 0, 4.0f / 3.0f, false).w == pic.w);
+}
+
 } // namespace
 
 int
 main()
 {
+	test_picture_shape();
+	test_whole_picture_frame();
 	test_defaults_and_format();
 	test_load_save();
 	test_next_capture_size();

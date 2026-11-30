@@ -793,6 +793,84 @@ static void test_capture_sizes()
 	EXPECT(!d.ui.control_rect(kCtlVideoSmooth, &r) && d.ui.control_rect(kCtlPhotoFull, &r));
 }
 
+static void test_picture_shape()
+{
+	auto has_text = [](Ui &ui, const std::string &t) {
+		for (const auto &ti : ui.layout_texts())
+			if (ti.text == t) return true;
+		return false;
+	};
+	// No label: no button, and the approved rail is untouched.
+	Driver m(scene("Main"));
+	Rect r;
+	EXPECT(!m.ui.control_rect(kCtlShape, &r));
+	// With the button the mock-up's group stays where it was (the tablet has the room).
+	Driver w(scene("MainWhole"));
+	EXPECT(w.ui.control_rect(kCtlShape, &r));
+	EXPECT(r.w >= 44 && r.h >= 44);
+	for (int id : {kCtlPro, kCtlModePhoto, kCtlModeVideo, kCtlShutter, kCtlFlip, kCtlThumbnail}) {
+		Rect a = rect_of(m.ui, id), b = rect_of(w.ui, id);
+		NEAR(a.x, b.x, 0.5);
+		NEAR(a.y, b.y, 0.5);
+	}
+	// In the rail, between the pro button and the mode switch.
+	Rect pro = rect_of(w.ui, kCtlPro), ph = rect_of(w.ui, kCtlModePhoto);
+	EXPECT(r.x >= 1280 - 132 && r.y >= pro.y + pro.h && r.y + r.h <= ph.y);
+	EXPECT(has_text(w.ui, "4:3"));
+	// A tap asks for the other shape.
+	auto i = w.tap_ctl(kCtlShape);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::SetPictureShape && i[0].value == 1.0f);
+	Driver f(scene("MainFill"));
+	EXPECT(has_text(f.ui, "16:10"));
+	i = f.tap_ctl(kCtlShape);
+	EXPECT(i.size() == 1 && i[0].kind == IntentKind::SetPictureShape && i[0].value == 0.0f);
+
+	// Framed: everything outside the frame is opaque, nothing inside it is covered by the mat.
+	{
+		const DrawList &dl = w.ui.update(w.st, w.t);
+		const float fx0 = w.st.frame_x * 1280, fx1 = (w.st.frame_x + w.st.frame_w) * 1280;
+		NEAR(fx1, 1280 - 132, 0.01);     // against the rail
+		NEAR(fx1 - fx0, 800.0 * 4 / 3, 0.01);
+		auto covered = [&](float x, float y) {
+			for (const Prim &p : dl.prims)
+				if ((PrimKind)(int)p.params[1] == PrimKind::RRect && p.fill[3] >= 0.999f && p.params[2] >= 0.999f &&
+				    p.fill[0] == 0 && p.fill[1] == 0 && p.fill[2] == 0 && x >= p.shape[0] && x < p.shape[2] &&
+				    y >= p.shape[1] && y < p.shape[3])
+					return true;
+			return false;
+		};
+		EXPECT(covered(2, 400) && covered(fx0 - 1, 5) && covered(fx0 - 1, 795));   // the left strip
+		EXPECT(covered(fx1 + 1, 400) && covered(1279, 2) && covered(1279, 798));    // under the rail
+		EXPECT(!covered(fx0 + 1, 400) && !covered(fx1 - 1, 400) && !covered(640, 1) && !covered(640, 799));
+		// The filling picture has no mat at all.
+		const DrawList &df = f.ui.update(f.st, f.t);
+		bool any = false;
+		for (const Prim &p : df.prims)
+			if ((PrimKind)(int)p.params[1] == PrimKind::RRect && p.fill[3] >= 0.999f && p.fill[0] == 0 &&
+			    p.fill[1] == 0 && p.fill[2] == 0 && p.quad[2] - p.quad[0] > 40 && p.quad[3] - p.quad[1] > 400)
+				any = true;
+		EXPECT(!any);
+	}
+	// Video mode and recording: no shape button to tap (a clip always fills the screen).
+	{
+		State s = scene("MainWhole");
+		s.mode = Mode::Video;
+		Driver v(s);
+		EXPECT(!v.ui.control_rect(kCtlShape, &r));
+		State rs = scene("Recording");
+		rs.shape_label = "16:10";
+		Driver rc(rs);
+		EXPECT(!rc.ui.control_rect(kCtlShape, &r));
+	}
+	// A short rail (phone landscape, portrait): the button is there, 44 dp, apart from its neighbours
+	// (overlaps are asserted for every scene in the layout grid).
+	for (const Surface &sf : {Surface{2400, 1080, 2.625f}, Surface{1080, 2400, 2.625f}, Surface{800, 480, 1.5f}}) {
+		Driver d(scene("MainWhole"), sf.w, sf.h, sf.d);
+		EXPECT(d.ui.control_rect(kCtlShape, &r));
+		EXPECT(r.w >= 44 * sf.d - 0.01f && r.h >= 44 * sf.d - 0.01f);
+	}
+}
+
 static int stage_of(Ui &ui)
 {
 	// pro button in the rail? thumbnail in the rail? (rail = right 132 dp / bottom 132 dp)
@@ -1315,6 +1393,7 @@ int main()
 	test_slider_cancel();
 	test_scroll_panel();
 	test_capture_sizes();
+	test_picture_shape();
 	test_compact_rail();
 	test_portrait();
 	test_portrait_screens();
