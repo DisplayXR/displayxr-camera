@@ -1049,9 +1049,12 @@ CameraStream::open_stream(Facing want, double now)
 			ci.output = raw ? XR_STEREO_CAMERA_OUTPUT_RAW_DXR : XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
 			ci.format = XR_STEREO_CAMERA_FORMAT_NV12_DXR;
 			ci.transport = XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR;
-			ci.maxFrameRate = 30.0f;
+			// The viewfinder takes every frame the camera makes: the source's own
+			// rate (59 or 60 a second on the tablet), not 30. A clip still takes
+			// every second one (clip_cadence.h).
+			ci.maxFrameRate = 0.0f;
 			{
-				// Debug: `setprop debug.dxrcam.rate <Hz>` asks another rate (0 = the source's own).
+				// `setprop debug.dxrcam.rate <Hz>` asks another rate; 30 is the rate before this default.
 				char v[PROP_VALUE_MAX] = {0};
 				if (__system_property_get("debug.dxrcam.rate", v) > 0) {
 					ci.maxFrameRate = (float)std::atof(v);

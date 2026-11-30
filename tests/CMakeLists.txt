@@ -62,7 +62,7 @@ target_link_libraries(dxrcam_core PUBLIC dxr_autoconv camui dxrmedia Threads::Th
 enable_testing()
 foreach(t test_convergence test_near_meter test_view_math test_screen_layout test_ui_inputs test_camui_state test_camera_controller
          test_gate test_frame_layout test_host_intents test_rectify
-         test_camera_modes test_focus test_rate_limit test_pair_sync
+         test_camera_modes test_focus test_rate_limit test_pair_sync test_clip_cadence
          test_refinement test_capture_geometry test_capture_meta test_recording test_thumbnail
          test_still_logic test_capture_settings test_capture_sweep test_capture_list test_review_model test_review_media test_deferred_release
          test_shutter_blink)

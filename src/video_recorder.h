@@ -51,6 +51,7 @@
 #include "capture_geometry.h"
 #include "capture_host.h"
 #include "capture_pass.h"
+#include "clip_cadence.h"
 #include "recording.h"
 #include "stereo_source.h"
 #include "vk_util.h"
@@ -246,6 +247,8 @@ private:
 	uint64_t last_frame_index_ = 0;
 	uint32_t ticks_since_present_ = 0;
 	bool first_frame_ = true;
+	ClipCadence cadence_; //!< every second frame of a 59 / 60 fps stream (clip_cadence.h)
+	uint64_t frames_not_taken_ = 0;
 	ClipGuard guard_;
 	SceneCutLatch cut_latch_;
 	std::string stop_notice_;             //!< (mutex_)
