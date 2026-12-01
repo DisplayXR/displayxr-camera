@@ -1,7 +1,7 @@
 # Copyright 2026, The DisplayXR Project and its contributors
 # SPDX-License-Identifier: Apache-2.0
 #
-# Native build of DisplayXR Camera (Android). The shared C++ lives in the repo's
+# Native build of DXR Camera (Android). The shared C++ lives in the repo's
 # src/, the shaders in shaders/, the pinned vendored code in third_party/; this
 # file names every source individually (no globs: a missing file must fail here).
 

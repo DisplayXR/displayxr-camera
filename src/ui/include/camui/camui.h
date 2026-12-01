@@ -1,4 +1,4 @@
-// DisplayXR Camera — UI module (camui).
+// DXR Camera — UI module (camui).
 //
 // A self-contained UI layer: a pure function of a plain State (owned by the
 // host) plus a little animation state, producing

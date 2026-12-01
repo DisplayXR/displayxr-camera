@@ -28,7 +28,7 @@ class ProbeActivity : Activity() {
         // resumed foreground activity. No system setting is changed.
         setShowWhenLocked(true); setTurnScreenOn(true)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        setContentView(TextView(this).apply { text = "DisplayXR Camera stage 0 probe"; textSize = 24f })
+        setContentView(TextView(this).apply { text = "DXR Camera stage 0 probe"; textSize = 24f })
     }
 
     override fun onResume() {

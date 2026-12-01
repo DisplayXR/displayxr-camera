@@ -1,4 +1,4 @@
-# DisplayXR Camera — UI specification (approved 2026-11-24)
+# DXR Camera — UI specification (approved 2026-11-24)
 
 The owner approved the five mock-up screens. Their sources are in `docs/ui/`
 (`Main`, `DepthHint`, `Recording`, `Pro`, `Review`, each a self-contained HTML

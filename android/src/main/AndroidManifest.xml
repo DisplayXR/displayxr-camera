@@ -3,7 +3,7 @@
     Copyright 2026, The DisplayXR Project and its contributors
     SPDX-License-Identifier: Apache-2.0
 
-    DisplayXR Camera. A vendor-neutral OpenXR client: it presents woven 3D
+    DXR Camera. A vendor-neutral OpenXR client: it presents woven 3D
     through the installed DisplayXR runtime and reads the stereo camera
     through XR_DXR_stereo_camera. It never opens a camera itself; the runtime
     does, so eye tracking keeps working on the front pair.
@@ -53,7 +53,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="DisplayXR Camera"
+        android:label="DXR Camera"
         android:networkSecurityConfig="@xml/network_security_config"
         android:usesCleartextTraffic="false">
 

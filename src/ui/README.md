@@ -1,4 +1,4 @@
-# camui — the DisplayXR Camera UI module
+# camui — the DXR Camera UI module
 
 The app's controls, built to the approved spec (`docs/UI.md`, mock-ups in
 `docs/ui/`). A self-contained C++17 module: **no camera, no OpenXR, no

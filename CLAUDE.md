@@ -1,4 +1,4 @@
-# CLAUDE.md — DisplayXR Camera
+# CLAUDE.md — DXR Camera
 
 The 3D camera app for DisplayXR devices (Android first). It previews in 3D,
 saves rectified, unconverged stereo photos and videos with the suggested

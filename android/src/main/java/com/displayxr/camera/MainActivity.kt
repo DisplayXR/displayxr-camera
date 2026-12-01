@@ -1,7 +1,7 @@
 // Copyright 2026, The DisplayXR Project and its contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Thin NativeActivity wrapper for DisplayXR Camera (viewfinder stage). Jobs:
+// Thin NativeActivity wrapper for DXR Camera (viewfinder stage). Jobs:
 //   1. The display rotation and the window's on-screen rect, pushed to native
 //      (XR_DXR_android_surface_binding geometry; the frame orientation math),
 //      and the screen orientation the open camera needs (the topology rule in
