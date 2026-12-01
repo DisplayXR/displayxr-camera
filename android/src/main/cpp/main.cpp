@@ -1,7 +1,7 @@
 // Copyright 2026, The DisplayXR Project and its contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// DisplayXR Camera, Android: the live 3D viewfinder (stage 2 of docs/DESIGN.md).
+// DXR Camera, Android: the live 3D viewfinder (stage 2 of docs/DESIGN.md).
 //
 // One OpenXR instance, on the runtime's SERVICE path (com.displayxr.force_ipc in
 // the manifest), does both jobs:
@@ -535,7 +535,7 @@ struct Run
 		ai.applicationActivity = app->activity->clazz;
 		XrInstanceCreateInfo ci = {XR_TYPE_INSTANCE_CREATE_INFO};
 		ci.next = &ai;
-		std::snprintf(ci.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "DisplayXR Camera");
+		std::snprintf(ci.applicationInfo.applicationName, XR_MAX_APPLICATION_NAME_SIZE, "DXR Camera");
 		ci.applicationInfo.applicationVersion = 1;
 		std::snprintf(ci.applicationInfo.engineName, XR_MAX_ENGINE_NAME_SIZE, "displayxr-camera");
 		ci.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
@@ -613,7 +613,7 @@ struct Run
 			return false;
 		}
 		VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO};
-		app.pApplicationName = "DisplayXR Camera";
+		app.pApplicationName = "DXR Camera";
 		app.apiVersion = VK_MAKE_VERSION(XR_VERSION_MAJOR(g_vk_version), XR_VERSION_MINOR(g_vk_version), 0);
 		VkInstanceCreateInfo vci = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
 		vci.pApplicationInfo = &app;
@@ -2878,7 +2878,7 @@ Java_com_displayxr_camera_MainActivity_nativeHudText(JNIEnv *env, jobject)
 #ifdef DXRCAM_DEBUG_HUD
 	std::lock_guard<std::mutex> lk(g_run_mutex);
 	if (g_current_run == nullptr || !g_current_run->g_pipeline_ready) {
-		return env->NewStringUTF("DisplayXR Camera: starting");
+		return env->NewStringUTF("DXR Camera: starting");
 	}
 	return env->NewStringUTF(g_current_run->hud_text().c_str());
 #else

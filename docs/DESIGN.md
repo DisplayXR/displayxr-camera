@@ -1,4 +1,4 @@
-# DisplayXR Camera — design (approved 2026-11-24)
+# DXR Camera — design (approved 2026-11-24)
 
 ## Decisions
 

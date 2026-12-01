@@ -1,4 +1,4 @@
-# DisplayXR Camera
+# DXR Camera
 
 The 3D camera app for DisplayXR devices: live 3D preview, stereo photos and videos saved rectified and unconverged with the suggested convergence in metadata.
 

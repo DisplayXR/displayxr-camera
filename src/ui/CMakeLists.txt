@@ -1,4 +1,4 @@
-# camui — the DisplayXR Camera UI module. Builds standalone
+# camui — the DXR Camera UI module. Builds standalone
 # (cmake -S src/ui -B build-ui) or via add_subdirectory from the app.
 cmake_minimum_required(VERSION 3.21)
 project(camui LANGUAGES C CXX)

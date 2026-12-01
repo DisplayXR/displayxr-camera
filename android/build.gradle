@@ -1,7 +1,7 @@
 // Copyright 2026, The DisplayXR Project and its contributors
 // SPDX-License-Identifier: Apache-2.0
 //
-// DisplayXR Camera, Android. A vendor-neutral OpenXR client (Vulkan,
+// DXR Camera, Android. A vendor-neutral OpenXR client (Vulkan,
 // NativeActivity) that reads the stereo camera through XR_DXR_stereo_camera and
 // presents woven 3D through the runtime. It never opens a camera itself.
 // Skeleton adapted from displayxr-demo-mediaplayer/android.
