@@ -76,7 +76,7 @@ facts(Rectification *rect, RawCalibration *raw)
 	CaptureFacts f;
 	f.make = "Maker";
 	f.model = "Model";
-	f.software = "DisplayXR Camera test";
+	f.software = "DXR Camera test";
 	f.time.unix_s = 1795515072;
 	f.camera_name = "Built-in 3D camera";
 	f.eye_w = 64;

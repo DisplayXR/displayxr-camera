@@ -2377,7 +2377,7 @@ struct Run
 			std::lock_guard<std::mutex> lk(g_device_mutex);
 			g_capture_host.make = g_make;
 			g_capture_host.model = g_model;
-			g_capture_host.software = "DisplayXR Camera " + g_app_version;
+			g_capture_host.software = "DXR Camera " + g_app_version;
 		}
 		g_capture_host.publish = [](const PublishRequest &r) {
 			g_captures.add(r.path, r.display_name, r.video, r.date_taken_ms); // the session's list (Review)

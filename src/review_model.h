@@ -331,7 +331,7 @@ public:
 	static constexpr const char *kPostBusy = "One post at a time: wait for this one to finish.";
 	static constexpr const char *kPostStarting = "Preparing\xE2\x80\xA6";
 	static constexpr const char *kNotPublished = "Still saving to the gallery. Try again in a moment.";
-	static constexpr const char *kNoPlayer = "Install the DisplayXR Media Player to open captures in it.";
+	static constexpr const char *kNoPlayer = "Install DXR Media Player to open captures in it.";
 	static constexpr const char *kCannotOpen = "This capture cannot be opened.";
 	static constexpr const char *kCannotPlay = "This clip could not be played. Tap to try again.";
 	static constexpr double kNoticeSeconds = 3.0;
