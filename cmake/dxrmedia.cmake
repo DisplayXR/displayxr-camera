@@ -1,7 +1,7 @@
 # The format library (DisplayXR stereo media format v1), from its public repo,
 # pinned to a tag: https://github.com/DisplayXR/displayxr-media
 # Local dev against a checkout: -DDXRMEDIA_SOURCE_DIR=/path/to/displayxr-media
-set(DXRMEDIA_GIT_TAG "v1.0.0" CACHE STRING "displayxr-media tag")
+set(DXRMEDIA_GIT_TAG "v1.2.0" CACHE STRING "displayxr-media tag")
 set(DXRMEDIA_SOURCE_DIR "" CACHE PATH "local displayxr-media checkout (overrides the tag)")
 if(NOT TARGET dxrmedia)
     if(DXRMEDIA_SOURCE_DIR)
