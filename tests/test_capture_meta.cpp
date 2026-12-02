@@ -277,6 +277,25 @@ test_round_trip()
 	      *s.calibration->rectified->verticalSlope == -0.001);
 	CHECK(back.meta.exif.dateTimeOriginal == "2026:11:24 10:11:12");
 	CHECK(back.meta.exif.pixelXDimension == 64u);
+	// FocalLengthIn35mmFilm (0xA405, displayxr-media v1.2.0): the camera states none, the
+	// library derives it from dxr:FocalFrac and the stored eye, diagonal convention.
+	CHECK(!meta.exif.focalLength35mm);
+	CHECK(meta.stereo.focalFrac && back.meta.stereo.focalFrac);
+	{
+		const double w = 64, h = 48;
+		const long want = std::lround(*meta.stereo.focalFrac * w * 43.2666 / std::sqrt(w * w + h * h));
+		const auto got = back.meta.exif.focalLength35mm;
+		CHECK(got && (long)*got == want && *got >= 10u && *got <= 200u);
+	}
+	{
+		// A 4:3 eye with the tablet's FocalFrac near 0.8 reads as a ~28 mm lens.
+		dxrmedia::StillMeta m2 = meta;
+		m2.stereo.focalFrac = 0.8;
+		std::vector<uint8_t> file2;
+		CHECK(dxrmedia::write_still(in, m2, file2, &err));
+		const auto got = dxrmedia::read_still(file2).meta.exif.focalLength35mm;
+		CHECK(got && *got == 28u);
+	}
 }
 
 int
