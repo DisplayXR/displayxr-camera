@@ -457,7 +457,8 @@ VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, boo
 		cadence_.start(clip_fps);
 		frames_not_taken_ = 0;
 		if (clip_fps > 0) {
-			LOGW("video: clip frame rate at most %.0f: a faster stream gives every second frame (debug.dxrcam.clip_fps)",
+			LOGW("video: clip frame rate at most %.0f: a faster stream gives every second frame, a loop that misses "
+			     "frames makes them up (debug.dxrcam.clip_fps)",
 			     clip_fps);
 		} else {
 			LOGW("video: clip takes every camera frame (debug.dxrcam.clip_fps)");
@@ -1329,6 +1330,10 @@ VideoRecorder::finish()
 	     (unsigned long long)frames_dropped_busy_, (unsigned long long)meta_unmatched_,
 	     (unsigned long long)audio_frames_, encode_cpu_n_ ? encode_cpu_ns_ / 1e6 / encode_cpu_n_ : 0.0,
 	     (t_mux - t0) / 1e6, (t_fin - t_mux) / 1e6);
+	LOGW("video: clip cadence: %.1f frames a second; %llu camera frames left to the viewfinder, %llu short steps taken "
+	     "to make up frames the loop missed",
+	     secs > 0 ? frames_in_ / secs : 0.0, (unsigned long long)frames_not_taken_,
+	     (unsigned long long)cadence_.short_steps());
 
 	// 4. Thumbnail and publish.
 	if (host_->thumbnail && !thumb_.empty()) {
