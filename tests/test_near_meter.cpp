@@ -506,5 +506,89 @@ main()
 		s.camera.calib.valid = false;
 		CHECK(build_ui_inputs(s).meter.near_label.empty());
 	}
+
+	std::printf("screen plane distance: the applied convergence through the same formatter\n");
+	{
+		RectifiedCalibration k15;
+		k15.valid = true;
+		k15.eye_w = 720;
+		k15.fx = 700.0f;
+		k15.baseline_mm = 15.0f;
+		auto d_at = [](const RectifiedCalibration &k, float z) { return k.fx * k.baseline_mm / 1000.0f / z / k.eye_w; };
+		CHECK(meter_screen_label(d_at(k15, 0.452f), true, k15) == "45 cm");
+		CHECK(meter_screen_label(d_at(k15, 1.4f), true, k15) == "1.5 m");
+		CHECK(meter_screen_label(d_at(k15, 9.0f), true, k15) == "> 5 m");
+		CHECK(meter_screen_label(0.0f, true, k15) == "\xE2\x88\x9E");     // plane at infinity
+		CHECK(meter_screen_label(-0.003f, true, k15) == "\xE2\x88\x9E");  // behind it
+		CHECK(meter_screen_label(d_at(k15, 0.452f), false, k15).empty()); // no convergence
+		RectifiedCalibration none;
+		CHECK(meter_screen_label(0.05f, true, none).empty()); // no calibration
+		// Metres (the reticle under manual focus) round as a measured end does.
+		CHECK(meter_distance_label_m(0.452f, k15) == "45 cm");
+		CHECK(meter_distance_label_m(1.4f, k15) == "1.5 m");
+		CHECK(meter_distance_label_m(20.0f, k15) == "> 5 m");
+		CHECK(meter_distance_label_m(INFINITY, k15) == "\xE2\x88\x9E");
+		CHECK(meter_distance_label_m(1.4f, none).empty());
+
+		UiSources s = phone_sources();
+		s.camera.calib = k15;
+		s.conv.meter_valid = true;
+		s.conv.meter_near_d = d_at(k15, 0.30f);
+		s.conv.meter_far_d = 0.0f;
+		s.convergence_valid = true;
+		// The plane at the scene's near end: SCREEN reads what NEAR's end reads.
+		s.applied_convergence = s.conv.meter_near_d;
+		UiInputs u = build_ui_inputs(s);
+		CHECK(u.meter.screen_label == "30 cm");
+		CHECK(u.meter.screen_label == u.meter.near_label);
+		// The plane at the far end (infinity): "∞", as the far end.
+		s.applied_convergence = 0.0f;
+		u = build_ui_inputs(s);
+		CHECK(u.meter.screen_label == "\xE2\x88\x9E");
+		CHECK(u.meter.screen_label == u.meter.far_label);
+		// It follows the APPLIED convergence, not the probe's target.
+		s.applied_convergence = d_at(k15, 0.452f);
+		s.conv.target = d_at(k15, 2.0f);
+		CHECK(build_ui_inputs(s).meter.screen_label == "45 cm");
+		// Tapped: the reticle words its distance with the same formatter.
+		s.conv.mode = ConvMode::Tap;
+		s.conv.screen_d = s.applied_convergence;
+		u = build_ui_inputs(s);
+		CHECK(u.reticle.visible);
+		CHECK(u.reticle.distance_text == "45 cm");
+		CHECK(u.reticle.distance_text == u.meter.screen_label);
+		// Hidden without a convergence or a calibration.
+		s.convergence_valid = false;
+		CHECK(build_ui_inputs(s).meter.screen_label.empty());
+		s.convergence_valid = true;
+		s.camera.calib.valid = false;
+		u = build_ui_inputs(s);
+		CHECK(u.meter.screen_label.empty());
+		CHECK(u.reticle.distance_text.empty());
+	}
+
+	std::printf("screen label throttle: a new text at most every kScreenLabelMinIntervalS\n");
+	{
+		LabelThrottle th;
+		CHECK(th.update("45 cm", 10.0) == "45 cm"); // appears at once
+		CHECK(th.update("46 cm", 10.05) == "45 cm"); // too soon
+		CHECK(th.update("47 cm", 10.20) == "45 cm");
+		CHECK(th.update("47 cm", 10.25) == "47 cm"); // the interval passed
+		CHECK(th.update("45 cm", 10.26) == "47 cm");
+		CHECK(th.update("", 10.27).empty());           // hides at once
+		CHECK(th.update("2 m", 10.28) == "2 m");       // and comes back at once
+		// A value flickering every frame changes the text at most 4 times a second.
+		int changes = 0;
+		std::string last = th.shown();
+		for (int i = 0; i < 60; i++) {
+			const std::string &t = th.update(i % 2 ? "1 m" : "1.5 m", 11.0 + i / 60.0);
+			if (t != last) {
+				changes++;
+				last = t;
+			}
+		}
+		CHECK(changes <= 4);
+		CHECK(changes >= 3);
+	}
 	return CHECK_DONE();
 }

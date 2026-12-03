@@ -79,6 +79,17 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
   the meter's search reads "< 6 cm". No calibration: no labels. A label
   takes the place of FAR / NEAR when it lands on it and is dropped when it
   would cover SCREEN or a warning label.
+- The screen plane's distance beside SCREEN, on its row, in the accent and
+  the same 11/600 ("SCREEN 45 cm", "SCREEN ∞"): Z = fx B / (c W) for the
+  APPLIED convergence c (the smoothed shift the preview draws with, not the
+  probe's target), through the same formatter (`meter_screen_label`); c
+  within half a pixel of zero, or behind it, reads "∞". Hidden without a
+  calibration or a convergence. It never takes a row of its own, so it cannot
+  land on FAR / NEAR, a distance or a warning label wherever the tick is; a
+  scene-end distance on SCREEN's row gives way to it as before. The text
+  changes at most every 0.25 s (`LabelThrottle`, `kScreenLabelMinIntervalS`).
+  A tapped reticle words its distance with the same formatter (and so does
+  Manual focus's, through `meter_distance_label_m`), so the two agree.
 - Reticle: four corner brackets (2.5 px, accent), 140 square, with a label
   below: distance and "focus and depth" (rear) or distance and "depth" (fixed
   focus). Appears on tap, relaxes to a smaller idle state after 2 s.

@@ -236,4 +236,21 @@ meter_distance_label(float d, const RectifiedCalibration &k, bool at_least_this_
 	return buf;
 }
 
+std::string
+meter_distance_label_m(float z_m, const RectifiedCalibration &k)
+{
+	if (meter_label_cutoff_m(k) <= 0 || std::isnan(z_m) || z_m <= 0) {
+		return std::string();
+	}
+	// INFINITY -> 0 disparity -> "∞".
+	const float d = std::isinf(z_m) ? 0.0f : k.fx * (k.baseline_mm / 1000.0f) / z_m / (float)k.eye_w;
+	return meter_distance_label(d, k);
+}
+
+std::string
+meter_screen_label(float c, bool c_valid, const RectifiedCalibration &k)
+{
+	return c_valid ? meter_distance_label(c, k) : std::string();
+}
+
 } // namespace dxrcam

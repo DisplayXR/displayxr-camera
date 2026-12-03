@@ -86,6 +86,25 @@ meter_distance_label(float d, const RectifiedCalibration &k, bool at_least_this_
 float
 meter_label_cutoff_m(const RectifiedCalibration &k);
 
+/*!
+ * The same label for a distance in metres (a lens distance: the reticle under
+ * manual focus): Z goes through the calibration to its disparity and back, so
+ * it rounds exactly as a measured end would. INFINITY (or anything within half
+ * a pixel of zero disparity) reads "∞"; empty without a calibration.
+ */
+std::string
+meter_distance_label_m(float z_m, const RectifiedCalibration &k);
+
+/*!
+ * The screen plane's distance beside the meter's SCREEN tick: the applied
+ * convergence @p c (eye widths, file sign; the shift the preview applies, so
+ * the plane sits at Z = fx * B / (c * W)) through meter_distance_label.
+ * c <= half a pixel reads "∞" (the plane at infinity). Empty (hidden) without
+ * a calibration or while @p c_valid is false.
+ */
+std::string
+meter_screen_label(float c, bool c_valid, const RectifiedCalibration &k);
+
 //! The rectified calibration as docs/FORMAT.md §1.3 writes it.
 struct FormatCalibration
 {

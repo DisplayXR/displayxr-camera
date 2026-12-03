@@ -894,6 +894,13 @@ void Ui::Impl::meter(Painter &p, const State &st)
 	wrn.color = tok::warn;
 	float label_w = text.measure(str::kScreen, acc);
 	p.text(lx, screen_top, str::kScreen, acc, true);
+	if (!m.screen_label.empty()) {
+		// The plane's distance on SCREEN's own row (same style): no new row,
+		// so it can never land on a FAR / NEAR / distance / warning label.
+		float sx = lx + label_w + text.measure(" ", acc);
+		p.text(sx, screen_top, m.screen_label, acc, true);
+		label_w = sx - lx + text.measure(m.screen_label, acc);
+	}
 	// Rows already taken in the label column, so a distance never covers a word.
 	float rows[6];
 	int nrows = 0;
@@ -990,7 +997,9 @@ void Ui::Impl::reticle(Painter &p, const State &st, double t, Rect pic)
 	reticle_rect = {x0, y0, size, size};
 	reticle_shown = true;
 	// Label chip, 12 below the box: 12/600, pad 4 9, r6, scrim .72.
-	std::string d = st.reticle.distance_m > 0 ? format_distance(st.reticle.distance_m) : std::string();
+	std::string d = !st.reticle.distance_text.empty() ? st.reticle.distance_text
+	                : st.reticle.distance_m > 0      ? format_distance(st.reticle.distance_m)
+	                                                 : std::string();
 	std::string label;
 	bool lock = !warn && st.reticle.locked;
 	if (warn)

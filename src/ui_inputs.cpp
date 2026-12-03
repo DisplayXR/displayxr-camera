@@ -118,9 +118,12 @@ build_ui_inputs(const UiSources &s)
 		u.reticle.x = clamp01(u.reticle.x);
 		u.reticle.y = clamp01(u.reticle.y);
 		u.reticle.distance_m = cv.mode == ConvMode::Tap ? distance_of(cv.screen_d) : 0.0f;
+		// The same words as the meter's SCREEN label (one formatter).
+		u.reticle.distance_text = cv.mode == ConvMode::Tap ? meter_distance_label(cv.screen_d, cs.calib) : std::string();
 		if (u.can_focus && u.focus_mode == FocusMode::Manual && u.has_focus_distance) {
 			// Manual focus: the plane follows the focus, the label says where it is.
 			u.reticle.distance_m = std::isfinite(u.focus_m) ? u.focus_m : 0.0f;
+			u.reticle.distance_text = meter_distance_label_m(u.focus_m, cs.calib);
 		}
 		u.reticle.serial = s.reticle_serial;
 	}
@@ -141,6 +144,9 @@ build_ui_inputs(const UiSources &s)
 		// on-screen depth): the unconverged disparity through the calibration.
 		u.meter.near_label = meter_distance_label(cv.meter_near_d, cs.calib, cv.near_saturated);
 		u.meter.far_label = meter_distance_label(cv.meter_far_d, cs.calib);
+		// The screen plane's distance: the APPLIED (smoothed) convergence, not
+		// the target, so it moves with the picture; the host throttles its text.
+		u.meter.screen_label = meter_screen_label(s.applied_convergence, s.convergence_valid, cs.calib);
 
 		const float in_front = cv.meter_near_d - c;
 		const float span = cv.meter_near_d - cv.meter_far_d;
@@ -158,6 +164,19 @@ build_ui_inputs(const UiSources &s)
 		}
 	}
 	return u;
+}
+
+const std::string &
+LabelThrottle::update(const std::string &next, double now_s)
+{
+	if (next == m_shown) {
+		return m_shown;
+	}
+	if (m_shown.empty() || next.empty() || now_s - m_t >= m_min) {
+		m_shown = next;
+		m_t = now_s;
+	}
+	return m_shown;
 }
 
 } // namespace dxrcam

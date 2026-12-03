@@ -39,6 +39,7 @@ struct ReticleState {
 	bool visible = false;
 	float x = 0.5f, y = 0.5f;   // centre, normalised to the picture rect
 	float distance_m = 0.0f;     // <= 0: no distance shown
+	std::string distance_text;   // the distance as the host words it (the meter's formatter); overrides distance_m
 	bool locked = false;         // subject lock (shown while recording)
 	uint32_t serial = 0;         // bump on every tap/set: restarts appear + idle timer
 };
@@ -51,6 +52,7 @@ struct DepthMeterState {
 	float scene_far = 0.310f, scene_near = 0.714f;      // the scene's near-to-far range
 	float screen = 0.556f;                              // screen plane
 	std::string near_label, far_label;                  // distances at the scene's ends ("" = none)
+	std::string screen_label;                           // the screen plane's distance, beside SCREEN ("" = none)
 };
 
 struct WarningState {
