@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 /*!
  * @file
- * @brief  Not a test: pictures of Review's common window (view_math.h), drawn
+ * @brief  Not a test: pictures of the common window (view_math.h), Review's
+ *         (edgecrop_*) and the viewfinder's fixed one (viewfinder_*), drawn
  *         on the host through the real mapping (compute_view_mapping +
  *         sample_source, what shaders/preview.frag evaluates) on a synthetic
  *         pair. One PNG per case and variant ("before" = the picture as the
@@ -84,6 +85,9 @@ struct Case
 	uint32_t eye_w, eye_h;
 	float c;        //!< the convergence shown
 	float held = -1; //!< >= 0: the edge crop is this (a clip's largest), not edge_crop_for(c)
+	//! The viewfinder (fill, view_for_stream(): kViewfinderEdgeCrop) instead of Review (fit).
+	bool viewfinder = false;
+	bool front = false; //!< viewfinder: the front pair (selfie mirror)
 };
 
 uint8_t
@@ -109,16 +113,33 @@ main(int argc, char **argv)
 	    {"still_4x3_c+0.25_limit", 4096, 3072, 0.25f},
 	    {"clip_16x9_c+0.08", 1920, 1080, 0.08f},
 	    {"clip_16x9_c+0.03_held0.08", 1920, 1080, 0.03f, 0.08f},
+	    // The viewfinder: 4:3 rear eyes fill the 16:10 canvas (vertical crop
+	    // only); 16:9 front eyes are wider than it (their spare width hides the
+	    // strips first, so no enlargement).
+	    {"rear_4x3_c+0.03", 1920, 1440, 0.03f, -1, true},
+	    {"rear_4x3_c-0.04", 1920, 1440, -0.04f, -1, true},
+	    {"rear_4x3_c+0.10_excess", 1920, 1440, 0.10f, -1, true},
+	    {"front_16x9_c+0.04_wide", 1280, 720, 0.04f, -1, true, true},
+	    {"front_16x9_c+0.14_wide_excess", 1280, 720, 0.14f, -1, true, true},
 	};
 	for (const Case &cs : cases) {
 		for (int after = 0; after < 2; after++) {
 			ViewParams p;
-			p.eye_w = cs.eye_w;
-			p.eye_h = cs.eye_h;
-			p.canvas_aspect = (float)W / (float)H;
-			p.fit = true;
-			p.convergence = cs.c;
-			p.edge_crop = after ? (cs.held >= 0 ? cs.held : edge_crop_for(cs.c)) : -1.0f;
+			if (cs.viewfinder) {
+				// The tablet held landscape (ROTATION_90): rear reports 90, front 270.
+				const StreamIdentity id{true, 1, cs.front ? Facing::Front : Facing::Rear, cs.front ? 270 : 90};
+				p = view_for_stream(id, cs.eye_w, cs.eye_h, 1, true, (float)W / (float)H, cs.c);
+				if (!after) {
+					p.edge_crop = -1.0f;
+				}
+			} else {
+				p.eye_w = cs.eye_w;
+				p.eye_h = cs.eye_h;
+				p.canvas_aspect = (float)W / (float)H;
+				p.fit = true;
+				p.convergence = cs.c;
+				p.edge_crop = after ? (cs.held >= 0 ? cs.held : edge_crop_for(cs.c)) : -1.0f;
+			}
 			const ViewMapping m = compute_view_mapping(p);
 			const float aspect = (float)cs.eye_w / (float)cs.eye_h;
 			std::vector<uint8_t> img((size_t)(2 * W) * (size_t)(2 * H) * 3, 0);
@@ -160,7 +181,7 @@ main(int argc, char **argv)
 			for (int x = 0; x < 2 * W; x++) {
 				put(x, H, {1, 1, 1});
 			}
-			const std::string path = dir + "/edgecrop_" + cs.name + (after ? "_after.png" : "_before.png");
+			const std::string path = dir + (cs.viewfinder ? "/viewfinder_" : "/edgecrop_") + cs.name + (after ? "_after.png" : "_before.png");
 			if (!stbi_write_png(path.c_str(), 2 * W, 2 * H, 3, img.data(), 2 * W * 3)) {
 				std::printf("cannot write %s\n", path.c_str());
 				return 1;

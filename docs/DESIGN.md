@@ -171,8 +171,33 @@ change the picture's size. The enlargement stops at 15 % (`kEdgeCropMax`); a
 larger |c| narrows the frame instead, equally in both eyes. This is display
 only, like the depth plane itself: files stay rectified and unconverged (rule
 3), and a player that reads the stored convergence can derive the same window
-from that one number. The viewfinder does not do this: it shows the frame as
-it will be saved.
+from that one number. The viewfinder has its own, fixed window (next).
+
+### The viewfinder's edge crop
+
+The viewfinder shows the applied convergence the same way, so the same
+one-eye strips appear at the sides: with a 4:3 eye filling the 16:10 screen
+(a vertical crop only) nothing hides them. But its convergence moves all the
+time (the auto rule, a tap), and a window that followed it frame by frame
+would make the picture pulse. The viewfinder's window is therefore FIXED
+(`kViewfinderEdgeCrop` = 0.04, `src/view_math.h`): the picture is enlarged
+by 1 / 0.96 (4.2 %) about its centre whenever it is shown, sized for the
+convergence the app usually applies. The rule's c is fx B / (W Z): about
+0.014 m / Z on a 15 mm phone pair and 0.036 m / Z on a 45 mm tablet pair, so
+0.01 - 0.05 eye widths for what people frame (the filter's whole range is
+-0.05 .. 0.30); 0.04 covers a subject at 35 cm or farther on the phone, 90 cm
+on the tablet's rear pair. A larger |c| narrows the frame for the excess, the
+same in both eyes, and leaves the enlargement as it is: a thin black frame on
+the glass, never a strip seen by one eye. An eye wider than the canvas (16:9
+on 16:10) already has spare width hidden at the sides, which covers the
+shift first; the enlargement is reduced by it (none for 16:9 on 16:10), so
+the two are never applied twice. The tap (convergence + focus point), the
+reticle and the comfort bounds' conversion to eye widths all go through the
+same mapping (`compute_view_mapping`). The convergence rule and the depth
+meter measure the whole upright eye, as before (they never sampled only the
+shown part). A frame still on screen while the camera switches is drawn with
+its own stream's geometry, crop included, so nothing jumps. Display only:
+photos and clips save the full frame (rule 3).
 
 ## Hand-off
 

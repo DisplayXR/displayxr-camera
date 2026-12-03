@@ -120,11 +120,17 @@ compute_view_mapping(const ViewParams &p)
 	// The common window (view_math.h): enlarge about the centre by 1 / (1 - w)
 	// inside the rectangle the picture has on the canvas, and never draw
 	// outside that rectangle (the enlarged picture would otherwise spill into
-	// the letterbox, in one eye). Past the limit of w the rectangle is
+	// the letterbox, in one eye). Past what w covers the rectangle is
 	// narrowed to where both eyes have picture: |X| (1 - w) visible_u <= (1 - |c|) / 2.
 	float clip_x = 0.5f, clip_y = 0.5f;
 	if (m.stereo && p.edge_crop >= 0.0f) {
-		const float w = std::min(p.edge_crop, kEdgeCropMax);
+		// Cover |c| = k: the shown width visible_u (1 - w) must be 1 - k. A fill
+		// crop that already hides width (visible_u < 1: an eye wider than the
+		// canvas) covers that much of the shift itself, so the enlargement is
+		// only what is left (none when the spare width covers k). Review's fit
+		// (visible_u >= 1) gets w = k.
+		const float k = std::min(p.edge_crop, kEdgeCropMax);
+		const float w = std::max(0.0f, 1.0f - (1.0f - k) / std::min(1.0f, m.visible_u));
 		const float both = std::max(0.0f, 1.0f - std::fabs(p.convergence));
 		clip_x = std::min(0.5f, 0.5f * std::min(1.0f, both / (1.0f - w)) / m.visible_u);
 		clip_y = std::min(0.5f, 0.5f / m.visible_v);
@@ -228,6 +234,7 @@ view_for_stream(const StreamIdentity &id,
 	p.canvas_aspect = canvas_aspect;
 	p.mirror = id.facing == Facing::Front;
 	p.convergence = convergence;
+	p.edge_crop = kViewfinderEdgeCrop; // fixed: never follows c (the picture would pulse)
 	return p;
 }
 

@@ -95,6 +95,16 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
   focus). Appears on tap, relaxes to a smaller idle state after 2 s.
 - Hint pill, bottom centre of the picture area: shown the first few sessions
   only.
+- The picture is enlarged by a fixed 4.2 % about its centre
+  (`kViewfinderEdgeCrop` = 0.04 of the eye's width cut, shape kept), so the
+  convergence shift leaves no strip at the sides that one eye only has
+  picture for, up to |c| = 0.04 (typical: 0.01 - 0.05). It does NOT follow
+  the convergence (the picture would pulse); a larger |c| narrows the frame
+  for the excess, the same in both eyes. An eye wider than the screen uses
+  its hidden spare width first (16:9 on 16:10: no enlargement). Taps, the
+  reticle and the comfort bounds use the same mapping. Display only: photos
+  and clips are not cropped, they save the full frame
+  (DESIGN.md "The viewfinder's edge crop").
 
 ### Depth guide warning (`DepthHint`)
 - The part of the scene range outside the comfortable box is drawn in warn,

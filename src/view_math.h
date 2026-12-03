@@ -129,7 +129,8 @@ struct EyeSampling
 };
 
 /*!
- * The common window (Review, docs/DESIGN.md "Review's common window").
+ * The common window (Review: docs/DESIGN.md "Review's common window"; the
+ * viewfinder: kViewfinderEdgeCrop below).
  *
  * Showing convergence c moves the two views against each other by |c| of an
  * eye's width (each by |c|/2, opposite ways), so at each side of the picture
@@ -148,6 +149,24 @@ struct EyeSampling
  */
 constexpr float kEdgeCropMax = 0.15f;
 
+/*!
+ * The viewfinder's common window (docs/DESIGN.md "The viewfinder's edge crop").
+ *
+ * The viewfinder's convergence moves all the time (the auto rule, a tap), so
+ * its window cannot follow c frame by frame: the picture's size would pulse.
+ * It is FIXED instead, sized for the convergence the app usually applies. The
+ * rule's c is fx B / (W Z) for a subject at Z: about 0.014 m / Z on a 15 mm
+ * phone pair and 0.036 m / Z on a 45 mm tablet pair (DESIGN.md: d = 0.2 at
+ * 7 cm / 18 cm), i.e. 0.01 - 0.05 eye widths for what people frame (a phone
+ * at 0.3 - 1.4 m, the tablet's rear pair at 0.7 - 3.6 m), inside the filter's
+ * range kConvMin .. kConvMax (-0.05 .. 0.30). 0.04 covers |c| up to 0.04 (a
+ * subject at 35 cm or farther on the phone, 90 cm on the tablet's rear pair)
+ * for a 1 / 0.96 = 4.2 % enlargement. A larger |c| narrows the frame for the
+ * excess, the same in both eyes, without changing the enlargement (no strip
+ * seen by one eye, ever). Display only: photos and clips keep the full frame.
+ */
+constexpr float kViewfinderEdgeCrop = 0.04f;
+
 //! The edge crop w for a shown convergence @p c: |c|, at most kEdgeCropMax.
 float
 edge_crop_for(float c);
@@ -163,10 +182,15 @@ struct ViewParams
 	//! uncovered edge black) instead of the viewfinder's fill + centre crop.
 	//! visible_u / visible_v are then >= 1.
 	bool fit = false;
-	//! The common window's edge crop w (edge_crop_for(); above). Negative =
-	//! off: the picture is drawn as it is and a convergence shift uncovers a
-	//! one-eye strip at each side (the viewfinder). Display only; ignored
-	//! after a quarter turn (no stereo, no shift).
+	//! The common window (above): the |c| the window is sized to cover,
+	//! edge_crop_for() in Review, kViewfinderEdgeCrop in the viewfinder
+	//! (view_for_stream()). Negative = off: the picture is drawn as it is and
+	//! a convergence shift uncovers a one-eye strip at each side. The
+	//! enlargement applied is that value, less what a fill crop already hides
+	//! at the sides (an eye wider than the canvas: its spare width covers the
+	//! shift first), so the two never add up; a |c| larger than it narrows the
+	//! frame for the excess. Display only; ignored after a quarter turn (no
+	//! stereo, no shift).
 	float edge_crop = -1.0f;
 };
 
@@ -178,7 +202,7 @@ struct ViewMapping
 	float upright_h = 0;
 	float visible_u = 1;  //!< fraction of the upright eye width the canvas shows (fill + centre crop; > 1 with fit), the edge crop included
 	float visible_v = 1;  //!< same, height
-	float edge_crop = 0;  //!< the edge crop applied (0 when off)
+	float edge_crop = 0;  //!< the enlargement applied, as w of 1 / (1 - w) (0 when off or covered by spare width)
 };
 
 //! The whole mapping for both displayed eyes.
@@ -198,10 +222,11 @@ void
 upright_left_to_canvas(const ViewParams &p, float u, float v, float *cx, float *cy);
 
 /*!
- * The view parameters for a frame that shows pixels of stream @p id, sized
- * @p eye_w x @p eye_h: the turn and the selfie mirror come from that stream,
- * never from the camera the user asked for meanwhile (a flip). @p convergence
- * must belong to the same stream (Convergence::value_for_stream).
+ * The viewfinder's view parameters for a frame that shows pixels of stream
+ * @p id, sized @p eye_w x @p eye_h: the turn and the selfie mirror come from
+ * that stream, never from the camera the user asked for meanwhile (a flip).
+ * @p convergence must belong to the same stream (Convergence::value_for_stream).
+ * The edge crop is the viewfinder's fixed kViewfinderEdgeCrop.
  */
 ViewParams
 view_for_stream(const StreamIdentity &id,

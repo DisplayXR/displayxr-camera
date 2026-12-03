@@ -2266,6 +2266,7 @@ struct Run
 					vp.canvas_aspect = canvas_aspect;
 					vp.mirror = facing == Facing::Front;
 					vp.convergence = 0.0f;
+					vp.edge_crop = kViewfinderEdgeCrop; // the same geometry as a frame's (view_for_stream)
 				}
 				g_applied_conv = vp.convergence;
 				g_conv_valid = cv;
