@@ -95,4 +95,35 @@ runtime_stereo_matches_screen(uint32_t mode_views, uint32_t located, float eye_d
 	return ax >= ay;
 }
 
+bool
+wrong_3d_gate_update(Wrong3dGate &g, bool wrong_now, uint64_t now_ns)
+{
+	if (wrong_now == g.shown) {
+		g.pending = false;
+		return g.shown;
+	}
+	if (!g.pending) {
+		g.pending = true;
+		g.since_ns = now_ns;
+	}
+	const uint64_t need = wrong_now ? kWrong3dEnterNs : kWrong3dLeaveNs;
+	if (now_ns - g.since_ns >= need) {
+		g.shown = wrong_now;
+		g.pending = false;
+	}
+	return g.shown;
+}
+
+int
+start_screen_class(uint32_t needed_classes)
+{
+	if (needed_classes == kClassPortrait) {
+		return (int)ScreenClass::Portrait;
+	}
+	if (needed_classes == kClassLandscape) {
+		return (int)ScreenClass::Landscape;
+	}
+	return -1;
+}
+
 } // namespace dxrcam

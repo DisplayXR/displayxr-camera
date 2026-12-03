@@ -470,7 +470,7 @@ class MainActivity : NativeActivity() {
 
     private fun applyScreenClass() {
         val cls = try { nativeRequiredScreenClass() } catch (_: Throwable) { -1 }
-        if (cls >= 0) requestClass(cls, "the open camera's stereo baseline is horizontal in it")
+        if (cls >= 0) requestClass(cls, "the camera's stereo baseline is horizontal in it")
     }
 
     // ---- permission ----
@@ -662,11 +662,13 @@ class MainActivity : NativeActivity() {
         appContext = applicationContext
         startPublisher(this)
         com.displayxr.camera.gallery.GalleryPoster.init(this, posterNative)
-        // Before the first frame: the class the camera needed last time; on the
-        // first launch landscape (the app's first layout), turned once the
-        // runtime says which way the stereo pair lies.
-        val lastClass = try { getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(PREF_SCREEN_CLASS, 0) } catch (_: Throwable) { 0 }
-        requestClass(lastClass, "start: last used")
+        // Before the first frame: the class the camera needed last time. On the
+        // first launch nothing is remembered: ask for nothing (the screen stays
+        // as the device is held) until the runtime lists its cameras, which is
+        // before a camera opens (and before any consent dialog).
+        val lastClass = try { getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(PREF_SCREEN_CLASS, -1) } catch (_: Throwable) { -1 }
+        if (lastClass >= 0) requestClass(lastClass, "start: last used")
+        else Log.w(TAG, "screen orientation: none remembered; waiting for the runtime's cameras")
         pushRotation()
         (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, null)
         checkCameraPermission()

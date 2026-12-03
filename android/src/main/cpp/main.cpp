@@ -344,6 +344,7 @@ struct Run
 	int g_checked_class = -1;                  //!< the class the 3D check last logged
 	int g_class_seen = -1;                     //!< the class the screen was in last frame
 	bool g_wrong_3d = false;                   //!< 3D mode, but not woven for the screen as held
+	Wrong3dGate g_wrong_3d_gate;               //!< g_wrong_3d over time (screen_layout.h)
 	int64_t g_class_since_ns = 0;
 
 	struct Atlas
@@ -973,6 +974,18 @@ struct Run
 		const std::vector<ListedCamera> cams =
 		    g_has_camera ? list_cameras_for_layout(g_instance, g_system) : std::vector<ListedCamera>();
 		g_atlas_classes = needed_screen_classes(cams, natural_portrait, now_class);
+		// Before any camera is open (and before a consent dialog): the class the
+		// listed cameras all need, so a first launch does not start in the other
+		// one and turn once the stream opens. The open stream still decides
+		// (publish_required_class); cameras needing both classes leave it to it.
+		if (g_required_class.load() < 0) {
+			const int start = start_screen_class(needed_screen_classes(cams, natural_portrait, 0));
+			if (start >= 0) {
+				g_required_class = start;
+				LOGW("screen topology: the listed camera(s) need %s: asking for it before a camera opens",
+				     start == (int)ScreenClass::Portrait ? "portrait" : "landscape");
+			}
+		}
 		const uint32_t big = std::max(g_panel_w, g_panel_h), small = std::min(g_panel_w, g_panel_h);
 		const Extent ext = atlas_extent(mode_grids(), big, small, g_atlas_classes);
 		const uint32_t aw = ext.w, ah = ext.h;
@@ -1793,8 +1806,15 @@ struct Run
 			return;
 		}
 		if ((cmd == "front" || cmd == "rear") && !recording) {
+			const Facing f = cmd == "front" ? Facing::Front : Facing::Rear;
+			// As the flip button (can_flip): a facing the runtime does not list is
+			// not asked for, so the working camera is not closed for nothing.
+			if (!g_camera->lists_facing(f)) {
+				LOGW("debug: no %s camera is listed: ignored", cmd.c_str());
+				return;
+			}
 			g_conv.hold(false); // as the flip button: a held plane is in the other camera's units
-			g_camera->set_wanted(cmd == "front" ? Facing::Front : Facing::Rear);
+			g_camera->set_wanted(f);
 			return;
 		}
 		if ((cmd == "photo" || cmd == "video") && !recording) {
@@ -1976,7 +1996,9 @@ struct Run
 				const bool stereo_ok = runtime_stereo_matches_screen(
 				    m.views, located, located >= 2 ? views[1].pose.position.x - views[0].pose.position.x : 0.0f,
 				    located >= 2 ? views[1].pose.position.y - views[0].pose.position.y : 0.0f);
-				const bool wrong_3d = m.views >= 2 && !stereo_ok;
+				// Over time, not per frame: the runtime's eye pair can disagree with
+				// itself for a frame or two (screen_layout.h, Wrong3dGate).
+				const bool wrong_3d = wrong_3d_gate_update(g_wrong_3d_gate, m.views >= 2 && !stereo_ok, mono_ns());
 				if (wrong_3d != g_wrong_3d) {
 					g_wrong_3d = wrong_3d;
 					LOGW("3D %s in %s: %s", wrong_3d ? "NOT offered" : "offered again",
@@ -2267,8 +2289,13 @@ struct Run
 			if (f != facing_prop_seen) {
 				facing_prop_seen = f;
 				if (f == "front" || f == "rear") {
-					g_conv.hold(false);
-					g_camera->set_wanted(f == "front" ? Facing::Front : Facing::Rear);
+					const Facing want = f == "front" ? Facing::Front : Facing::Rear;
+					if (!g_camera->lists_facing(want)) {
+						LOGW("debug: debug.dxrcam.facing=%s, but no such camera is listed: ignored", f.c_str());
+					} else {
+						g_conv.hold(false);
+						g_camera->set_wanted(want);
+					}
 				}
 			}
 			// Debug: `setprop debug.dxrcam.focus manual:2.0|linked|lock` sets the
@@ -2443,7 +2470,12 @@ struct Run
 		// with no button), never a paused camera that cannot resume.
 		g_camera->init(g_has_camera ? g_instance : XR_NULL_HANDLE, g_system, g_camera_spec);
 		const int wf = g_want_front.exchange(-1); // the launch intent asks once
-		const Facing facing = wf == 1 ? Facing::Front : (wf == 0 ? Facing::Rear : g_camera->stats().facing);
+		Facing facing = wf == 1 ? Facing::Front : (wf == 0 ? Facing::Rear : g_camera->stats().facing);
+		if (wf >= 0 && !g_camera->lists_facing(facing)) {
+			// An earlier listing (same process) has no such camera: keep the one there is.
+			LOGW("launch intent: no %s camera is listed: ignored", facing == Facing::Front ? "front" : "rear");
+			facing = g_camera->stats().facing;
+		}
 		g_camera->start(facing);
 		init_capture();
 		init_review();
