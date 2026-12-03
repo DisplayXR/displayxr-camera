@@ -96,3 +96,9 @@ endif()
 # Not a test: the depth meter against the true near disparity (docs in the file).
 add_executable(meter_sweep meter_sweep.cpp)
 target_link_libraries(meter_sweep dxrcam_core)
+
+# Not a test: pictures of Review's common window, before / after (docs in the file).
+#   build-host-tests/edgecrop_render <output directory>
+add_executable(edgecrop_render edgecrop_render.cpp)
+target_link_libraries(edgecrop_render dxrcam_core)
+target_include_directories(edgecrop_render PRIVATE ${REPO_ROOT}/third_party/stb)

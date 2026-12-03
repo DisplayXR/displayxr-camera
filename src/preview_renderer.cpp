@@ -676,9 +676,11 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		p.rowS[0] = es.a[0];
 		p.rowS[1] = es.a[1];
 		p.rowS[2] = es.a[2];
+		p.rowS[3] = es.clip[0]; // the common window's frame (view_math.h); 0.5 = the whole tile
 		p.rowT[0] = es.a[3];
 		p.rowT[1] = es.a[4];
 		p.rowT[2] = es.a[5];
+		p.rowT[3] = es.clip[1];
 		p.rect[0] = src.uv_offset[0];
 		p.rect[1] = src.uv_offset[1];
 		p.rect[2] = src.uv_scale[0];

@@ -117,12 +117,40 @@ ScreenClass
 stereo_screen_class(int32_t frame_orientation_deg, bool natural_portrait);
 
 //! One displayed eye's sampling: half_uv = (a0*x + a1*y + a2, a3*x + a4*y + a5)
-//! for tile UV (x, y); outside [0,1]^2 = black (an uncovered edge).
+//! for tile UV (x, y); outside [0,1]^2 = black (an uncovered edge), and so is
+//! a tile point further than clip[] from the tile's centre (|x - 0.5| > clip[0]
+//! or |y - 0.5| > clip[1]; 0.5 = the whole tile). The clip is the SAME in both
+//! eyes: what it blacks out is black for both, on the glass.
 struct EyeSampling
 {
 	float a[6];
 	uint32_t source_half; //!< 0 = the left half of the SBS frame, 1 = the right half
+	float clip[2] = {0.5f, 0.5f};
 };
+
+/*!
+ * The common window (Review, docs/DESIGN.md "Review's common window").
+ *
+ * Showing convergence c moves the two views against each other by |c| of an
+ * eye's width (each by |c|/2, opposite ways), so at each side of the picture
+ * a strip |c| wide has picture in ONE eye only and black in the other: on a
+ * 3D display, a doubled black bar. The region where BOTH eyes have picture is
+ * 1 - |c| of the eye's width. With an edge
+ * crop w the picture is enlarged by 1 / (1 - w) about its centre inside the
+ * same on-screen rectangle (w cut from the width and from the height, so the
+ * shape is kept); at w = |c| both eyes fill exactly that rectangle with the
+ * common region and the frame's edges are on the glass for both.
+ *
+ * The enlargement is limited to kEdgeCropMax. Past it (|c| > w) the frame is
+ * narrowed instead, by the same amount in both eyes (EyeSampling::clip), so
+ * what is left over is a slightly narrower picture with black on the glass,
+ * never a strip seen by one eye.
+ */
+constexpr float kEdgeCropMax = 0.15f;
+
+//! The edge crop w for a shown convergence @p c: |c|, at most kEdgeCropMax.
+float
+edge_crop_for(float c);
 
 struct ViewParams
 {
@@ -135,6 +163,11 @@ struct ViewParams
 	//! uncovered edge black) instead of the viewfinder's fill + centre crop.
 	//! visible_u / visible_v are then >= 1.
 	bool fit = false;
+	//! The common window's edge crop w (edge_crop_for(); above). Negative =
+	//! off: the picture is drawn as it is and a convergence shift uncovers a
+	//! one-eye strip at each side (the viewfinder). Display only; ignored
+	//! after a quarter turn (no stereo, no shift).
+	float edge_crop = -1.0f;
 };
 
 struct ViewMapping
@@ -143,8 +176,9 @@ struct ViewMapping
 	bool stereo = true;   //!< false: the turned pair is stacked (90/270), both eyes show one lens
 	float upright_w = 0;  //!< upright eye size, pixels
 	float upright_h = 0;
-	float visible_u = 1;  //!< fraction of the upright eye width the canvas shows (fill + centre crop; > 1 with fit)
+	float visible_u = 1;  //!< fraction of the upright eye width the canvas shows (fill + centre crop; > 1 with fit), the edge crop included
 	float visible_v = 1;  //!< same, height
+	float edge_crop = 0;  //!< the edge crop applied (0 when off)
 };
 
 //! The whole mapping for both displayed eyes.

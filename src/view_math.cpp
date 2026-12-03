@@ -7,6 +7,9 @@
 
 #include "view_math.h"
 
+#include <algorithm>
+#include <cmath>
+
 namespace dxrcam {
 
 namespace {
@@ -88,6 +91,13 @@ stereo_screen_class(int32_t frame_orientation_deg, bool natural_portrait)
 	return screen_class_of(baseline_along_natural_x ? 0u : 1u, natural_portrait);
 }
 
+float
+edge_crop_for(float c)
+{
+	const float a = std::fabs(c);
+	return a < kEdgeCropMax ? a : kEdgeCropMax;
+}
+
 ViewMapping
 compute_view_mapping(const ViewParams &p)
 {
@@ -106,6 +116,21 @@ compute_view_mapping(const ViewParams &p)
 	} else {
 		m.visible_u = 1.0f;
 		m.visible_v = content_aspect / canvas;
+	}
+	// The common window (view_math.h): enlarge about the centre by 1 / (1 - w)
+	// inside the rectangle the picture has on the canvas, and never draw
+	// outside that rectangle (the enlarged picture would otherwise spill into
+	// the letterbox, in one eye). Past the limit of w the rectangle is
+	// narrowed to where both eyes have picture: |X| (1 - w) visible_u <= (1 - |c|) / 2.
+	float clip_x = 0.5f, clip_y = 0.5f;
+	if (m.stereo && p.edge_crop >= 0.0f) {
+		const float w = std::min(p.edge_crop, kEdgeCropMax);
+		const float both = std::max(0.0f, 1.0f - std::fabs(p.convergence));
+		clip_x = std::min(0.5f, 0.5f * std::min(1.0f, both / (1.0f - w)) / m.visible_u);
+		clip_y = std::min(0.5f, 0.5f / m.visible_v);
+		m.visible_u *= 1.0f - w;
+		m.visible_v *= 1.0f - w;
+		m.edge_crop = w;
 	}
 
 	for (uint32_t e = 0; e < 2; e++) {
@@ -158,6 +183,8 @@ compute_view_mapping(const ViewParams &p)
 		out.a[4] = t.cy;
 		out.a[5] = t.c0;
 		out.source_half = half;
+		out.clip[0] = clip_x;
+		out.clip[1] = clip_y;
 	}
 	return m;
 }
@@ -209,6 +236,9 @@ sample_source(const EyeSampling &e, float x, float y, float *s, float *t)
 {
 	const float hs = e.a[0] * x + e.a[1] * y + e.a[2];
 	const float ht = e.a[3] * x + e.a[4] * y + e.a[5];
+	if (std::fabs(x - 0.5f) > e.clip[0] || std::fabs(y - 0.5f) > e.clip[1]) {
+		return false;
+	}
 	if (hs < 0.0f || hs > 1.0f || ht < 0.0f || ht > 1.0f) {
 		return false;
 	}

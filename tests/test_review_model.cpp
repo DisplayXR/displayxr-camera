@@ -376,6 +376,36 @@ test_clip_timeline()
 	m.loaded(id, true, vm, "");
 	CHECK_NEAR(m.display_convergence(0.07f, true), 0.07, 1e-6);
 	CHECK_NEAR(m.display_convergence(0, false), 0.05, 1e-6); // no frame value: the static one
+	// The common window's crop. A clip: from the largest |convergence| of the
+	// whole track (0.06 here), whatever the frame on screen shows, so the
+	// picture's size does not follow the per-frame value; the user's offset
+	// moves it; no track: from the value shown; limited; 2D: none.
+	float lo = 0, hi = 0;
+	CHECK(tl.range(&lo, &hi) && lo == 0.04f && hi == 0.06f);
+	ClipTimeline none;
+	CHECK(!none.range(&lo, &hi));
+	none.set_static(0.03f);
+	CHECK(none.range(&lo, &hi) && lo == 0.03f && hi == 0.03f);
+	CHECK_NEAR(m.display_edge_crop(0.04f, &tl), 0.06, 1e-6);
+	CHECK_NEAR(m.display_edge_crop(0.05f, &tl), 0.06, 1e-6);
+	CHECK_NEAR(m.display_edge_crop(0.05f, nullptr), 0.05, 1e-6);
+	CHECK_NEAR(m.display_edge_crop(-0.02f, nullptr), 0.02, 1e-6);
+	CHECK_NEAR(m.display_edge_crop(0.28f, nullptr), kEdgeCropMax, 1e-6);
+	ClipTimeline empty;
+	CHECK_NEAR(m.display_edge_crop(0.05f, &empty), 0.05, 1e-6);
+	{
+		const float t = plane_to_slider(0.05f + 0.03f, 0.05f);
+		m.on_intents({in(IntentKind::SetReviewDepthPlane, t, Phase::Begin)}, list, 1);
+		CHECK_NEAR(m.display_edge_crop(0.07f, &tl), 0.09, 1e-5); // follows the slider while it moves
+		const float t2 = plane_to_slider(0.05f - 0.07f, 0.05f);
+		m.on_intents({in(IntentKind::SetReviewDepthPlane, t2, Phase::Change)}, list, 1);
+		CHECK_NEAR(m.display_edge_crop(-0.01f, &tl), 0.03, 1e-5); // |0.04 - 0.07| vs |0.06 - 0.07|: the larger
+		m.on_intents({in(IntentKind::SetReviewDepthPlane, t2, Phase::Cancel)}, list, 1);
+		CHECK_NEAR(m.display_edge_crop(0.04f, &tl), 0.06, 1e-6);
+		m.on_intents({in(IntentKind::Toggle2D, 1)}, list, 1);
+		CHECK(m.display_edge_crop(0.0f, &tl) == 0.0f);
+		m.on_intents({in(IntentKind::Toggle2D, 0)}, list, 1);
+	}
 	// Play / pause (button and picture tap), scrub (pauses; exact on release).
 	ReviewCommands k = m.on_intents({in(IntentKind::PlayPause)}, list, 1);
 	CHECK(k.play == 1);

@@ -335,6 +335,210 @@ main()
 		}
 	}
 
+	std::printf("the common window (Review): both eyes fill the picture's rectangle with the region both have\n");
+	{
+		// 4:3 stills and 16:9 clips on a 16:10 canvas (pillarbox / letterbox),
+		// a canvas of the picture's own shape, and a portrait window.
+		struct Shape
+		{
+			uint32_t w, h;
+			float canvas;
+		};
+		const Shape shapes[] = {{4096, 3072, 1.6f}, {1920, 1080, 1.6f}, {1600, 1000, 1.6f}, {1920, 1080, 0.625f}};
+		for (const Shape &sh : shapes) {
+			for (float c : {-0.05f, -0.02f, 0.0f, 0.03f, 0.10f, 0.15f}) {
+				for (uint32_t rot : {0u, 180u}) {
+					for (bool mirror : {false, true}) {
+						ViewParams p;
+						p.eye_w = sh.w;
+						p.eye_h = sh.h;
+						p.canvas_aspect = sh.canvas;
+						p.fit = true;
+						p.rotation_cw = rot;
+						p.mirror = mirror;
+						ViewParams plain = p; // the picture's rectangle, no shift, no crop
+						const ViewMapping m0 = compute_view_mapping(plain);
+						p.convergence = c;
+						p.edge_crop = edge_crop_for(c);
+						const ViewMapping m = compute_view_mapping(p);
+						const float w = std::fabs(c);
+						CHECK_NEAR(m.edge_crop, w);
+						// A uniform enlargement by 1 / (1 - w): the shape is kept.
+						CHECK_NEAR(m.visible_u, m0.visible_u * (1.0f - w));
+						CHECK_NEAR(m.visible_v, m0.visible_v * (1.0f - w));
+						// The picture's rectangle on the canvas is the one it had.
+						const float hx = 0.5f / m0.visible_u, hy = 0.5f / m0.visible_v;
+						CHECK_NEAR(m.eye[0].clip[0], hx);
+						CHECK_NEAR(m.eye[0].clip[1], hy);
+						CHECK_NEAR(m.eye[1].clip[0], hx);
+						CHECK_NEAR(m.eye[1].clip[1], hy);
+						// Every point: inside the rectangle BOTH eyes have
+						// picture, outside it NEITHER has (nothing is seen by
+						// one eye only).
+						int both = 0, none = 0;
+						for (int iy = 0; iy <= 40; iy++) {
+							for (int ix = 0; ix <= 80; ix++) {
+								const float x = ix / 80.0f, y = iy / 40.0f;
+								const float dx = std::fabs(x - 0.5f) - hx, dy = std::fabs(y - 0.5f) - hy;
+								if (std::fabs(dx) < 1e-3f || std::fabs(dy) < 1e-3f) {
+									continue; // on the frame itself
+								}
+								float s, t;
+								const bool l = sample_source(m.eye[0], x, y, &s, &t);
+								const bool r = sample_source(m.eye[1], x, y, &s, &t);
+								CHECK(l == r);
+								CHECK(l == (dx < 0 && dy < 0));
+								both += l && r;
+								none += !l && !r;
+							}
+						}
+						CHECK(both > 0);
+						// The frame's edges are the common region's: across the
+						// rectangle the two eyes together read content from
+						// 0 to 1, each 1 - w of it, w cut from the height too.
+						float sl0, sl1, sr0, sr1, t0, t1, tt;
+						const float e = 1e-4f;
+						CHECK(sample_source(m.eye[0], 0.5f - hx + e, 0.5f, &sl0, &tt));
+						CHECK(sample_source(m.eye[0], 0.5f + hx - e, 0.5f, &sl1, &tt));
+						CHECK(sample_source(m.eye[1], 0.5f - hx + e, 0.5f, &sr0, &tt));
+						CHECK(sample_source(m.eye[1], 0.5f + hx - e, 0.5f, &sr1, &tt));
+						// source s spans half the SBS frame per eye: back to 0..1 of the eye.
+						auto in_eye = [](float s) { return s < 0.5f ? 2.0f * s : 2.0f * s - 1.0f; };
+						const float l0 = in_eye(sl0), l1 = in_eye(sl1), r0 = in_eye(sr0), r1 = in_eye(sr1);
+						CHECK(std::fabs(std::fabs(l1 - l0) - (1.0f - w)) < 1e-3f);
+						CHECK(std::fabs(std::fabs(r1 - r0) - (1.0f - w)) < 1e-3f);
+						const float lo = std::fmin(std::fmin(l0, l1), std::fmin(r0, r1));
+						const float hi = std::fmax(std::fmax(l0, l1), std::fmax(r0, r1));
+						CHECK(lo < 1e-3f && hi > 1.0f - 1e-3f);
+						CHECK(sample_source(m.eye[0], 0.5f, 0.5f - hy + e, &tt, &t0));
+						CHECK(sample_source(m.eye[0], 0.5f, 0.5f + hy - e, &tt, &t1));
+						CHECK(std::fabs(std::fmin(t0, t1) - 0.5f * w) < 1e-3f);
+						CHECK(std::fabs(std::fmax(t0, t1) - (1.0f - 0.5f * w)) < 1e-3f);
+					}
+				}
+			}
+		}
+	}
+
+	std::printf("the common window: on-screen disparity is (d - c) enlarged, a point at d = c stays on the glass\n");
+	for (float c : {-0.04f, 0.06f}) {
+		ViewParams p = base();
+		p.canvas_aspect = 1.6f;
+		p.fit = true;
+		p.convergence = c;
+		p.edge_crop = edge_crop_for(c);
+		const ViewMapping m = compute_view_mapping(p);
+		for (float d : {c, 0.09f}) {
+			const float u0 = 0.55f, u1 = u0 - d;
+			float s0, s1, t0, t1;
+			source_of(0, 0, u0, 0.5f, &s0, &t0);
+			source_of(0, 1, u1, 0.5f, &s1, &t1);
+			const float on_screen = canvas_x_of(m.eye[0], s0) - canvas_x_of(m.eye[1], s1);
+			CHECK_NEAR(on_screen, (d - c) / m.visible_u);
+		}
+	}
+
+	std::printf("the common window: a tap aims at the point shown under it, and comes back (round trip)\n");
+	for (float c : {-0.05f, 0.03f, 0.12f, 0.25f}) {
+		for (uint32_t rot : {0u, 180u}) {
+			for (bool mirror : {false, true}) {
+				for (float x : {0.2f, 0.5f, 0.8f}) {
+					ViewParams p = base();
+					p.rotation_cw = rot;
+					p.mirror = mirror;
+					p.canvas_aspect = 1.6f;
+					p.fit = true;
+					p.convergence = c;
+					p.edge_crop = edge_crop_for(c);
+					const ViewMapping m = compute_view_mapping(p);
+					float u, v;
+					canvas_to_upright_left(p, x, 0.4f, &u, &v);
+					float s, t, es, et;
+					if (sample_source(m.eye[mirror ? 1 : 0], x, 0.4f, &s, &t)) {
+						source_of(rot, 0, u, v, &es, &et);
+						CHECK_NEAR(s, es);
+						CHECK_NEAR(t, et);
+					}
+					float cx, cy;
+					upright_left_to_canvas(p, u, v, &cx, &cy);
+					CHECK_NEAR(cx, x);
+					CHECK_NEAR(cy, 0.4);
+				}
+			}
+		}
+	}
+
+	std::printf("the common window: the enlargement is limited; past it the frame narrows, the same in both eyes\n");
+	{
+		CHECK_NEAR(edge_crop_for(0.03f), 0.03);
+		CHECK_NEAR(edge_crop_for(-0.03f), 0.03);
+		CHECK_NEAR(edge_crop_for(0.0f), 0.0);
+		CHECK_NEAR(edge_crop_for(0.30f), kEdgeCropMax);
+		CHECK_NEAR(edge_crop_for(-0.40f), kEdgeCropMax);
+		for (float c : {0.30f, -0.22f}) {
+			ViewParams p;
+			p.eye_w = 4096;
+			p.eye_h = 3072;
+			p.canvas_aspect = 1.6f;
+			p.fit = true;
+			const ViewMapping m0 = compute_view_mapping(p);
+			p.convergence = c;
+			p.edge_crop = 0.9f; // a caller's larger value is limited too
+			const ViewMapping m = compute_view_mapping(p);
+			CHECK_NEAR(m.edge_crop, kEdgeCropMax);
+			CHECK_NEAR(m.visible_u, m0.visible_u * (1.0f - kEdgeCropMax));
+			// Narrower than the picture's rectangle by (1 - |c|) / (1 - w).
+			const float hx = 0.5f / m0.visible_u * (1.0f - std::fabs(c)) / (1.0f - kEdgeCropMax);
+			CHECK_NEAR(m.eye[0].clip[0], hx);
+			CHECK_NEAR(m.eye[1].clip[0], hx);
+			CHECK_NEAR(m.eye[0].clip[1], 0.5f / m0.visible_v);
+			for (int ix = 0; ix <= 200; ix++) {
+				const float x = ix / 200.0f;
+				if (std::fabs(std::fabs(x - 0.5f) - hx) < 1e-3f) {
+					continue;
+				}
+				float s, t;
+				const bool l = sample_source(m.eye[0], x, 0.5f, &s, &t), r = sample_source(m.eye[1], x, 0.5f, &s, &t);
+				CHECK(l == r); // still nothing seen by one eye only
+				CHECK(l == (std::fabs(x - 0.5f) < hx));
+			}
+		}
+		// A value held above the shown |c| (a clip's largest) still fills the rectangle in both eyes.
+		ViewParams p = base();
+		p.canvas_aspect = 1.6f;
+		p.fit = true;
+		const ViewMapping m0 = compute_view_mapping(p);
+		p.convergence = 0.02f;
+		p.edge_crop = 0.08f;
+		const ViewMapping m = compute_view_mapping(p);
+		CHECK_NEAR(m.eye[0].clip[1], 0.5f / m0.visible_v);
+		CHECK_NEAR(m.eye[0].clip[0], 0.5);
+		float s, t;
+		for (float x : {0.001f, 0.5f, 0.999f}) {
+			CHECK(sample_source(m.eye[0], x, 0.5f, &s, &t) && sample_source(m.eye[1], x, 0.5f, &s, &t));
+		}
+	}
+
+	std::printf("the common window is off unless asked for (the viewfinder), and after a quarter turn\n");
+	{
+		ViewParams p = base();
+		p.canvas_aspect = 1.6f;
+		p.convergence = 0.05f;
+		ViewMapping m = compute_view_mapping(p);
+		CHECK_NEAR(m.edge_crop, 0.0);
+		CHECK_NEAR(m.eye[0].clip[0], 0.5);
+		CHECK_NEAR(m.eye[0].clip[1], 0.5);
+		CHECK_NEAR(m.visible_u, 1.6 / (1280.0 / 720.0));
+		p.rotation_cw = 90;
+		p.canvas_aspect = 720.0f / 1280.0f;
+		p.edge_crop = 0.05f;
+		m = compute_view_mapping(p);
+		CHECK(!m.stereo);
+		CHECK_NEAR(m.edge_crop, 0.0);
+		CHECK_NEAR(m.visible_u, 1.0);
+		CHECK_NEAR(m.eye[0].clip[0], 0.5);
+	}
+
 	std::printf("a quarter turn shows one lens in both eyes: no convergence shift\n");
 	{
 		ViewParams p = base();

@@ -21,6 +21,7 @@
 #pragma once
 
 #include "capture_list.h"
+#include "view_math.h"
 
 #include "camui/camui.h"
 #include "dxrmedia/video.h"
@@ -77,6 +78,10 @@ public:
 	 */
 	bool
 	at(int64_t t_us, float *c) const;
+	//! The smallest and largest convergence at() can return over the whole
+	//! clip (its valid samples, else the static value). False when it has none.
+	bool
+	range(float *lo, float *hi) const;
 	size_t
 	samples() const
 	{
@@ -301,6 +306,21 @@ public:
 	//! clip: @p frame_conv when @p frame_valid) plus the user's adjustment.
 	float
 	display_convergence(float frame_conv, bool frame_valid) const;
+	/*!
+	 * The common window's edge crop for the picture on screen (view_math.h
+	 * edge_crop_for; docs/DESIGN.md "Review's common window"), for
+	 * ViewParams::edge_crop. Display only: no file changes.
+	 *
+	 * A still: from the convergence shown (@p shown, display_convergence()),
+	 * so it follows the depth plane slider as it moves (one value per slider
+	 * position, nothing to settle after the finger lifts).
+	 * A clip (@p track given, with samples): from the LARGEST |convergence|
+	 * of the whole clip plus the user's adjustment, one value for the whole
+	 * clip, so the picture's size does not follow the per-frame convergence
+	 * while it plays. 2D: 0 (no shift, the whole picture).
+	 */
+	float
+	display_edge_crop(float shown, const ClipTimeline *track) const;
 	//! The user's adjustment of the open capture (0 = as shot).
 	float
 	plane_offset() const;

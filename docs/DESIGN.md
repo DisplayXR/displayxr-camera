@@ -155,6 +155,25 @@ focus, exposure compensation, convergence lock, grid, keep originals); instant
 refocus slider for stills. Preview falls back to 2D when the viewer is lost;
 capture keeps working.
 
+### Review's common window
+
+Review shows a capture's convergence c by moving the two views against each
+other by c of an eye's width, which leaves, at each side, a strip |c| wide
+that one eye only has picture for: a doubled black bar on a 3D display. Review
+therefore draws the common window (`src/view_math.h`, `ViewParams::edge_crop`):
+the picture is enlarged by 1 / (1 - |c|) about its centre inside the rectangle
+it already had (|c| cut from the width and from the height, shape kept), so
+both eyes fill that rectangle with the region both have and its edges are on
+the glass; nothing is drawn outside the rectangle. A still's crop follows the
+depth plane slider (one value per position, nothing to settle on release); a
+clip takes one value from the largest |c| of its track, so playback does not
+change the picture's size. The enlargement stops at 15 % (`kEdgeCropMax`); a
+larger |c| narrows the frame instead, equally in both eyes. This is display
+only, like the depth plane itself: files stay rectified and unconverged (rule
+3), and a player that reads the stored convergence can derive the same window
+from that one number. The viewfinder does not do this: it shows the frame as
+it will be saved.
+
 ## Hand-off
 
 - Player: `ACTION_VIEW` with the capture's content URI; Back returns here.
