@@ -2034,4 +2034,11 @@ CameraStream::run()
 	finished_ = true;
 }
 
+bool
+CameraStream::lists_facing(Facing facing) const
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	return ctl_.has_facing(facing);
+}
+
 } // namespace dxrcam

@@ -93,4 +93,35 @@ ui_tile_px_per_dp(uint32_t tile_w, uint32_t tile_h, uint32_t surface_w, uint32_t
 bool
 runtime_stereo_matches_screen(uint32_t mode_views, uint32_t located, float eye_dx, float eye_dy);
 
+/*!
+ * The wrong-3D decision over time. runtime_stereo_matches_screen() is one
+ * frame's view; the runtime's eye pair can disagree with itself for a frame or
+ * two (one source answering in another frame while the screen turns, or a
+ * fallback source), and following every frame flipped the viewfinder between
+ * 3D and flat several times a second. So the shown state changes only once
+ * the other answer has held for a while: kWrong3dEnterNs to go flat (a short
+ * glitch never shows), kWrong3dLeaveNs to come back (3D returns promptly).
+ */
+constexpr uint64_t kWrong3dEnterNs = 500000000ull; //!< 0.5 s of "wrong" before showing flat
+constexpr uint64_t kWrong3dLeaveNs = 250000000ull; //!< 0.25 s of "right" before showing 3D again
+
+struct Wrong3dGate
+{
+	bool shown = false;       //!< the state the viewfinder shows (true = flat, "not available")
+	bool pending = false;    //!< the other state has been seen since @ref since_ns
+	uint64_t since_ns = 0;
+};
+
+//! One frame's answer @p wrong_now at @p now_ns; returns the state to show.
+bool
+wrong_3d_gate_update(Wrong3dGate &g, bool wrong_now, uint64_t now_ns);
+
+/*!
+ * The screen class to start in before a camera is open, from the cameras the
+ * runtime lists: the one class they all need, or -1 when they need both (or
+ * none is listed) and the open camera will decide.
+ */
+int
+start_screen_class(uint32_t needed_classes);
+
 } // namespace dxrcam

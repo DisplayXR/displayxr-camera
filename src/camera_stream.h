@@ -177,6 +177,10 @@ public:
 	flip();
 	void
 	set_wanted(Facing facing);
+	//! The runtime lists a camera of @p facing (true until the first listing).
+	//! Requests from outside the flip button check it (camera_controller.h has_facing).
+	bool
+	lists_facing(Facing facing) const;
 
 	//! The camera card's button was tapped: what the host must do now.
 	CardAction

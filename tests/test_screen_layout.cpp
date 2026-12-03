@@ -109,5 +109,40 @@ main()
 		CHECK(!runtime_stereo_matches_screen(1, 1, 0.0f, 0.0f));
 		CHECK(runtime_stereo_matches_screen(2, 1, 0.0f, 0.0f));
 	}
+
+	std::printf("the wrong-3D decision over time\n");
+	{
+		const uint64_t ms = 1000000ull;
+		Wrong3dGate g;
+		// The phone's flicker (logged): wrong for ~30 ms, right again, wrong
+		// for ~120 ms... never long enough to show flat.
+		CHECK(!wrong_3d_gate_update(g, true, 0));
+		CHECK(!wrong_3d_gate_update(g, true, 30 * ms));
+		CHECK(!wrong_3d_gate_update(g, false, 33 * ms));
+		CHECK(!wrong_3d_gate_update(g, true, 680 * ms));
+		CHECK(!wrong_3d_gate_update(g, true, 800 * ms));
+		CHECK(!wrong_3d_gate_update(g, false, 810 * ms));
+		// Really wrong (eyes stacked for good): flat after 0.5 s, not before.
+		CHECK(!wrong_3d_gate_update(g, true, 1000 * ms));
+		CHECK(!wrong_3d_gate_update(g, true, 1499 * ms));
+		CHECK(wrong_3d_gate_update(g, true, 1500 * ms));
+		// Back to 3D after 0.25 s of right answers; a single right frame does not.
+		CHECK(wrong_3d_gate_update(g, false, 2000 * ms));
+		CHECK(wrong_3d_gate_update(g, true, 2100 * ms));
+		CHECK(wrong_3d_gate_update(g, false, 2200 * ms));
+		CHECK(wrong_3d_gate_update(g, false, 2449 * ms));
+		CHECK(!wrong_3d_gate_update(g, false, 2450 * ms));
+	}
+
+	std::printf("the class to start in before a camera is open\n");
+	{
+		const std::vector<ListedCamera> phone = {{Facing::Front, 720, 1280, -1}};
+		CHECK(start_screen_class(needed_screen_classes(phone, true, 0)) == (int)ScreenClass::Portrait);
+		const std::vector<ListedCamera> tablet = {{Facing::Rear, 1920, 1440, 90}, {Facing::Front, 1280, 960, 270}};
+		CHECK(start_screen_class(needed_screen_classes(tablet, true, 0)) == (int)ScreenClass::Landscape);
+		// Cameras that need both classes, or none listed: the open camera decides.
+		CHECK(start_screen_class(kClassLandscape | kClassPortrait) == -1);
+		CHECK(start_screen_class(needed_screen_classes({}, true, 0)) == -1);
+	}
 	return CHECK_DONE();
 }
