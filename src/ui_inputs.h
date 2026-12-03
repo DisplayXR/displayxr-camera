@@ -72,6 +72,9 @@ struct UiReticle
 	bool visible = false;
 	float x = 0.5f, y = 0.5f; //!< canvas, 0..1
 	float distance_m = 0;     //!< <= 0: none
+	//! The distance as the meter writes it (depth_math.h meter_distance_label,
+	//! so the reticle and the SCREEN label agree); empty = use distance_m.
+	std::string distance_text;
 	bool locked = false;
 	uint32_t serial = 0;
 };
@@ -82,6 +85,12 @@ struct UiMeter
 	float comfort_far = 0, comfort_near = 1;
 	float scene_far = 0, scene_near = 1;
 	float screen = 0.5f;
+	//! The scene ends' distances from the camera (depth_math.h
+	//! meter_distance_label); empty = no label (no calibration).
+	std::string near_label, far_label;
+	//! The screen plane's distance beside SCREEN (depth_math.h
+	//! meter_screen_label, from the APPLIED convergence); empty = hidden.
+	std::string screen_label;
 };
 
 struct UiWarningState
@@ -150,6 +159,32 @@ struct UiSources
 
 UiInputs
 build_ui_inputs(const UiSources &s);
+
+//! The SCREEN distance changes its text at most this often (s).
+constexpr double kScreenLabelMinIntervalS = 0.25;
+
+/*!
+ * Keeps a label steady: a new text replaces the shown one at most every
+ * @p min_interval_s; appearing (shown empty) and hiding (next empty) take
+ * effect at once. The host holds one per label across frames.
+ */
+class LabelThrottle
+{
+public:
+	explicit LabelThrottle(double min_interval_s = kScreenLabelMinIntervalS) : m_min(min_interval_s) {}
+	const std::string &
+	update(const std::string &next, double now_s);
+	const std::string &
+	shown() const
+	{
+		return m_shown;
+	}
+
+private:
+	double m_min;
+	std::string m_shown;
+	double m_t = -1e18;
+};
 
 //! Where the comfortable box ends on the bar (its near edge).
 constexpr float kMeterBoxEnd = 0.75f;

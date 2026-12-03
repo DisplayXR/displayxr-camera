@@ -894,18 +894,55 @@ void Ui::Impl::meter(Painter &p, const State &st)
 	wrn.color = tok::warn;
 	float label_w = text.measure(str::kScreen, acc);
 	p.text(lx, screen_top, str::kScreen, acc, true);
+	if (!m.screen_label.empty()) {
+		// The plane's distance on SCREEN's own row (same style): no new row,
+		// so it can never land on a FAR / NEAR / distance / warning label.
+		float sx = lx + label_w + text.measure(" ", acc);
+		p.text(sx, screen_top, m.screen_label, acc, true);
+		label_w = sx - lx + text.measure(m.screen_label, acc);
+	}
+	// Rows already taken in the label column, so a distance never covers a word.
+	float rows[6];
+	int nrows = 0;
+	rows[nrows++] = screen_top;
+	auto row_free = [&](float y) {
+		for (int i = 0; i < nrows; i++) {
+			if (std::abs(rows[i] - y) < l11 + 2) return false;
+		}
+		return true;
+	};
 	if (near) {
 		float c = (Y(m.comfort_near) + Y(m.scene_near)) * 0.5f;
-		p.text(lx, std::max(screen_top + l11 + 2, c - 10), str::kTooNear, wrn, true);
+		float y = std::max(screen_top + l11 + 2, c - 10);
+		p.text(lx, y, str::kTooNear, wrn, true);
+		rows[nrows++] = y;
 		label_w = std::max(label_w, text.measure(str::kTooNear, wrn));
-	} else if (screen_top + l11 + 2 < mt + mh - l11) {
-		p.text(lx, mt + mh - l11, str::kNear, ts::meter, true);
 	}
 	if (deep) {
 		float c = (Y(m.scene_far) + Y(m.comfort_far)) * 0.5f;
-		p.text(lx, std::min(screen_top - l11 - 2, c - 10), str::kTooDeep, wrn, true);
+		float y = std::min(screen_top - l11 - 2, c - 10);
+		p.text(lx, y, str::kTooDeep, wrn, true);
+		rows[nrows++] = y;
 		label_w = std::max(label_w, text.measure(str::kTooDeep, wrn));
-	} else if (screen_top > mt + l11 + 2) {
+	}
+	// Distances at the scene's ends (camera to content), centred on each end.
+	// They take the place of FAR / NEAR when they would land on them.
+	bool near_end_taken = false, far_end_taken = false;
+	auto distance = [&](const std::string &s, float f, bool *end_taken, float end_y) {
+		if (s.empty()) return;
+		float y = std::min(mt + mh - l11, std::max(mt, Y(f) - l11 * 0.5f));
+		if (!row_free(y)) return;
+		p.text(lx, y, s, ts::meter, true);
+		rows[nrows++] = y;
+		label_w = std::max(label_w, text.measure(s, ts::meter));
+		if (std::abs(y - end_y) < l11 + 2) *end_taken = true;
+	};
+	distance(m.near_label, m.scene_near, &near_end_taken, mt + mh - l11);
+	distance(m.far_label, m.scene_far, &far_end_taken, mt);
+	if (!near && !near_end_taken && row_free(mt + mh - l11)) {
+		p.text(lx, mt + mh - l11, str::kNear, ts::meter, true);
+	}
+	if (!deep && !far_end_taken && row_free(mt)) {
 		p.text(lx, mt, str::kFar, ts::meter, true);
 	}
 	p.owner = po;
@@ -960,7 +997,9 @@ void Ui::Impl::reticle(Painter &p, const State &st, double t, Rect pic)
 	reticle_rect = {x0, y0, size, size};
 	reticle_shown = true;
 	// Label chip, 12 below the box: 12/600, pad 4 9, r6, scrim .72.
-	std::string d = st.reticle.distance_m > 0 ? format_distance(st.reticle.distance_m) : std::string();
+	std::string d = !st.reticle.distance_text.empty() ? st.reticle.distance_text
+	                : st.reticle.distance_m > 0      ? format_distance(st.reticle.distance_m)
+	                                                 : std::string();
 	std::string label;
 	bool lock = !warn && st.reticle.locked;
 	if (warn)

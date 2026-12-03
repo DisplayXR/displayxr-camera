@@ -23,6 +23,12 @@ State main_state()
 	s.meter.scene_far = 130 / 420.f;
 	s.meter.scene_near = 300 / 420.f;
 	s.meter.screen = 233.5f / 420.f;
+	s.meter.near_label = "45 cm"; // distances at the scene's ends (depth_math.h)
+	s.meter.far_label = "> 5 m";
+	// The screen plane's distance (applied convergence) and the reticle say
+	// the same thing in the same words (depth_math.h meter_distance_label).
+	s.meter.screen_label = "1.5 m";
+	s.reticle.distance_text = "1.5 m";
 	return s;
 }
 
@@ -40,6 +46,9 @@ std::vector<Scene> scenes()
 		s.reticle.x = 320 / kPicW;  // DepthHint: box left 250 top 300
 		s.reticle.y = 370 / kPicH;
 		s.reticle.distance_m = 0.3f;
+		s.reticle.distance_text = "30 cm";
+		s.meter.screen_label = "30 cm";
+		s.meter.near_label = "12 cm";
 		s.warning.kind = Warning::TooNear;
 		s.warning.suggest_m = 0.6f;
 		s.meter.scene_far = 120 / 420.f;  // scene 120..412, tick centre 301.5
@@ -147,10 +156,39 @@ std::vector<Scene> scenes()
 		s.hint_visible = false;
 		s.warning.kind = Warning::TooDeep;
 		s.reticle.distance_m = 6.0f;
+		s.reticle.distance_text = "4 m";
+		s.meter.screen_label = "4 m";
 		s.meter.scene_far = 20 / 420.f;
 		s.meter.scene_near = 280 / 420.f;
 		s.meter.screen = 200 / 420.f;
 		v.push_back({"TooDeep", "", "Main", s});
+	}
+	{
+		// The SCREEN tick at the bar's top, the far end with it: the plane at
+		// infinity, FAR and the far distance give way to SCREEN's row.
+		State s = main_state();
+		s.hint_visible = false;
+		s.meter.screen = 0.0f;
+		s.meter.scene_far = 0.0f;
+		s.meter.scene_near = 210 / 420.f;
+		s.meter.far_label = "\xE2\x88\x9E";
+		s.meter.near_label = "1 m";
+		s.meter.screen_label = "\xE2\x88\x9E";
+		s.reticle.distance_text = "\xE2\x88\x9E";
+		v.push_back({"MeterScreenTop", "", "Main", s});
+	}
+	{
+		// The SCREEN tick at the bar's bottom, the near end with it.
+		State s = main_state();
+		s.hint_visible = false;
+		s.meter.screen = 1.0f;
+		s.meter.scene_near = 1.0f;
+		s.meter.scene_far = 130 / 420.f;
+		s.meter.near_label = "12 cm";
+		s.meter.far_label = "> 5 m";
+		s.meter.screen_label = "12 cm";
+		s.reticle.distance_text = "12 cm";
+		v.push_back({"MeterScreenBottom", "", "Main", s});
 	}
 	{
 		State s;

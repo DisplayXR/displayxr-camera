@@ -372,10 +372,19 @@ Convergence::probe(const float *left, const float *right, uint64_t now_ns)
 	float target = 0.0f;
 	float screen_file = 0.0f;
 
+	// The rule's far end cannot be behind infinity (kFarBehindInfinityTol): a
+	// plain surface's false matches there would also pull the screen plane.
+	// Runtime sign is x_right - x_left, so behind infinity is ABOVE 0 here.
+	// (The status keeps the rule's own reading, for the HUD.)
+	struct u_stereo_disparity_estimate ec = e;
+	if (ok && e.valid) {
+		ec.far_d = runtime_from_file(far_end_clamped(file_from_runtime(e.far_d)));
+		ec.near_d = std::min(ec.near_d, ec.far_d);
+	}
 	if (st_.mode == ConvMode::Auto) {
 		if (ok && e.valid) {
 			screen_file = file_from_runtime(e.screen);
-			target = convergence_from_shift(u_stereo_auto_target_shift(&e, &cfg_));
+			target = convergence_from_shift(u_stereo_auto_target_shift(&ec, &cfg_));
 			have_target = true;
 		}
 	} else {
@@ -385,7 +394,7 @@ Convergence::probe(const float *left, const float *right, uint64_t now_ns)
 			st_.mode = ConvMode::Tap;
 			// The tap block is the screen plane; the comfort bounds still see the
 			// whole scene's near and far ends (when the scene estimate has them).
-			struct u_stereo_disparity_estimate t = e;
+			struct u_stereo_disparity_estimate t = ec;
 			const float d_rt = runtime_from_file(d_tap);
 			if (!(ok && e.valid)) {
 				t.near_d = t.far_d = d_rt;
@@ -484,13 +493,22 @@ Convergence::update_meter(const NearEstimate &wide, uint64_t now_ns)
 	std::copy(wide.near_mask, wide.near_mask + 6, smp.near_mask);
 	std::copy(wide.unmatched_mask, wide.unmatched_mask + 6, smp.unmatched_mask);
 	near_env_.update(smp, now_ns);
+	// The far end: the rule's, unless the wide search's own far-end test
+	// (kFarTexMin, inside its search) finds the farthest content nearer (the
+	// rule keeps a plain surface's false far matches), never behind infinity.
 	if (st_.measured) {
 		st_.meter_far_d = st_.far_d;
-	} else if (wide.valid) {
+		if (wide.valid && wide.far_valid) {
+			st_.meter_far_d = std::max(st_.meter_far_d, wide.far_d);
+		}
+	} else if (wide.valid && wide.far_valid) {
 		st_.meter_far_d = wide.far_d;
 	}
+	st_.meter_far_d = far_end_clamped(st_.meter_far_d);
 	st_.meter_valid = near_env_.have();
-	st_.meter_near_d = near_env_.value();
+	// Nothing is behind infinity, the near end included (a scene read wholly
+	// behind it would otherwise drag the far end back with it below).
+	st_.meter_near_d = far_end_clamped(near_env_.value());
 	st_.near_saturated = near_env_.saturated();
 	if (st_.meter_valid && st_.meter_far_d > st_.meter_near_d) {
 		st_.meter_far_d = st_.meter_near_d;

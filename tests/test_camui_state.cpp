@@ -21,6 +21,8 @@ main()
 	in.reticle.serial = 7;
 	in.meter.visible = true;
 	in.meter.screen = 0.55f;
+	in.meter.screen_label = "45 cm";
+	in.reticle.distance_text = "45 cm";
 	in.warning.kind = UiWarning::TooNear;
 	in.warning.suggest_m = 0.6f;
 	in.warning.offer_front_camera = true;
@@ -35,6 +37,7 @@ main()
 	CHECK_NEAR(s.reticle.x, 0.5, 1e-6); // 0.4 of the canvas = half of the picture
 	CHECK(s.reticle.serial == 7);
 	CHECK(s.meter.visible && s.meter.screen == 0.55f);
+	CHECK(s.meter.screen_label == "45 cm" && s.reticle.distance_text == "45 cm");
 	CHECK(s.warning.kind == camui::Warning::TooNear && s.warning.offer_front_camera);
 	CHECK(s.pro.grid && !s.pro.open);
 	CHECK(!s.thumbnail_available);

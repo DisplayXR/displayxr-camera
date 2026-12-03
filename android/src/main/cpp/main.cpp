@@ -2127,6 +2127,9 @@ struct Run
 						src.shown_h = pair.eye_h;
 					}
 					UiInputs ui = build_ui_inputs(src);
+					// The SCREEN distance: a new text at most every kScreenLabelMinIntervalS.
+					static LabelThrottle screen_label;
+					ui.meter.screen_label = screen_label.update(ui.meter.screen_label, (double)mono_ns() / 1e9);
 					update_capture_ui();
 					run_ui(ui, tl, wr);
 					std::lock_guard<std::mutex> lk(g_ui_mutex);

@@ -61,8 +61,35 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
   screen tick in true proportion); the bottom quarter is the near warn zone,
   f .. 3 f; nearer than 3 f, or nearer than the meter can measure, the segment
   is pegged at the bottom. The near end follows a hand within two probes
-  (100-200 ms) and lets go slowly (time constant 0.6 s); see
-  `src/near_probe.h`.
+  (100-200 ms), holds its nearest reading for 1 s (`kPeakHoldS`) and then
+  lets go slowly (time constant 0.6 s); see `src/near_probe.h`. The far end
+  never reads behind infinity: blocks below the convergence rule's texture
+  floor or matched at the search's far end are not taken for it, and it is
+  clamped at 0 minus `kFarBehindInfinityTol` (0.005 eye widths, calibration
+  residue); the convergence target uses the same clamped far end.
+- Distance labels beside the scene's two ends (11/600, the meter style): how
+  far that content is from the camera, Z = fx B / disparity from the
+  rectified calibration (`meter_distance_label`, `src/depth_math.h`). The bar
+  stays in on-screen depth; only the labels are camera distance. Precision
+  follows half a pixel of disparity error: under 1 m in cm to 1 cm ("6 cm"),
+  1-3 m to 0.5 m ("1.5 m"), then to 1 m up to the distance where half a pixel
+  exceeds 25 % of the value (0.25 fx B / 0.5 px: 5.25 m on a 15 mm phone pair,
+  about 16 m on a 45 mm pair), beyond it "> N m" (N that distance rounded
+  down); disparity within half a pixel of zero reads "∞"; a near end beyond
+  the meter's search reads "< 6 cm". No calibration: no labels. A label
+  takes the place of FAR / NEAR when it lands on it and is dropped when it
+  would cover SCREEN or a warning label.
+- The screen plane's distance beside SCREEN, on its row, in the accent and
+  the same 11/600 ("SCREEN 45 cm", "SCREEN ∞"): Z = fx B / (c W) for the
+  APPLIED convergence c (the smoothed shift the preview draws with, not the
+  probe's target), through the same formatter (`meter_screen_label`); c
+  within half a pixel of zero, or behind it, reads "∞". Hidden without a
+  calibration or a convergence. It never takes a row of its own, so it cannot
+  land on FAR / NEAR, a distance or a warning label wherever the tick is; a
+  scene-end distance on SCREEN's row gives way to it as before. The text
+  changes at most every 0.25 s (`LabelThrottle`, `kScreenLabelMinIntervalS`).
+  A tapped reticle words its distance with the same formatter (and so does
+  Manual focus's, through `meter_distance_label_m`), so the two agree.
 - Reticle: four corner brackets (2.5 px, accent), 140 square, with a label
   below: distance and "focus and depth" (rear) or distance and "depth" (fixed
   focus). Appears on tap, relaxes to a smaller idle state after 2 s.

@@ -45,6 +45,7 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 		s.reticle.x = x;
 		s.reticle.y = y;
 		s.reticle.distance_m = in.reticle.distance_m;
+		s.reticle.distance_text = in.reticle.distance_text;
 		s.reticle.locked = in.reticle.locked;
 		s.reticle.serial = in.reticle.serial;
 	}
@@ -54,6 +55,9 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.meter.scene_far = in.meter.scene_far;
 	s.meter.scene_near = in.meter.scene_near;
 	s.meter.screen = in.meter.screen;
+	s.meter.near_label = in.meter.near_label;
+	s.meter.far_label = in.meter.far_label;
+	s.meter.screen_label = in.meter.screen_label;
 	switch (in.warning.kind) {
 	case UiWarning::None: s.warning.kind = camui::Warning::None; break;
 	case UiWarning::TooNear: s.warning.kind = camui::Warning::TooNear; break;

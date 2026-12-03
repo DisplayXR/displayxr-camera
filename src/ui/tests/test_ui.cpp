@@ -502,6 +502,105 @@ static void test_formatting()
 	EXPECT(std::isinf(slider_to_focus(1.0f)));
 }
 
+// The meter's labels (SCREEN + its distance, FAR / NEAR, the scene ends'
+// distances, TOO NEAR / TOO DEEP) never sit on each other, with the SCREEN
+// tick anywhere on the bar, its ends included, on every surface.
+static void test_meter_screen_label()
+{
+	auto meter_texts = [](Ui &ui) {
+		std::vector<Ui::TextItem> v;
+		for (auto &t : ui.layout_texts())
+			if (t.owner == -1 && t.rect.x < 0.3f * ui.picture_rect().w) v.push_back(t);
+		return v;
+	};
+	auto find = [](const std::vector<Ui::TextItem> &v, const std::string &s, Rect *r) {
+		for (auto &t : v)
+			if (t.text == s) {
+				if (r) *r = t.rect;
+				return true;
+			}
+		return false;
+	};
+	// The distance sits on SCREEN's row, right of it, in the same line box.
+	{
+		Driver d(scene("Main"));
+		auto v = meter_texts(d.ui);
+		Rect sc{}, dist{};
+		EXPECT(find(v, "SCREEN", &sc) && find(v, "1.5 m", &dist));
+		NEAR(dist.y, sc.y, 0.01);
+		NEAR(dist.h, sc.h, 0.01);
+		EXPECT(dist.x > sc.x + sc.w);
+		EXPECT(find(v, "45 cm", nullptr) && find(v, "> 5 m", nullptr));
+		// No label: SCREEN alone, nothing beside it.
+		d.st.meter.screen_label.clear();
+		d.ui.update(d.st, d.t += 0.1);
+		EXPECT(!find(meter_texts(d.ui), "1.5 m", nullptr));
+	}
+	// The extremes: SCREEN at the top (plane at infinity) and the bottom.
+	{
+		Driver top(scene("MeterScreenTop"));
+		auto v = meter_texts(top.ui);
+		Rect sc{}, inf{};
+		EXPECT(find(v, "SCREEN", &sc));
+		int infs = 0;
+		for (auto &t : v)
+			if (t.text == "\xE2\x88\x9E") {
+				infs++;
+				inf = t.rect;
+			}
+		EXPECT(infs == 1);  // the far end's "∞" gives way to SCREEN's
+		NEAR(inf.y, sc.y, 0.01);
+		EXPECT(!find(v, "FAR", nullptr));
+		EXPECT(find(v, "1 m", nullptr) && find(v, "NEAR", nullptr));
+		Driver bot(scene("MeterScreenBottom"));
+		v = meter_texts(bot.ui);
+		EXPECT(find(v, "SCREEN", &sc) && find(v, "12 cm", &inf));
+		NEAR(inf.y, sc.y, 0.01);
+		int n12 = 0;
+		for (auto &t : v) n12 += t.text == "12 cm";
+		EXPECT(n12 == 1);  // the near end's label gives way
+		EXPECT(!find(v, "NEAR", nullptr));
+		EXPECT(find(v, "> 5 m", nullptr) && find(v, "FAR", nullptr));
+	}
+	// Sweep the tick and both ends over the bar, with and without warnings
+	// (one Ui per surface: the glyphs are rasterised once).
+	bool clear = true;
+	for (const Surface &sf : surfaces()) {
+		Driver d(scene("Main"), sf.w, sf.h, sf.d);
+		for (Warning w : {Warning::None, Warning::TooNear, Warning::TooDeep})
+			for (float screen : {0.0f, 0.02f, 0.5f, 0.98f, 1.0f})
+				for (float far : {0.0f, screen * 0.5f})
+					for (float near : {1.0f, std::min(1.0f, screen + 0.03f)}) {
+						State s = scene("Main");
+						s.hint_visible = false;
+						s.reticle.visible = false;
+						s.warning.kind = w;
+						s.meter.screen = screen;
+						s.meter.scene_far = far;
+						s.meter.scene_near = std::max(near, far);
+						s.meter.screen_label = "> 15 m";
+						s.meter.near_label = "< 6 cm";
+						s.meter.far_label = "12 m";
+						d.st = s;
+						d.ui.settle();
+						d.ui.update(d.st, d.t += 1.0);
+						auto v = meter_texts(d.ui);
+						if (!find(v, "> 15 m", nullptr)) {
+							std::printf("  meter @ %dx%d screen %.2f: no SCREEN distance\n", sf.w, sf.h, screen);
+							clear = false;
+						}
+						for (size_t i = 0; i < v.size(); i++)
+							for (size_t j = i + 1; j < v.size(); j++)
+								if (rects_overlap(v[i].rect, v[j].rect, 0.5f)) {
+									std::printf("  meter @ %dx%d screen %.2f far %.2f near %.2f: \"%s\" on \"%s\"\n", sf.w,
+									            sf.h, screen, far, near, v[i].text.c_str(), v[j].text.c_str());
+									clear = false;
+								}
+					}
+	}
+	EXPECT(clear);
+}
+
 // ── Input robustness (review items 10-13) ──────────────────────────────────
 
 static void test_input_robustness()
@@ -752,7 +851,7 @@ static void test_warning_placement()
 		EXPECT(found);
 		bool clear = true;
 		for (auto &t : texts)
-			if ((t.text == "SCREEN" || t.text == "TOO NEAR" || t.text == "Rear camera" || t.text.find("0.3 m") == 0) &&
+			if ((t.text == "SCREEN" || t.text == "TOO NEAR" || t.text == "Rear camera" || t.text.find("30 cm") == 0) &&
 			    rects_overlap(t.rect, card, 0.5f)) {
 				std::printf("  DepthHint @ %dx%d d%.3g: card over \"%s\"\n", sf.w, sf.h, sf.d, t.text.c_str());
 				clear = false;
@@ -1121,6 +1220,7 @@ int main()
 	test_ellipsis_and_fonts();
 	test_camera_card_overrides();
 	test_notice();
+	test_meter_screen_label();
 	std::printf("%d passed, %d failed\n", g_pass, g_fail);
 	return g_fail ? 1 : 0;
 }

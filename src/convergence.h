@@ -52,6 +52,21 @@ constexpr float kConvMax = 0.30f;
 //! default): content nearer than this is invisible to the screen-plane rule
 //! (the meter's own search reaches kNearSearchMax).
 constexpr float kRuleSearchFrac = 0.2f;
+/*!
+ * How far behind infinity (file sign: below 0) the scene's far end may read,
+ * in eye widths (about 3.6 px on a 720 px eye): calibration residue, no more.
+ * A parallel rig cannot see content behind infinity, so a farther reading is
+ * a false match. Applied to the meter's far end and to the far end the
+ * convergence rule's target shift is computed from.
+ */
+constexpr float kFarBehindInfinityTol = 0.005f;
+
+//! The far end (file sign) with the clamp above applied.
+inline float
+far_end_clamped(float far_d)
+{
+	return far_d < -kFarBehindInfinityTol ? -kFarBehindInfinityTol : far_d;
+}
 
 //! Reduce one eye of an 8-bit luma plane to the U_STEREO_AUTO grid by area
 //! averaging (the same partition as u_stereo_auto_grid_from_luma).
