@@ -50,6 +50,7 @@ struct DepthMeterState {
 	float comfort_far = 0.214f, comfort_near = 0.810f;  // the outlined comfortable box
 	float scene_far = 0.310f, scene_near = 0.714f;      // the scene's near-to-far range
 	float screen = 0.556f;                              // screen plane
+	std::string near_label, far_label;                  // distances at the scene's ends ("" = none)
 };
 
 struct WarningState {

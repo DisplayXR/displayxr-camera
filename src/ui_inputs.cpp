@@ -137,6 +137,10 @@ build_ui_inputs(const UiSources &s)
 		// Beyond the search the true value is unknown but at least this near: pegged.
 		u.meter.scene_near = cv.near_saturated ? 1.0f : meter_fraction(cv.meter_near_d - c, front, behind);
 		u.meter.screen = meter_fraction(0.0f, front, behind);
+		// Distances from the camera at the scene's ends (the bar itself stays in
+		// on-screen depth): the unconverged disparity through the calibration.
+		u.meter.near_label = meter_distance_label(cv.meter_near_d, cs.calib, cv.near_saturated);
+		u.meter.far_label = meter_distance_label(cv.meter_far_d, cs.calib);
 
 		const float in_front = cv.meter_near_d - c;
 		const float span = cv.meter_near_d - cv.meter_far_d;

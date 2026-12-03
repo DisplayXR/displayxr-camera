@@ -87,6 +87,7 @@ struct Block
 	float d;
 	bool sat;
 	int bx, by;
+	bool far_ok = true; //!< counts for the far end (kFarTexMin, not at the search's far end)
 };
 
 /*!
@@ -179,7 +180,8 @@ near_probe_estimate(const float *left, const float *right)
 			}
 			const double cnt = (double)(x1 - x0) * kRows;
 			mean /= cnt;
-			if (!(sq / cnt - mean * mean >= kTexMin * kTexMin)) {
+			const double var = sq / cnt - mean * mean;
+			if (!(var >= kTexMin * kTexMin)) {
 				continue;
 			}
 			// Coarse: whole shifts on the half-width grid.
@@ -252,7 +254,10 @@ near_probe_estimate(const float *left, const float *right)
 			}
 			// The best match at the search's end: the block is at least this near.
 			const bool sat = best == kCoarseMax || fb >= kFineMax;
-			blocks[n++] = {(float)(sref / kGx), sat, bx, by};
+			// The far end only takes textured blocks matched inside the search
+			// (a match pinned at its far end is a flat patch's guess).
+			const bool far_ok = var >= kFarTexMin * kFarTexMin && best > kCoarseMin && fb > kFineMin;
+			blocks[n++] = {(float)(sref / kGx), sat, bx, by, far_ok};
 		}
 	}
 	out.blocks = (uint32_t)n;
@@ -301,11 +306,21 @@ near_probe_estimate(const float *left, const float *right)
 	if (out.near_blocks == 0) {
 		return out; // scattered: no group anywhere
 	}
-	// Farthest: p5 of the disparities (the list is nearest first).
-	const float pos = 0.95f * (float)(n - 1);
-	const int i0 = (int)pos;
-	const float t = pos - (float)i0;
-	out.far_d = i0 + 1 < n ? blocks[i0].d * (1 - t) + blocks[i0 + 1].d * t : blocks[n - 1].d;
+	// Farthest: p5 of the far-end blocks' disparities (the list is nearest first).
+	float far_list[kBx * kBy];
+	int nf = 0;
+	for (int i = 0; i < n; i++) {
+		if (blocks[i].far_ok) {
+			far_list[nf++] = blocks[i].d;
+		}
+	}
+	if (nf >= (int)kNearMinBlocks) {
+		const float pos = 0.95f * (float)(nf - 1);
+		const int i0 = (int)pos;
+		const float t = pos - (float)i0;
+		out.far_d = i0 + 1 < nf ? far_list[i0] * (1 - t) + far_list[i0 + 1] * t : far_list[nf - 1];
+		out.far_valid = true;
+	}
 	out.valid = true;
 	return out;
 }
@@ -349,6 +364,7 @@ NearEnvelope::update(const NearSample &s, uint64_t now_ns)
 	last_valid_ns_ = now_ns;
 	if (!have_) {
 		have_ = true;
+		peak_ns_ = now_ns;
 		shown_ = s.near_d;
 		sat_shown_ = s.saturated;
 		beyond_ = false;
@@ -359,8 +375,10 @@ NearEnvelope::update(const NearSample &s, uint64_t now_ns)
 			shown_ = std::min(prev_, s.near_d);
 			sat_shown_ = prev_sat_ && s.saturated;
 			std::copy(s.near_mask, s.near_mask + 6, shown_mask_);
+			peak_ns_ = now_ns;
 		} else if (s.near_d == shown_) {
 			std::copy(s.near_mask, s.near_mask + 6, shown_mask_);
+			peak_ns_ = now_ns;
 		}
 		beyond_ = false;
 	} else {
@@ -374,6 +392,9 @@ NearEnvelope::update(const NearSample &s, uint64_t now_ns)
 		if (shown_ >= kHoldFrom && carried >= (int)kNearMinBlocks && lost * 2 >= carried) {
 			beyond_ = true;
 			sat_shown_ = true; // at least this near, most likely nearer: pegged
+			peak_ns_ = now_ns;
+		} else if ((double)(now_ns - peak_ns_) / 1e9 < kPeakHoldS) {
+			beyond_ = false; // the peak holds for a moment before it lets go
 		} else {
 			beyond_ = false;
 			const float k = 1.0f - (float)std::exp(-std::min(dt, 1.0) / kReleaseTau);

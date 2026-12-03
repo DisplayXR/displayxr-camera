@@ -16,6 +16,7 @@
 #include "ui_inputs.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <vector>
 
@@ -354,6 +355,156 @@ main()
 		CHECK_NEAR(step_back_distance_m(0.35f, 0.005f, 0.005f, kFront, kBehind, 0.25f, k, 0.2f), fb / 0.2, 1e-4);
 		// The far end lost (a hand filling the frame): still the rule's reach.
 		CHECK_NEAR(step_back_distance_m(0.35f, 0.3f, 0.005f, kFront, kBehind, 0.25f, k, 0.2f), fb / 0.2, 1e-4);
+	}
+	std::printf("near end: the peak holds kPeakHoldS, then releases with kReleaseTau\n");
+	{
+		NearEnvelope env;
+		NearSample far_s, near_s;
+		far_s.valid = near_s.valid = true;
+		far_s.near_d = 0.01f;
+		near_s.near_d = 0.33f; // a hand at ~5 cm on the phone
+		uint64_t t = 1000000000ull;
+		env.update(far_s, t);
+		env.update(near_s, t += kProbeNs);
+		env.update(near_s, t += kProbeNs); // two agreeing probes: attack
+		CHECK_NEAR(env.value(), 0.33, 1e-6);
+		const uint64_t peak = t;
+		// Hand gone: held for 1 s...
+		while (t + kProbeNs < peak + 1000000000ull) {
+			env.update(far_s, t += kProbeNs);
+			CHECK_NEAR(env.value(), 0.33, 1e-6);
+		}
+		// ... then the first-order release: one tau after the hold, 63 % of the way.
+		env.update(far_s, t = peak + 1000000000ull);
+		for (int i = 0; i < 6; i++) {
+			env.update(far_s, t += kProbeNs);
+		}
+		const float expect = 0.01f + 0.32f * std::exp(-0.6f / NearEnvelope::kReleaseTau);
+		std::printf("  0.6 s after the hold: %.3f (first-order: %.3f)\n", env.value(), expect);
+		CHECK_NEAR(env.value(), expect, 0.02);
+		CHECK(NearEnvelope::kPeakHoldS == 1.0f);
+	}
+
+	std::printf("far end: never behind infinity (plain surface false matches)\n");
+	{
+		CHECK_NEAR(far_end_clamped(-0.032f), -kFarBehindInfinityTol, 1e-7);
+		CHECK_NEAR(far_end_clamped(-0.002f), -0.002, 1e-7);
+		CHECK_NEAR(far_end_clamped(0.02f), 0.02, 1e-7);
+		// A plain ceiling: faint luma noise, different in each eye (sensor noise
+		// on a textureless surface). Whatever the blocks "match", the meter's far
+		// end does not read behind infinity, and no far end from the wide search
+		// is taken from the blocks below the rule's texture floor.
+		for (const float noise : {2.0f, 6.0f, 10.0f, 16.0f}) {
+			std::vector<float> gl(kNearGridX * kNearGridY), gr(kNearGridX * kNearGridY);
+			uint32_t seed = 12345;
+			auto rnd = [&]() {
+				seed = seed * 1664525u + 1013904223u;
+				return (float)((seed >> 8) & 0xFFFF) / 65535.0f;
+			};
+			// Shading that both eyes share (a slow ramp across a plain ceiling)
+			// plus sensor noise of a few luma that they do not.
+			for (uint32_t y = 0; y < kNearGridY; y++) {
+				for (uint32_t x = 0; x < kNearGridX; x++) {
+					const float shade = 110.0f + 30.0f * (float)x / kNearGridX + 4.0f * std::sin((float)x * 0.09f);
+					gl[y * kNearGridX + x] = shade + noise * (rnd() - 0.5f);
+					gr[y * kNearGridX + x] = shade + noise * (rnd() - 0.5f);
+				}
+			}
+			const NearEstimate e = near_probe_estimate(gl.data(), gr.data());
+			Rig r;
+			for (int i = 0; i < 5; i++) {
+				r.step(gl, gr);
+			}
+			const ConvStatus st = r.cv.status();
+			std::printf("  noise %.0f: wide valid %d far_valid %d far %.4f (%u blocks); rule far %.4f (measured %d); "
+			            "meter far %.4f (valid %d)\n",
+			            noise, (int)e.valid, (int)e.far_valid, e.far_d, e.blocks, st.far_d, (int)st.measured,
+			            st.meter_far_d, (int)st.meter_valid);
+			CHECK(!e.far_valid || e.far_d >= -kFarBehindInfinityTol);
+			CHECK(!st.meter_valid || st.meter_far_d >= -kFarBehindInfinityTol - 1e-6f);
+		}
+		// Content "behind infinity" at the wide search's far end (-0.031, what the
+		// plain ceiling read): the wide far end does not take blocks pinned at its
+		// search's end, and the meter and the rule's far end are clamped.
+		{
+			Scene bi;
+			bi.bg_d = -0.031f;
+			std::vector<float> bl, br;
+			grids(bi, bl, br);
+			const NearEstimate e = near_probe_estimate(bl.data(), br.data());
+			Rig r;
+			for (int i = 0; i < 5; i++) {
+				r.step(bl, br);
+			}
+			const ConvStatus st = r.cv.status();
+			std::printf("  behind infinity: wide far_valid %d far %.4f; rule far %.4f (measured %d); meter far %.4f\n",
+			            (int)e.far_valid, e.far_d, st.far_d, (int)st.measured, st.meter_far_d);
+			CHECK(!e.far_valid || e.far_d > -0.03f);
+			CHECK(st.meter_valid);
+			CHECK_NEAR(st.meter_far_d, -kFarBehindInfinityTol, 1e-6);
+		}
+		// A real far scene (the background at ~3 m) keeps its far end.
+		Scene bg;
+		std::vector<float> bl, br;
+		grids(bg, bl, br);
+		Rig r2;
+		for (int i = 0; i < 5; i++) {
+			r2.step(bl, br);
+		}
+		CHECK_NEAR(r2.cv.status().meter_far_d, bg.bg_d, 0.005);
+	}
+
+	std::printf("distance labels: never more precise than half a pixel of disparity\n");
+	{
+		RectifiedCalibration k15;
+		k15.valid = true;
+		k15.eye_w = 720;
+		k15.fx = 700.0f;
+		k15.baseline_mm = 15.0f; // the phone's front pair: fx * B = 10.5 px m
+		auto d_at = [](const RectifiedCalibration &k, float z) { return k.fx * k.baseline_mm / 1000.0f / z / k.eye_w; };
+		CHECK_NEAR(meter_label_cutoff_m(k15), 5.25, 1e-4);
+		CHECK(meter_distance_label(d_at(k15, 0.06f), k15) == "6 cm");
+		CHECK(meter_distance_label(d_at(k15, 0.452f), k15) == "45 cm");
+		CHECK(meter_distance_label(d_at(k15, 0.06f), k15, true) == "< 6 cm");
+		CHECK(meter_distance_label(d_at(k15, 0.998f), k15) == "1 m");
+		CHECK(meter_distance_label(d_at(k15, 1.4f), k15) == "1.5 m");
+		CHECK(meter_distance_label(d_at(k15, 2.2f), k15) == "2 m");
+		CHECK(meter_distance_label(d_at(k15, 2.9f), k15) == "3 m");
+		CHECK(meter_distance_label(d_at(k15, 4.4f), k15) == "4 m");
+		CHECK(meter_distance_label(d_at(k15, 5.2f), k15) == "5 m");
+		CHECK(meter_distance_label(d_at(k15, 6.0f), k15) == "> 5 m");
+		CHECK(meter_distance_label(d_at(k15, 15.0f), k15) == "> 5 m");
+		CHECK(meter_distance_label(0.0f, k15) == "\xE2\x88\x9E");
+		CHECK(meter_distance_label(-0.004f, k15) == "\xE2\x88\x9E");
+		CHECK(meter_distance_label(0.4f / 720.0f, k15) == "\xE2\x88\x9E"); // within half a pixel
+
+		RectifiedCalibration k45 = k15;
+		k45.baseline_mm = 45.0f; // a 45 mm pair with the same fx: metres further out
+		CHECK_NEAR(meter_label_cutoff_m(k45), 15.75, 1e-4);
+		CHECK(meter_distance_label(d_at(k45, 0.5f), k45) == "50 cm");
+		CHECK(meter_distance_label(d_at(k45, 1.6f), k45) == "1.5 m");
+		CHECK(meter_distance_label(d_at(k45, 6.0f), k45) == "6 m");
+		CHECK(meter_distance_label(d_at(k45, 12.4f), k45) == "12 m");
+		CHECK(meter_distance_label(d_at(k45, 20.0f), k45) == "> 15 m");
+
+		// No calibration: no label.
+		RectifiedCalibration none;
+		CHECK(meter_distance_label(0.1f, none).empty());
+
+		// Through the UI inputs: the near and far ends of the phone's meter.
+		UiSources s = phone_sources();
+		s.camera.calib.fx = 700.0f;
+		s.camera.calib.baseline_mm = 15.0f;
+		s.conv.meter_valid = true;
+		s.conv.meter_near_d = d_at(s.camera.calib, 0.30f);
+		s.conv.meter_far_d = 0.0f;
+		s.applied_convergence = 0.0f;
+		s.convergence_valid = true;
+		const UiInputs u = build_ui_inputs(s);
+		CHECK(u.meter.near_label == "30 cm");
+		CHECK(u.meter.far_label == "\xE2\x88\x9E");
+		s.camera.calib.valid = false;
+		CHECK(build_ui_inputs(s).meter.near_label.empty());
 	}
 	return CHECK_DONE();
 }

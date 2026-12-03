@@ -54,6 +54,8 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.meter.scene_far = in.meter.scene_far;
 	s.meter.scene_near = in.meter.scene_near;
 	s.meter.screen = in.meter.screen;
+	s.meter.near_label = in.meter.near_label;
+	s.meter.far_label = in.meter.far_label;
 	switch (in.warning.kind) {
 	case UiWarning::None: s.warning.kind = camui::Warning::None; break;
 	case UiWarning::TooNear: s.warning.kind = camui::Warning::TooNear; break;

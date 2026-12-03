@@ -82,6 +82,9 @@ struct UiMeter
 	float comfort_far = 0, comfort_near = 1;
 	float scene_far = 0, scene_near = 1;
 	float screen = 0.5f;
+	//! The scene ends' distances from the camera (depth_math.h
+	//! meter_distance_label); empty = no label (no calibration).
+	std::string near_label, far_label;
 };
 
 struct UiWarningState

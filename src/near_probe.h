@@ -40,12 +40,22 @@ constexpr uint32_t kNearGridY = 24;  //!< = U_STEREO_AUTO_GRID_Y
 constexpr float kNearSearchMax = 0.5f;   //!< nearest disparity searched (eye widths)
 constexpr float kNearSearchMin = -0.03f; //!< a little behind infinity (calibration error)
 constexpr uint32_t kNearMinBlocks = 3;   //!< a coherent group must have at least this many blocks
+/*!
+ * The far end's own block test. A block counts for the far end only with the
+ * convergence rule's texture floor (std dev of luma >= 4, not the near search's
+ * lower 2) and a best match strictly inside the search's far end: on a plain
+ * ceiling the low-texture blocks "matched" at the search's far end
+ * (kNearSearchMin, a little behind infinity) and the far end read -0.032 eye
+ * widths, behind infinity, which no parallel rig can see.
+ */
+constexpr double kFarTexMin = 4.0;
 
 struct NearEstimate
 {
 	bool valid = false;     //!< at least kNearMinBlocks confident blocks
 	float near_d = 0;       //!< the nearest coherent group's disparity (file sign)
-	float far_d = 0;        //!< the farthest content: p5 of the blocks' disparities
+	float far_d = 0;        //!< the farthest content: p5 of the far-end blocks' disparities
+	bool far_valid = false; //!< at least kNearMinBlocks blocks passed the far end's test (kFarTexMin)
 	bool saturated = false; //!< the nearest group is at the search's end: at least near_d
 	uint32_t blocks = 0;    //!< confident blocks
 	uint32_t near_blocks = 0; //!< blocks in the nearest group
@@ -80,7 +90,8 @@ struct NearSample
  *  - Nearer: follows once two consecutive probes agree (the less near of the
  *    two), so a hand shows within two probes (~100-200 ms at ten probes a
  *    second) and a single stray probe never flashes the bar.
- *  - Farther: first-order release, kReleaseTau.
+ *  - Farther: the peak is held for kPeakHoldS (a hand brought close for a
+ *    moment stays readable), then first-order release, kReleaseTau.
  *  - Gone past the search: when the near end was already close
  *    (>= kHoldFrom) and most of the blocks that carried it now match nothing
  *    at all (textured content nearer than the search reaches), it is held and
@@ -91,7 +102,8 @@ struct NearSample
 class NearEnvelope
 {
 public:
-	static constexpr float kReleaseTau = 0.6f; //!< seconds (95 % back in ~1.8 s)
+	static constexpr float kPeakHoldS = 1.0f;  //!< seconds the nearest reading is held before it releases
+	static constexpr float kReleaseTau = 0.6f; //!< seconds (95 % back in ~1.8 s after the hold)
 	static constexpr float kHoldS = 0.5f;
 	static constexpr float kHoldFrom = 0.6f * kNearSearchMax; //!< 0.3 eye widths
 
@@ -135,6 +147,7 @@ private:
 	uint32_t shown_mask_[6] = {}; //!< the blocks that carried the shown near end
 	uint64_t last_ns_ = 0;
 	uint64_t last_valid_ns_ = 0;
+	uint64_t peak_ns_ = 0; //!< when the shown value was last set by an attack (or met again)
 };
 
 } // namespace dxrcam

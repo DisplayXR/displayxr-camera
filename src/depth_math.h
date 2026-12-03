@@ -59,6 +59,33 @@ step_back_distance_m(float near_d,
                      const RectifiedCalibration &k,
                      float max_near_d = 0.0f);
 
+/*!
+ * The depth meter's distance label for disparity @p d (file sign, eye widths,
+ * the rectified unconverged pair) from the camera: Z = fx * B / (d * W).
+ * Never more precise than the measurement: half a pixel of disparity error is
+ * +-5 cm at 1 m on a 15 mm pair, +-40 cm at 3 m, +-1.2 m at 5 m. So:
+ *  - under 1 m: centimetres, to 1 cm ("6 cm", "45 cm");
+ *  - 1 to 3 m: metres, to 0.5 m ("1.5 m", "2 m");
+ *  - 3 m up to the cut-off: metres, to 1 m ("4 m");
+ *  - past the cut-off, where kLabelDisparityErrPx exceeds kLabelMaxRelErr of
+ *    the value (Z > kLabelMaxRelErr * fx * B / kLabelDisparityErrPx: 5.25 m
+ *    on the phone's 15 mm pair, 15.75 m on a 45 mm pair with the same fx):
+ *    "> N m", N the cut-off rounded down;
+ *  - disparity at or below kLabelDisparityErrPx (infinity within the error),
+ *    or behind it: "∞".
+ * @p at_least_this_near (the near end is beyond the meter's search) prefixes
+ * "< ". Empty when the calibration is missing (the label is hidden).
+ */
+constexpr float kLabelDisparityErrPx = 0.5f;
+constexpr float kLabelMaxRelErr = 0.25f;
+
+std::string
+meter_distance_label(float d, const RectifiedCalibration &k, bool at_least_this_near = false);
+
+//! The cut-off above, in metres (0 without a calibration).
+float
+meter_label_cutoff_m(const RectifiedCalibration &k);
+
 //! The rectified calibration as docs/FORMAT.md §1.3 writes it.
 struct FormatCalibration
 {

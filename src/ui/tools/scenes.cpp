@@ -23,6 +23,8 @@ State main_state()
 	s.meter.scene_far = 130 / 420.f;
 	s.meter.scene_near = 300 / 420.f;
 	s.meter.screen = 233.5f / 420.f;
+	s.meter.near_label = "45 cm"; // distances at the scene's ends (depth_math.h)
+	s.meter.far_label = "> 5 m";
 	return s;
 }
 

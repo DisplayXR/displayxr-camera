@@ -189,4 +189,51 @@ gradient_energy(const uint8_t *p, uint32_t pitch, uint32_t pw, uint32_t ph, int 
 	return (float)(sum / n);
 }
 
+float
+meter_label_cutoff_m(const RectifiedCalibration &k)
+{
+	if (!k.valid || k.fx <= 0 || k.baseline_mm <= 0 || k.eye_w == 0) {
+		return 0.0f;
+	}
+	return kLabelMaxRelErr * k.fx * (k.baseline_mm / 1000.0f) / kLabelDisparityErrPx;
+}
+
+std::string
+meter_distance_label(float d, const RectifiedCalibration &k, bool at_least_this_near)
+{
+	const float cutoff = meter_label_cutoff_m(k);
+	if (cutoff <= 0 || !std::isfinite(d)) {
+		return std::string();
+	}
+	const float dpx = d * (float)k.eye_w;
+	if (dpx <= kLabelDisparityErrPx) {
+		return "\xE2\x88\x9E"; // U+221E
+	}
+	const float z = k.fx * (k.baseline_mm / 1000.0f) / dpx;
+	char buf[32];
+	const char *pre = at_least_this_near ? "< " : "";
+	if (z > cutoff) {
+		if (cutoff >= 1.0f) {
+			std::snprintf(buf, sizeof(buf), "> %d m", (int)std::floor(cutoff));
+		} else {
+			std::snprintf(buf, sizeof(buf), "> %d cm", 10 * (int)std::floor(cutoff * 10.0f));
+		}
+		return buf;
+	}
+	const int cm = (int)std::lround(z * 100.0f);
+	if (cm < 100) {
+		std::snprintf(buf, sizeof(buf), "%s%d cm", pre, std::max(cm, 1));
+	} else if (z <= 3.0f) {
+		const float half = std::round(z * 2.0f) / 2.0f;
+		if (half == std::floor(half)) {
+			std::snprintf(buf, sizeof(buf), "%s%d m", pre, (int)half);
+		} else {
+			std::snprintf(buf, sizeof(buf), "%s%.1f m", pre, half);
+		}
+	} else {
+		std::snprintf(buf, sizeof(buf), "%s%d m", pre, (int)std::lround(z));
+	}
+	return buf;
+}
+
 } // namespace dxrcam
