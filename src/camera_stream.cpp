@@ -1003,6 +1003,14 @@ CameraStream::open_stream(Facing want, double now)
 			ci.format = XR_STEREO_CAMERA_FORMAT_NV12_DXR;
 			ci.transport = XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR;
 			ci.maxFrameRate = 30.0f;
+			{
+				// Debug: `setprop debug.dxrcam.rate <Hz>` asks another rate (0 = the source's own).
+				char v[PROP_VALUE_MAX] = {0};
+				if (__system_property_get("debug.dxrcam.rate", v) > 0) {
+					ci.maxFrameRate = (float)std::atof(v);
+					LOGW("camera: stream rate asked: %.1f Hz (debug.dxrcam.rate)", ci.maxFrameRate);
+				}
+			}
 			stream = XR_NULL_HANDLE;
 			r = create_(instance_, &ci, &stream);
 			if (XR_SUCCEEDED(r)) {
@@ -1759,6 +1767,10 @@ CameraStream::run()
 	uint64_t window_frames = 0;
 	double window_lat = 0;
 	std::vector<float> window_lats; //!< capture -> acquire of each frame of the window, ms
+	// Pacing of what is acquired: capture-time steps between consecutive frames, in
+	// whole milliseconds (0..99, 100 = longer), over the same 1 s window.
+	int64_t prev_cap_ns = 0;
+	uint32_t step_hist[101] = {};
 	while (!quit_) {
 		const double now = mono_s();
 		handle_events(now);
@@ -2032,6 +2044,11 @@ CameraStream::run()
 			if (cap_ns > 0) {
 				window_lat += (double)(tnow - cap_ns) / 1e6;
 				window_lats.push_back((float)((double)(tnow - cap_ns) / 1e6));
+				if (prev_cap_ns > 0 && cap_ns > prev_cap_ns) {
+					const int64_t ms = (cap_ns - prev_cap_ns + 500000) / 1000000;
+					step_hist[ms > 100 ? 100 : ms]++;
+				}
+				prev_cap_ns = cap_ns;
 			}
 
 			std::lock_guard<std::mutex> lk(mutex_);
@@ -2101,10 +2118,21 @@ CameraStream::run()
 				lat_max = window_lats.back();
 			}
 			window_lats.clear();
+			// The capture-time steps of this window, e.g. "34x27 51x2": an even
+			// cadence is one value; mixed steps are what a moving picture shows as jerks.
+			std::string steps;
+			for (int i = 0; i <= 100; i++) {
+				if (step_hist[i] != 0) {
+					char b[24];
+					std::snprintf(b, sizeof(b), "%s%d%sx%u", steps.empty() ? "" : " ", i, i == 100 ? "+" : "", step_hist[i]);
+					steps += b;
+					step_hist[i] = 0;
+				}
+			}
 			LOGI("camera: %.1f fps acquired (service: source %.1f, delivered %.1f), latency %.1f ms (capture -> acquire "
-			     "min %.1f / median %.1f / max %.1f), gaps %llu, ring copy %.2f ms",
+			     "min %.1f / median %.1f / max %.1f), gaps %llu, ring copy %.2f ms, capture steps ms [%s]",
 			     stats_.fps, stats_.source_fps, stats_.service_delivered_fps, stats_.mean_latency_ms, lat_min, lat_med,
-			     lat_max, (unsigned long long)stats_.index_gaps, stats_.ring_copy_ms);
+			     lat_max, (unsigned long long)stats_.index_gaps, stats_.ring_copy_ms, steps.c_str());
 			window_t0 = tnow;
 			window_frames = 0;
 			window_lat = 0;
