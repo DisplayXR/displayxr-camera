@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include "ahb_import.h"
+
+#include <atomic>
 #include "gpu_frames.h"
 #include "log.h"
 
@@ -172,7 +174,10 @@ AhbImporter::make_conversion(uint64_t external_format,
 	format_ = format;
 	model_ = model;
 	range_ = range;
-	generation_++;
+	// Unique across importers (Review's clips, the camera's frames): the
+	// renderer keys its one external pipeline on this number alone.
+	static std::atomic<uint64_t> next_generation{0};
+	generation_ = ++next_generation;
 	LOGW("%s: frames imported as hardware buffers (external format 0x%llx, format %d, %s chroma filter, "
 	     "Y'CbCr %s %s range: %s)",
 	     label_, (unsigned long long)external_format, (int)format, linear ? "linear" : "nearest",

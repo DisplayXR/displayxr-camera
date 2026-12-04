@@ -130,7 +130,7 @@ private:
 	bool ready_ = false;
 	DeferredRelease *later_ = nullptr;
 	uint32_t retire_frames_ = 4;
-	uint64_t generation_ = 0; //!< bumps with every new conversion (sampler)
+	uint64_t generation_ = 0; //!< a new number (process-wide) with every new conversion (sampler)
 	void *get_props_ = nullptr; //!< PFN_vkGetAndroidHardwareBufferPropertiesANDROID
 	void *create_conv_ = nullptr, *destroy_conv_ = nullptr;
 	uint64_t external_format_ = 0;
