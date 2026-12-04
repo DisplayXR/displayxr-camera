@@ -374,6 +374,7 @@ struct Run
 	CameraStream *g_camera = new CameraStream(); //!< heap: leaked on purpose if its worker must be detached (tear_down)
 	Nv12PairSource g_source;     //!< the runtime's rectified frames (v7 runtime, fallback)
 	RawPairSource g_raw_source;  //!< RAW frames, rectified by the app on the GPU (spec v8)
+	GpuPairSource g_gpu_source;  //!< RAW frames in hardware buffers, never copied (spec v9)
 	AutoPairSource g_pairs;      //!< whichever the newest frame needs
 	Convergence g_conv;
 	// Focus (src/focus_controller.h): stepped by the convergence worker, set by
@@ -382,6 +383,8 @@ struct Run
 	FocusController g_focus;     //!< g_focus_mutex
 	ControlWish g_wish;          //!< g_focus_mutex: what the camera's controls should be
 	uint64_t focus_generation = 0;
+	bool gpu_focus_logged = false; //!< g_focus_mutex
+	bool gpu_conv_logged = false;  //!< the convergence worker
 	uint64_t focus_sharp_index = 0;
 	int64_t focus_log_t = 0;
 	std::string focus_prop_seen;
@@ -741,6 +744,23 @@ struct Run
 					g_vk.ahb_import = true;
 				}
 			}
+			// Camera frames in hardware buffers (XR_DXR_stereo_camera v9): their
+			// acquire / release fences are sync_files, waited and signalled on the GPU.
+			bool sem_fd = false;
+			for (const auto &e : dp) {
+				sem_fd = sem_fd || std::strcmp(e.extensionName, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME) == 0;
+			}
+			if (g_vk.ahb_import && sem_fd) {
+				VkPhysicalDeviceExternalSemaphoreInfo si = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO};
+				si.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+				VkExternalSemaphoreProperties sp = {VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES};
+				vkGetPhysicalDeviceExternalSemaphoreProperties(g_vk.phys, &si, &sp);
+				g_vk.sync_fd_import = (sp.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT) != 0;
+				g_vk.sync_fd_export = (sp.externalSemaphoreFeatures & VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT) != 0;
+				if (g_vk.sync_fd_import || g_vk.sync_fd_export) {
+					dexts.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+				}
+			}
 			if (g_video_caps.surface && g_video_caps.swapchain) {
 				dexts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
 				if (g_video_caps.display_timing) {
@@ -769,8 +789,10 @@ struct Run
 		}
 		vkGetDeviceQueue(g_vk.device, g_vk.queue_family, 0, &g_vk.queue);
 		g_video_caps.instance = g_vk_instance;
-		LOGW("vulkan: API %u.%u, clip frames %s", XR_VERSION_MAJOR(g_vk_version), XR_VERSION_MINOR(g_vk_version),
-		     g_vk.ahb_import ? "imported as hardware buffers" : "copied (no hardware-buffer import)");
+		LOGW("vulkan: API %u.%u, clip frames %s; sync_file semaphores: import %s, export %s",
+		     XR_VERSION_MAJOR(g_vk_version), XR_VERSION_MINOR(g_vk_version),
+		     g_vk.ahb_import ? "imported as hardware buffers" : "copied (no hardware-buffer import)",
+		     g_vk.sync_fd_import ? "yes" : "no", g_vk.sync_fd_export ? "yes" : "no");
 		return true;
 	}
 
@@ -1095,6 +1117,11 @@ struct Run
 			if (l.left != nullptr && l.frame_index != last_index &&
 			    upright_grids(l.left, l.right, l.pitch, l.eye_w, l.eye_h, rot, gl.data(), gr.data())) {
 				last_index = l.frame_index;
+				if (!gpu_conv_logged && g_pairs.using_gpu()) {
+					gpu_conv_logged = true;
+					LOGW("convergence: measuring on the GPU luma (%ux%u per eye, frame %llu)", l.eye_w, l.eye_h,
+					     (unsigned long long)l.frame_index);
+				}
 				g_conv.probe(gl.data(), gr.data(), (uint64_t)mono_ns());
 				cost_sum += mono_ns() - t0;
 				if (++cost_n == 50) {
@@ -1194,7 +1221,53 @@ struct Run
 		// Sharpness: gradient energy on the frame's luma (RAW on the RAW path) of
 		// both eyes, a window around the subject (eye width / 8 square), once per frame.
 		auto f = g_camera->latest();
-		if (f && f->time.frame_index != focus_sharp_index && f->width >= 32) {
+		if (f && f->gpu) {
+			// GPU frames (spec v9): no CPU pixels. The luma pass reads the windows
+			// around the subject (asked for here, read on a later frame); the
+			// energy is the same gradient over the same RAW pixels.
+			if (f->width >= 32) {
+				const uint32_t ew = f->width / 2, eh = f->height;
+				const float u = st.mode != ConvMode::Auto ? st.tap_u : 0.5f;
+				const float v = st.mode != ConvMode::Auto ? st.tap_v : 0.5f;
+				const SubjectPoints sp =
+				    subject_points(u, v, g_upright_rot.load(), std::max(0.0f, subject_disp), ew, eh, f->rect.get());
+				if (sp.valid) {
+					g_gpu_source.request_focus(focus_window(sp.x[0], sp.y[0], ew, eh),
+					                           focus_window(sp.x[1], sp.y[1], ew, eh), f->stream_generation);
+				}
+			}
+			GpuFocusPatches fp;
+			if (g_gpu_source.take_focus(&fp) && fp.data && fp.win[0].valid && fp.win[1].valid &&
+			    fp.frame_index != focus_sharp_index && fp.stream_generation == f->stream_generation) {
+				focus_sharp_index = fp.frame_index;
+				float e = 0, m = 0;
+				size_t off = 0;
+				for (uint32_t k = 0; k < 2; k++) {
+					const FocusWindow &w = fp.win[k];
+					const uint32_t pw = (uint32_t)w.w + 1, ph = (uint32_t)w.h + 1;
+					if (off + (size_t)pw * ph > fp.data->size()) {
+						break;
+					}
+					float mk = 0;
+					e += gradient_energy(fp.data->data() + off, pw, pw, ph, 0, 0, w.w, w.h, &mk);
+					m += 0.5f * mk;
+					off += (size_t)pw * ph;
+				}
+				if (!gpu_focus_logged) {
+					gpu_focus_logged = true;
+					LOGW("focus: sharpness from the GPU luma (frame %llu, windows %dx%d and %dx%d RAW pixels)",
+					     (unsigned long long)fp.frame_index, fp.win[0].w, fp.win[0].h, fp.win[1].w, fp.win[1].h);
+				}
+				in.have_sharp = true;
+				in.sharp_energy = e;
+				in.sharp_mean = m;
+				in.sharp_capture_t = fp.time.left_ns > 0 ? (double)fp.time.left_ns / 1e9 : t;
+				in.sharp_has_lens = fp.result.has_focus_distance;
+				in.sharp_lens_d = fp.result.focus_d;
+				in.sharp_lens_state =
+				    fp.result.has_focus_state ? lens_state_of(fp.result.focus_state) : LensState::Unknown;
+			}
+		} else if (f && f->time.frame_index != focus_sharp_index && f->width >= 32) {
 			focus_sharp_index = f->time.frame_index;
 			const uint32_t ew = f->width / 2, eh = f->height;
 			const float u = st.mode != ConvMode::Auto ? st.tap_u : 0.5f;
@@ -1781,6 +1854,10 @@ struct Run
 		std::string why;
 		if (!make_shot(&ctx)) {
 			why = "no camera picture yet";
+		} else if (ctx.frame->gpu) {
+			// Video mode moves the stream to shared memory; this press came before that.
+			g_camera->set_cpu_frames_needed(true);
+			why = "the stream is still on GPU buffers (moving to shared memory for recording): try again";
 		} else {
 			rec_fps_before = idle_fps;
 			rec_fps_sum = 0;
@@ -2072,6 +2149,9 @@ struct Run
 		                    ? camui::RecState::Recording
 		                : st == VideoRecorder::State::Paused ? camui::RecState::Paused
 		                                                     : camui::RecState::Idle;
+		// Recording reads CPU frames (spec v9 stage 1: an app that records goes back to
+		// shared memory): Video mode keeps the stream there, Photo mode may use GPU buffers.
+		g_camera->set_cpu_frames_needed(g_host_ui.mode == camui::Mode::Video || g_host_ui.rec != camui::RecState::Idle);
 		// A clip that stopped by itself says why (review #4), for 4 s.
 		const std::string notice = g_video.take_stop_notice();
 		if (!notice.empty()) {
@@ -2219,12 +2299,16 @@ struct Run
 					const int64_t tb0 = mono_ns();
 					slot = g_renderer.begin_frame(&cmd);
 					g_review.frame_begun(); // the slot's fence passed: Review's retired objects may go
+					g_gpu_source.frame_begun(slot); // ... and the camera frames it read may be released
 					if (g_capture_ready) {
 						// This slot's previous work finished: the clip's guard, and the
 						// encoder surface's release after a clip.
 						g_video.tick(cs.streaming, mono_ns());
 					}
 					const int64_t tb1 = mono_ns();
+					if (review) {
+						g_gpu_source.drop(cmd); // not shown while Review is open: give it back
+					}
 					have_pair = review ? false : g_pairs.prepare(cmd, slot, &pair);
 					blink_observe(have_pair, pair);
 					held_pair = have_pair && pair.held;
@@ -2410,15 +2494,22 @@ struct Run
 						}
 					}
 					const int64_t ts0 = mono_ns();
+					g_gpu_source.add_submit_sync(&g_renderer, slot); // acquire fences in, release fence out
 					const bool submitted = g_renderer.render_and_submit(
 					    cmd, slot, g_atlas.images[idx].image, g_atlas.w, g_atlas.h, tl,
 					    (have_pair || review_pair) ? &pair : nullptr,
 					    mapping, dump ? dump_path.c_str() : nullptr);
+					g_gpu_source.frame_submitted(slot, submitted);
 					if (g_capture_ready) {
 						g_video.present(submitted);
 					}
 					if (review && g_renderer.take_external_failure()) {
 						g_review.external_failed((double)mono_ns() / 1e9);
+					} else if (!review && have_pair && pair.kind == PixelKind::ExternalRaw &&
+					           g_renderer.take_external_failure()) {
+						// No pipeline for the camera buffers' conversion: shared memory instead.
+						g_camera->gpu_unusable(g_camera->gpu_serial(), "no preview pipeline for its Y'CbCr conversion",
+						                       true);
 					}
 					prof_submit += mono_ns() - ts0;
 					XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
@@ -2708,7 +2799,11 @@ struct Run
 		if (!g_raw_source.init(g_vk, g_camera, kFramesInFlight)) {
 			LOGW("source: the RAW path's GPU pass could not be created: frames needing it are not shown");
 		}
-		g_pairs.init(g_camera, &g_source, &g_raw_source);
+		// GPU-buffer frames (spec v9) only where they can be imported AND measured
+		// (the luma pass feeds convergence and focus); shared memory otherwise.
+		const bool gpu_frames = g_gpu_source.init(g_vk, g_camera, kFramesInFlight) && g_gpu_source.luma_ok();
+		g_camera->set_gpu_import(gpu_frames);
+		g_pairs.init(g_camera, &g_source, &g_raw_source, gpu_frames ? &g_gpu_source : nullptr);
 		g_camera->set_connection_gate(&g_gate);
 		g_camera->set_frame_counter(&g_frames_presented);
 		g_camera->set_state_dir(g_files_dir); // what an earlier run learned (the runtime's consent)
@@ -2773,6 +2868,8 @@ struct Run
 	#endif
 		g_source.destroy();
 		g_raw_source.destroy();
+		g_gpu_source.destroy(); // after wait_idle: lets go of its frames (the camera stopped: reclaimed)
+		g_camera->gpu_discard_releases();
 		g_renderer.destroy();
 		if (g_atlas.sc != XR_NULL_HANDLE) {
 			xrDestroySwapchain(g_atlas.sc);

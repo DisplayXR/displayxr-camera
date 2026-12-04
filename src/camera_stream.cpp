@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #ifdef __ANDROID__
+#include <android/hardware_buffer.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -124,6 +125,7 @@ end_reason_of(int32_t r)
 	case XR_STEREO_CAMERA_STREAM_END_REASON_DISABLED_DXR: return EndReason::Disabled;
 	case XR_STEREO_CAMERA_STREAM_END_REASON_SOURCE_LOST_DXR: return EndReason::SourceLost;
 	case XR_STEREO_CAMERA_STREAM_END_REASON_SOURCE_BUSY_DXR: return EndReason::SourceBusy;
+	case XR_STEREO_CAMERA_STREAM_END_REASON_TRANSPORT_LOST_DXR: return EndReason::TransportLost;
 	default: return EndReason::Other;
 	}
 }
@@ -189,8 +191,35 @@ list_cameras_for_layout(XrInstance instance, XrSystemId system)
 	return out;
 }
 
+GpuStereoFrame::~GpuStereoFrame()
+{
+	for (uint32_t e = 0; e < 2; e++) {
+		const int fd = acquire_fd[e].exchange(-1);
+		if (fd >= 0) {
+			close(fd); // nobody waited on it: ours to close
+		}
+	}
+	if (sched) {
+		sched->retire(serial, frame_index, last_use.load());
+	}
+#ifdef __ANDROID__
+	for (void *b : buffer) {
+		if (b != nullptr) {
+			AHardwareBuffer_release((AHardwareBuffer *)b);
+		}
+	}
+#endif
+}
+
+CameraStream::CameraStream()
+{
+	sched_ = std::make_shared<ReleaseScheduler>([](int fd) { return fcntl(fd, F_DUPFD_CLOEXEC, 0); },
+	                                            [](int fd) { close(fd); }, [this] { wake_worker(); });
+}
+
 CameraStream::~CameraStream()
 {
+	sched_->set_on_ready(nullptr); // frames still referenced elsewhere may retire after this object
 	stop(2000);
 	for (int &fd : self_wake_) {
 		if (fd >= 0) {
@@ -238,6 +267,11 @@ CameraStream::init(XrInstance instance, XrSystemId system, uint32_t spec_version
 		stills_ = v8_ && get_fn(instance, "xrRequestStereoCameraStillDXR", &request_still_) &&
 		          get_fn(instance, "xrAcquireStereoCameraStillDXR", &acquire_still_) &&
 		          get_fn(instance, "xrReleaseStereoCameraStillDXR", &release_still_);
+		// Spec v9: GPU-buffer delivery (§5.10). Knowing the structs promises
+		// nothing: each camera says whether it offers them (open_stream).
+		v9_ = v8_ && spec_version >= 9 && get_fn(instance, "xrReleaseStereoCameraFrameDXR", &release_frame_);
+		LOGW("camera: GPU-buffer frames %s", v9_ ? "known to the runtime (spec v9): asked for where a camera offers them"
+		                                         : "not known to the runtime: shared memory only");
 		LOGW("camera: stills %s", stills_ ? "offered (spec v8 still request)" : "not offered: a still is a stream frame");
 		LOGW("camera: XR_DXR_stereo_camera spec %u: %s", spec_version,
 		     v8_ ? "v8 (modes, controls, capture results): RAW frames rectified by the app"
@@ -408,6 +442,38 @@ CameraStream::latest() const
 {
 	std::lock_guard<std::mutex> lk(mutex_);
 	return latest_;
+}
+
+std::shared_ptr<const GpuStereoFrame>
+CameraStream::latest_gpu() const
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	return latest_gpu_;
+}
+
+void
+CameraStream::gpu_unusable(uint64_t serial, const char *why, bool permanent)
+{
+	if (serial == 0 || gpu_failed_serial_.exchange(serial) == serial) {
+		return; // once per stream
+	}
+	gpu_failed_permanent_ = permanent;
+	LOGW("camera: GPU-buffer frames of stream #%llu cannot be shown: %s; back to shared memory%s",
+	     (unsigned long long)serial, why, permanent ? " for this run" : "");
+	wake_worker();
+}
+
+TransportEnv
+CameraStream::transport_env() const
+{
+	TransportEnv env;
+	env.runtime_v9 = v9_;
+	env.camera_offers = cam_offers_gpu_;
+	env.raw_output = raw_ && cam_gpu_raw_;
+	env.app_can_import = gpu_import_ok_.load();
+	env.app_enabled = app_gpu_enabled_;
+	env.cpu_frames_needed = cpu_needed_.load();
+	return env;
 }
 
 CameraStats
@@ -785,7 +851,9 @@ CameraStream::open_stream(Facing want, double now)
 	std::vector<XrStereoCameraPropertiesDXR> props(n);
 	std::vector<XrStereoCameraOrientationDXR> orient(n);
 	std::vector<XrStereoCameraControlCapabilitiesDXR> caps(n);
+	std::vector<XrStereoCameraHardwareBufferCapabilitiesDXR> hbc(n);
 	for (uint32_t i = 0; i < n; i++) {
+		hbc[i] = {XR_TYPE_STEREO_CAMERA_HARDWARE_BUFFER_CAPABILITIES_DXR}; // zeroed: no GPU buffers
 		props[i] = {XR_TYPE_STEREO_CAMERA_PROPERTIES_DXR};
 		orient[i] = {XR_TYPE_STEREO_CAMERA_ORIENTATION_DXR};
 		caps[i] = {XR_TYPE_STEREO_CAMERA_CONTROL_CAPABILITIES_DXR};
@@ -795,6 +863,7 @@ CameraStream::open_stream(Facing want, double now)
 		caps[i].defaultFocusDistanceDiopters = XR_STEREO_CAMERA_FOCUS_DISTANCE_UNKNOWN_DXR;
 		props[i].next = &orient[i];
 		orient[i].next = v8_ ? &caps[i] : nullptr;
+		caps[i].next = v9_ ? &hbc[i] : nullptr;
 	}
 	r = enumerate_(instance_, system_, n, &n, props.data());
 	if (XR_FAILED(r)) {
@@ -832,6 +901,11 @@ CameraStream::open_stream(Facing want, double now)
 			                     k.minFocusDistanceDiopters, (int)k.focusDistanceCalibration,
 			                     k.exposureCompensationMinEv, k.exposureCompensationMaxEv,
 			                     k.exposureCompensationStepEv, k.defaultFocusDistanceDiopters);
+		}
+		if (v9_ && len > 0 && len < (int)sizeof(line)) {
+			len += std::snprintf(line + len, sizeof(line) - len, " gpu-buffers=%s outputs=0x%llx max-held=%u",
+			                     (p.supportedTransports & XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_BIT_DXR) ? "yes" : "no",
+			                     (unsigned long long)hbc[i].supportedOutputs, hbc[i].maxHeldFrames);
 		}
 		list += line;
 		list += '\n';
@@ -974,6 +1048,8 @@ CameraStream::open_stream(Facing want, double now)
 		std::string why;
 		XrStereoCameraStreamDXR stream = XR_NULL_HANDLE;
 		int64_t t0 = 0;
+		bool asked_gpu = false;
+		const char *ask_why = "";
 		for (;;) {
 			// RAW + the app's rectification, when the runtime and the camera allow
 			// it and the app's rectifier accepts the RAW calibration of the mode
@@ -1048,7 +1124,21 @@ CameraStream::open_stream(Facing want, double now)
 			ci.cameraId = cam.cameraId;
 			ci.output = raw ? XR_STEREO_CAMERA_OUTPUT_RAW_DXR : XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
 			ci.format = XR_STEREO_CAMERA_FORMAT_NV12_DXR;
-			ci.transport = XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR;
+			// Spec v9: GPU buffers when this camera offers them for this RAW stream
+			// and the app can use them now (gpu_frames.h TransportPolicy).
+			cam_offers_gpu_ = (cam.supportedTransports & XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_BIT_DXR) != 0;
+			cam_gpu_raw_ = (hbc[pick].supportedOutputs & XR_STEREO_CAMERA_OUTPUT_RAW_BIT_DXR) != 0;
+			asked_gpu = false;
+			app_gpu_enabled_ = !sysprop_is("debug.dxrcam.gpu_frames", "0");
+			{
+				TransportEnv env = transport_env();
+				env.raw_output = raw && cam_gpu_raw_; // this stream's output (raw_ is the open stream's)
+				const TransportPolicy::Decision d = policy_.at_create(env, mono_s());
+				asked_gpu = d.gpu;
+				ask_why = d.why;
+			}
+			ci.transport = asked_gpu ? XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR
+			                         : XR_STEREO_CAMERA_TRANSPORT_SHARED_MEMORY_DXR;
 			// The viewfinder takes every frame the camera makes: the source's own
 			// rate (59 or 60 a second on the tablet), not 30. A clip still takes
 			// every second one (clip_cadence.h).
@@ -1149,10 +1239,27 @@ CameraStream::open_stream(Facing want, double now)
 		}
 
 		XrStereoCameraStreamTransportDXR tr = {XR_TYPE_STEREO_CAMERA_STREAM_TRANSPORT_DXR};
+		XrStereoCameraStreamHardwareBufferInfoDXR hbi = {XR_TYPE_STEREO_CAMERA_STREAM_HARDWARE_BUFFER_INFO_DXR};
 		XrStereoCameraStreamInfoDXR si = {XR_TYPE_STEREO_CAMERA_STREAM_INFO_DXR};
 		si.next = &tr;
+		tr.next = v9_ ? &hbi : nullptr;
 		r = info_(stream, &si);
-		if (XR_FAILED(r) || (int)tr.sectionHandle < 0 || tr.sectionSize == 0 || tr.slotCount == 0) {
+		// The transport the stream REALLY has (spec §5.10.1 rule 3): start never
+		// fails because of it; a request it cannot serve runs on shared memory.
+		const bool granted = XR_SUCCEEDED(r) && asked_gpu && si.transport == XR_STEREO_CAMERA_TRANSPORT_AHARDWAREBUFFER_DXR;
+		if (XR_SUCCEEDED(r) && granted) {
+			// A granted stream has no ring (sectionHandle -1), only its wake.
+			if ((int)tr.sectionHandle >= 0) {
+				close((int)tr.sectionHandle);
+				tr.sectionHandle = (uint64_t)(int64_t)-1;
+			}
+			if ((int)tr.wakeHandle < 0) {
+				LOGW("camera: GPU-buffer stream without a wake handle: closed");
+				stop_(stream);
+				destroy_(stream);
+				return OpenResult::Error;
+			}
+		} else if (XR_FAILED(r) || (int)tr.sectionHandle < 0 || tr.sectionSize == 0 || tr.slotCount == 0) {
 			LOGW("camera: stream info -> %s", result_name(r));
 			if (XR_SUCCEEDED(r)) {
 				if ((int)tr.sectionHandle >= 0) {
@@ -1166,8 +1273,8 @@ CameraStream::open_stream(Facing want, double now)
 			destroy_(stream);
 			return OpenResult::Error;
 		}
-		void *map = mmap(nullptr, tr.sectionSize, PROT_READ, MAP_SHARED, (int)tr.sectionHandle, 0);
-		if (map == MAP_FAILED) {
+		void *map = granted ? nullptr : mmap(nullptr, tr.sectionSize, PROT_READ, MAP_SHARED, (int)tr.sectionHandle, 0);
+		if (!granted && map == MAP_FAILED) {
 			LOGW("camera: cannot map the frame ring");
 			close((int)tr.sectionHandle);
 			if ((int)tr.wakeHandle >= 0) {
@@ -1181,10 +1288,50 @@ CameraStream::open_stream(Facing want, double now)
 		ended_stream_ = XR_NULL_HANDLE;
 		camera_id_ = cam.cameraId;
 		map_ = map;
-		map_size_ = tr.sectionSize;
-		slot_stride_ = tr.slotStride;
-		slot_count_ = tr.slotCount;
-		section_fd_ = (int)tr.sectionHandle;
+		map_size_ = granted ? 0 : tr.sectionSize;
+		slot_stride_ = granted ? 0 : tr.slotStride;
+		slot_count_ = granted ? 0 : tr.slotCount;
+		section_fd_ = granted ? -1 : (int)tr.sectionHandle;
+		// The transport: what was asked, what was granted, why (one line per change).
+		serial_++;
+		gpu_ = granted;
+		gpu_active_ = granted;
+		policy_.started(asked_gpu, granted, v9_ ? (uint32_t)hbi.fallbackReason : 0, mono_s());
+		gpu_held_.reset(granted ? hbi.maxHeldFrames : 0);
+		gpu_frames_n_ = gpu_released_n_ = gpu_release_fenced_n_ = gpu_rejected_n_ = 0;
+		gpu_release_fail_n_ = gpu_replaced_n_ = 0;
+		{
+			char tl[384];
+			if (granted) {
+				std::snprintf(tl, sizeof(tl),
+				              "camera: transport GPU buffers GRANTED on \"%s\" (stream #%llu, maxHeldFrames %u)",
+				              cam.displayName, (unsigned long long)serial_, hbi.maxHeldFrames);
+			} else if (asked_gpu) {
+				std::snprintf(tl, sizeof(tl),
+				              "camera: transport GPU buffers asked for, FALLBACK to shared memory on \"%s\": reason %s "
+				              "(stream #%llu)",
+				              cam.displayName, fallback_reason_name(v9_ ? (uint32_t)hbi.fallbackReason : 0),
+				              (unsigned long long)serial_);
+			} else {
+				std::snprintf(tl, sizeof(tl), "camera: transport shared memory on \"%s\": %s (stream #%llu)",
+				              cam.displayName, ask_why, (unsigned long long)serial_);
+			}
+			// Once per distinct line (the serial aside): a camera reopened the same way says nothing new.
+			std::string key(tl);
+			key = key.substr(0, key.rfind("(stream #"));
+			if (key != transport_log_) {
+				transport_log_ = key;
+				LOGW("%s", tl);
+			}
+		}
+		if (granted && hbi.maxHeldFrames < 2) {
+			// One frame on screen + one arriving is the least the viewfinder needs
+			// without stalling: a grant of 1 is not usable here (spec default 2).
+			LOGW("camera: GPU buffers granted with maxHeldFrames %u (< 2): not usable by the viewfinder; back to "
+			     "shared memory for this run",
+			     hbi.maxHeldFrames);
+			policy_.unusable(mono_s(), true);
+		}
 		wake_fd_ = (int)tr.wakeHandle;
 		calib_generation_ = 0;
 		calib_gen_seen_ = false;
@@ -1205,8 +1352,9 @@ CameraStream::open_stream(Facing want, double now)
 		ring_copy_sum_ms_ = 0;
 		ring_copy_n_ = 0;
 		summary_logged_ = false;
-		LOGW("camera: stream %dx%d fmt=%d output=%d rate cap %.1f; ring %u x %llu B", si.extent.width, si.extent.height,
-		     (int)si.format, (int)si.output, si.maxFrameRate, tr.slotCount, (unsigned long long)tr.slotStride);
+		LOGW("camera: stream %dx%d fmt=%d output=%d rate cap %.1f; %s %u x %llu B", si.extent.width, si.extent.height,
+		     (int)si.format, (int)si.output, si.maxFrameRate, granted ? "GPU buffers, no ring" : "ring",
+		     granted ? 0u : tr.slotCount, granted ? 0ull : (unsigned long long)tr.slotStride);
 		std::lock_guard<std::mutex> lk(mutex_);
 		stats_.camera = info;
 		stats_.calib = rc;
@@ -1232,6 +1380,10 @@ CameraStream::open_stream(Facing want, double now)
 		stats_.result = CaptureResult();
 		stats_.first_frame_ms = 0;
 		stats_.ring_copy_ms = 0;
+		stats_.gpu_frames = granted;
+		stats_.transport = granted ? "GPU buffers" : asked_gpu ? std::string("shared memory (GPU fallback: ") +
+		                                                             fallback_reason_name((uint32_t)hbi.fallbackReason) + ")"
+		                                                       : std::string("shared memory (") + ask_why + ")";
 		// A new stream starts from the camera's defaults: the app says again what
 		// it wants (main.cpp focus_step on the new stream generation); an older
 		// wish (the last camera's focus distance) is not replayed on its own.
@@ -1245,6 +1397,27 @@ void
 CameraStream::close_stream(double now)
 {
 	size_reopen_logged_ = false;
+	if (stream_ != XR_NULL_HANDLE && gpu_) {
+		// Give back what can go before the stream does: the newest frame (not
+		// shown yet, or shown and its GPU work known), then whatever the
+		// scheduler has ready. Frames the render thread still draws are reclaimed
+		// by the destroy (spec §5.10.3 "Reclaim"); their later releases go nowhere.
+		std::shared_ptr<const GpuStereoFrame> last;
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			last.swap(latest_gpu_);
+		}
+		last.reset();
+		drain_releases();
+		LOGW("camera: GPU stream #%llu closing: %llu frames, %llu released (%llu with a release fence), %u still "
+		     "held (reclaimed by the runtime), %llu acquires refused at the limit, %llu rejected",
+		     (unsigned long long)serial_, (unsigned long long)gpu_frames_n_, (unsigned long long)gpu_released_n_,
+		     (unsigned long long)gpu_release_fenced_n_, gpu_held_.held(), (unsigned long long)gpu_held_.limit_refusals(),
+		     (unsigned long long)gpu_rejected_n_);
+	}
+	gpu_ = false;
+	gpu_active_ = false;
+	gpu_held_.reset(0);
 	if (map_ != nullptr) {
 		munmap(map_, map_size_);
 		map_ = nullptr;
@@ -1286,13 +1459,63 @@ CameraStream::close_stream(double now)
 	stats_.source_fps = stats_.service_delivered_fps = 0;
 	// Replaced by another stream right away (the user's flip, another size):
 	// its last frame stays for the screen until the new one delivers (held()).
-	if (latest_ != nullptr && ctl_.will_reopen() && !quit_) {
+	// A GPU stream's frames go back with it (spec v9 §5.10.3 "Reclaim"): nothing to hold.
+	if (latest_ != nullptr && !latest_->gpu && ctl_.will_reopen() && !quit_) {
 		held_ = latest_;
 		held_since_ = now;
 	}
 	ctl_.on_closed(now);
 	latest_.reset();
+	latest_gpu_.reset();
 	publish_card_locked();
+}
+
+void
+CameraStream::drain_releases()
+{
+	for (const ReleaseAction &a : sched_->take()) {
+		if (stream_ == XR_NULL_HANDLE || !gpu_ || a.stream_generation != serial_) {
+			// Its stream is gone: the runtime reclaimed the frame; the fence is ours.
+			if (a.fd >= 0) {
+				close(a.fd);
+			}
+			continue;
+		}
+		XrStereoCameraFrameReleaseInfoDXR ri = {XR_TYPE_STEREO_CAMERA_FRAME_RELEASE_INFO_DXR};
+		ri.frameIndex = a.frame_index;
+		ri.releaseFenceFd = a.fd;
+		const XrResult r = release_frame_(stream_, &ri);
+		if (XR_FAILED(r)) {
+			if (a.fd >= 0) {
+				close(a.fd); // not taken: still ours (spec §5.10.3 "Release")
+			}
+			if (gpu_release_fail_n_++ == 0) {
+				LOGW("camera: release of frame %llu -> %s", (unsigned long long)a.frame_index, result_name(r));
+			}
+		} else {
+			gpu_released_n_++;
+			gpu_release_fenced_n_ += a.fd >= 0 ? 1 : 0;
+		}
+		gpu_held_.released(a.frame_index); // either way the runtime does not count it any more
+	}
+}
+
+void
+CameraStream::release_now(uint64_t frame_index, const XrStereoCameraFrameHardwareBuffersDXR &hb)
+{
+	for (int fd : hb.acquireFenceFd) {
+		if (fd >= 0) {
+			close(fd);
+		}
+	}
+	if (stream_ == XR_NULL_HANDLE || !gpu_) {
+		return; // its stream is gone: reclaimed
+	}
+	XrStereoCameraFrameReleaseInfoDXR ri = {XR_TYPE_STEREO_CAMERA_FRAME_RELEASE_INFO_DXR};
+	ri.frameIndex = frame_index;
+	ri.releaseFenceFd = -1;
+	release_frame_(stream_, &ri);
+	gpu_held_.released(frame_index);
 }
 
 void
@@ -1345,6 +1568,15 @@ CameraStream::handle_events(double now)
 				continue; // a late event for an older stream: not this one's
 			}
 			LOGW("camera: the runtime ended the stream (reason %d)", (int)e.value);
+			if (e.value == (int32_t)XR_STEREO_CAMERA_STREAM_END_REASON_TRANSPORT_LOST_DXR &&
+			    (current ? gpu_ : ended_gpu_)) {
+				// The GPU path is gone mid-run (spec §5.10.1 rule 5): a new stream,
+				// on shared memory until the back-off ends.
+				policy_.lost(now);
+				LOGW("camera: transport GPU buffers LOST (TRANSPORT_LOST): re-created on shared memory, GPU asked "
+				     "again in %.0f s at the earliest",
+				     policy_.backoff_left(now));
+			}
 			if (current && e.value == (int32_t)XR_STEREO_CAMERA_STREAM_END_REASON_SOURCE_BUSY_DXR && mode_chained_) {
 				// The source cannot keep this mode (spec §5.5 rule 4): the next
 				// open goes down the list instead of asking for it again.
@@ -1915,17 +2147,53 @@ CameraStream::run()
 		apply_controls(reapply_controls_);
 		reapply_controls_ = false;
 
+		// GPU-buffer delivery: give back what the render thread is done with,
+		// then decide whether this stream's transport is still the right one.
+		drain_releases();
+		if (v9_) {
+			const uint64_t failed = gpu_failed_serial_.load();
+			if (gpu_ && failed == serial_ && failed != gpu_failed_seen_) {
+				gpu_failed_seen_ = failed;
+				policy_.unusable(mono_s(), gpu_failed_permanent_.load());
+			}
+			const char *why = nullptr;
+			if (policy_.should_switch(transport_env(), gpu_, mono_s(), &why)) {
+				LOGW("camera: transport %s: %s; re-creating the stream", gpu_ ? "LEAVING GPU buffers" : "moving to GPU buffers",
+				     why != nullptr ? why : "");
+				close_stream(mono_s()); // reopened after the usual guard, with the new transport
+				continue;
+			}
+		}
+		if (gpu_ && !gpu_held_.may_acquire()) {
+			// At the hold budget (or the runtime said LIMIT_REACHED): no acquire until
+			// a release, which wakes this thread. Never a retry loop.
+			if (gpu_held_.blocked() && gpu_held_.held() == 0) {
+				// The runtime refuses with nothing of ours held: we cannot make progress.
+				LOGW("camera: LIMIT_REACHED with no frame held by the app: GPU buffers unusable on this stream");
+				policy_.unusable(mono_s(), false);
+				close_stream(mono_s());
+			}
+			continue;
+		}
+
 		XrStereoCameraFrameDXR fr = {XR_TYPE_STEREO_CAMERA_FRAME_DXR};
 		XrStereoCameraCaptureResultDXR cres = {XR_TYPE_STEREO_CAMERA_CAPTURE_RESULT_DXR}; // v8; zeroed = nothing known
+		XrStereoCameraFrameHardwareBuffersDXR hb = {XR_TYPE_STEREO_CAMERA_FRAME_HARDWARE_BUFFERS_DXR};
 		if (v8_) {
 			fr.next = &cres;
+			cres.next = gpu_ ? &hb : nullptr; // REQUIRED on a GPU stream (spec §5.10.2)
 		}
 		const XrResult r = acquire_(stream_, &fr);
+		if (gpu_ && r == XR_ERROR_LIMIT_REACHED) {
+			gpu_held_.limit_reached();
+			continue;
+		}
 		if (r == XR_ERROR_STEREO_CAMERA_STREAM_ENDED_DXR) {
 			// The ENDED event carrying the reason (the user's Stop, ...) reaches us
 			// through xrPollEvent on the render thread, often AFTER this. Do not
 			// decide here: remember the handle and wait for its reason.
 			ended_stream_ = stream_;
+			ended_gpu_ = gpu_;
 			{
 				std::lock_guard<std::mutex> lk(mutex_);
 				ctl_.on_stream_ended_reason_pending(mono_s());
@@ -1943,7 +2211,60 @@ CameraStream::run()
 			continue;
 		}
 		const int64_t tnow = mono_ns();
+		// A held GPU frame not handed on is given straight back (every path below).
+		struct HeldGuard
+		{
+			CameraStream *self;
+			const XrStereoCameraFrameHardwareBuffersDXR *hb;
+			uint64_t index;
+			bool armed;
+			~HeldGuard()
+			{
+				if (armed) {
+					self->release_now(index, *hb);
+				}
+			}
+		} held_guard{this, &hb, fr.frameIndex, false};
+		if (gpu_ && r == XR_SUCCESS) {
+			gpu_held_.acquired(fr.frameIndex);
+			held_guard.armed = true;
+		}
 		if (r == XR_SUCCESS && fr.format == XR_STEREO_CAMERA_FORMAT_NV12_DXR) {
+			// GPU frame: its geometry (the published eye = eyeRect turned by eyeRotation).
+			EyeBufferMap gmap[2];
+			uint32_t gbw[2] = {0, 0}, gbh[2] = {0, 0};
+			if (gpu_) {
+				std::string why;
+				bool ok = hb.buffer[0] != nullptr && hb.buffer[1] != nullptr;
+				for (uint32_t e = 0; ok && e < 2; e++) {
+#ifdef __ANDROID__
+					AHardwareBuffer_Desc d = {};
+					AHardwareBuffer_describe((const AHardwareBuffer *)hb.buffer[e], &d);
+					gbw[e] = d.width;
+					gbh[e] = d.height;
+#endif
+					gmap[e] = eye_buffer_map(hb.eyeRect[e].offset.x, hb.eyeRect[e].offset.y, hb.eyeRect[e].extent.width,
+					                         hb.eyeRect[e].extent.height, hb.eyeRotation, gbw[e], gbh[e]);
+				}
+				if (!ok) {
+					why = "a frame without its buffers";
+				} else if (!gpu_frame_geometry_ok(gmap, (uint32_t)fr.extent.width, (uint32_t)fr.extent.height, mode_.w,
+				                                  mode_.h, &why)) {
+					// (why set)
+				}
+				if (!why.empty()) {
+					gpu_rejected_n_++;
+					if (why != last_reject_) {
+						last_reject_ = why;
+						LOGW("camera: GPU frame %llu rejected: %s (eyeRect %dx%d+%d+%d, turn %u, buffer %ux%u, extent "
+						     "%dx%d, mode %ux%u)",
+						     (unsigned long long)fr.frameIndex, why.c_str(), hb.eyeRect[0].extent.width,
+						     hb.eyeRect[0].extent.height, hb.eyeRect[0].offset.x, hb.eyeRect[0].offset.y, hb.eyeRotation,
+						     gbw[0], gbh[0], fr.extent.width, fr.extent.height, mode_.w, mode_.h);
+					}
+					continue; // released by the guard
+				}
+			}
 			FrameLayout lay;
 			lay.section_size = map_size_;
 			lay.slot_count = slot_count_;
@@ -1956,7 +2277,7 @@ CameraStream::run()
 			lay.offset[0] = fr.planeOffset[0];
 			lay.offset[1] = fr.planeOffset[1];
 			std::string why;
-			if (!validate_nv12_layout(lay, &why)) {
+			if (!gpu_ && !validate_nv12_layout(lay, &why)) {
 				if (why != last_reject_) {
 					last_reject_ = why;
 					LOGW("camera: frame %llu rejected: %s", (unsigned long long)fr.frameIndex, why.c_str());
@@ -1991,36 +2312,51 @@ CameraStream::run()
 				}
 				calib_generation_ = fr.calibrationGeneration;
 			}
-			// A free pool entry (explicitly not referenced by anyone).
+			// A free pool entry (explicitly not referenced by anyone); a GPU frame's
+			// metadata is its own small object (no pixels).
 			PoolEntry *entry = nullptr;
-			for (auto &p : pool_) {
-				if (!p->busy.load()) {
-					entry = p.get();
-					break;
+			std::shared_ptr<CpuStereoFrame> meta;
+			if (gpu_) {
+				meta = std::make_shared<CpuStereoFrame>();
+			} else {
+				for (auto &p : pool_) {
+					if (!p->busy.load()) {
+						entry = p.get();
+						break;
+					}
+				}
+				if (entry == nullptr) {
+					if (pool_.size() >= 6) {
+						continue; // every buffer is still being read: skip this frame
+					}
+					pool_.push_back(std::make_unique<PoolEntry>());
+					entry = pool_.back().get();
 				}
 			}
-			if (entry == nullptr) {
-				if (pool_.size() >= 6) {
-					continue; // every buffer is still being read: skip this frame
-				}
-				pool_.push_back(std::make_unique<PoolEntry>());
-				entry = pool_.back().get();
+			CpuStereoFrame &f = gpu_ ? *meta : entry->frame;
+			if (gpu_) {
+				// The mode's size: the rectification and the UI work in it; the GPU
+				// eye may be s x larger, same aspect (sampled in normalised coordinates).
+				f.gpu = true;
+				f.width = mode_.w * 2;
+				f.height = mode_.h;
+			} else {
+				const uint8_t *slot = (const uint8_t *)map_ + (size_t)fr.slot * slot_stride_;
+				const size_t ysz = (size_t)nv12_plane_bytes(lay, 0);
+				const size_t uvsz = (size_t)nv12_plane_bytes(lay, 1);
+				f.data.resize_uninit(ysz + uvsz);
+				const int64_t c0 = mono_ns();
+				std::memcpy(f.data.data(), slot + fr.planeOffset[0], ysz);
+				std::memcpy(f.data.data() + ysz, slot + fr.planeOffset[1], uvsz);
+				ring_copy_sum_ms_ += (mono_ns() - c0) / 1e6;
+				ring_copy_n_++;
+				f.gpu = false;
+				f.width = lay.width;
+				f.height = lay.height;
+				f.y_pitch = fr.rowPitch[0];
+				f.uv_pitch = fr.rowPitch[1];
+				f.uv_offset = ysz;
 			}
-			CpuStereoFrame &f = entry->frame;
-			const uint8_t *slot = (const uint8_t *)map_ + (size_t)fr.slot * slot_stride_;
-			const size_t ysz = (size_t)nv12_plane_bytes(lay, 0);
-			const size_t uvsz = (size_t)nv12_plane_bytes(lay, 1);
-			f.data.resize_uninit(ysz + uvsz);
-			const int64_t c0 = mono_ns();
-			std::memcpy(f.data.data(), slot + fr.planeOffset[0], ysz);
-			std::memcpy(f.data.data() + ysz, slot + fr.planeOffset[1], uvsz);
-			ring_copy_sum_ms_ += (mono_ns() - c0) / 1e6;
-			ring_copy_n_++;
-			f.width = lay.width;
-			f.height = lay.height;
-			f.y_pitch = fr.rowPitch[0];
-			f.uv_pitch = fr.rowPitch[1];
-			f.uv_offset = ysz;
 			f.rectified = fr.output == XR_STEREO_CAMERA_OUTPUT_RECTIFIED_DXR;
 			// RAW frames carry the rectification of exactly these pixels. A RAW
 			// frame without one (a RECTIFIED stream the runtime could not rectify
@@ -2133,12 +2469,50 @@ CameraStream::run()
 			last_index = fr.frameIndex;
 			stats_.frames++;
 			window_frames++;
-			// Published with its own control block: the entry is free again when
-			// the last reader lets go.
-			entry->busy = true;
-			latest_ = std::shared_ptr<const CpuStereoFrame>(&entry->frame, [entry](const CpuStereoFrame *) {
-				entry->busy = false;
-			});
+			if (gpu_) {
+				// The held frame: its own references to the buffers, its fences, the
+				// stream it is released on. The one it replaces goes to the release
+				// scheduler when the render thread lets go of it too.
+				auto g = std::make_shared<GpuStereoFrame>();
+				for (uint32_t e = 0; e < 2; e++) {
+#ifdef __ANDROID__
+					AHardwareBuffer_acquire((AHardwareBuffer *)hb.buffer[e]);
+#endif
+					g->buffer[e] = hb.buffer[e];
+					g->buf_w[e] = gbw[e];
+					g->buf_h[e] = gbh[e];
+					g->buffer_index[e] = hb.bufferIndex[e];
+					g->map[e] = gmap[e];
+					g->acquire_fd[e] = hb.acquireFenceFd[e];
+				}
+				g->buffer_set = hb.bufferSetId;
+				g->xr_model = (uint32_t)hb.ycbcrModel;
+				g->xr_range = (uint32_t)hb.ycbcrRange;
+				g->frame_index = fr.frameIndex;
+				g->serial = serial_;
+				g->meta = meta;
+				g->sched = sched_;
+				held_guard.armed = false; // owned by g now
+				if (gpu_frames_n_++ == 0) {
+					LOGW("camera: first GPU frame: buffer set %llu, eye %ux%u (mode %ux%u), turn %u, Y'CbCr model %u "
+					     "range %u as stated (0 = the driver's suggestion), acquire fences %s",
+					     (unsigned long long)hb.bufferSetId, gmap[0].eye_w, gmap[0].eye_h, mode_.w, mode_.h,
+					     hb.eyeRotation, (uint32_t)hb.ycbcrModel, (uint32_t)hb.ycbcrRange,
+					     (hb.acquireFenceFd[0] >= 0 || hb.acquireFenceFd[1] >= 0) ? "yes" : "none (complete)");
+				}
+				if (latest_gpu_) {
+					gpu_replaced_n_++;
+				}
+				latest_gpu_ = std::move(g);
+				latest_ = meta;
+			} else {
+				// Published with its own control block: the entry is free again when
+				// the last reader lets go.
+				entry->busy = true;
+				latest_ = std::shared_ptr<const CpuStereoFrame>(&entry->frame, [entry](const CpuStereoFrame *) {
+					entry->busy = false;
+				});
+			}
 			publish_card_locked();
 		}
 		if (tnow - window_t0 >= 1000000000LL) {
@@ -2189,6 +2563,13 @@ CameraStream::run()
 			     "min %.1f / median %.1f / max %.1f), gaps %llu, ring copy %.2f ms, capture steps ms [%s]",
 			     stats_.fps, stats_.source_fps, stats_.service_delivered_fps, stats_.mean_latency_ms, lat_min, lat_med,
 			     lat_max, (unsigned long long)stats_.index_gaps, stats_.ring_copy_ms, steps.c_str());
+			if (gpu_) {
+				LOGI("camera: GPU buffers: held %u/%u, released %llu (%llu fenced), waiting on the GPU %zu, refused at the "
+				     "limit %llu, rejected %llu",
+				     gpu_held_.held(), gpu_held_.max(), (unsigned long long)gpu_released_n_,
+				     (unsigned long long)gpu_release_fenced_n_, sched_->waiting(),
+				     (unsigned long long)gpu_held_.limit_refusals(), (unsigned long long)gpu_rejected_n_);
+			}
 			window_t0 = tnow;
 			window_frames = 0;
 			window_lat = 0;

@@ -292,6 +292,10 @@ StillCapture::prepare_gpu(const CpuStereoFrame &f, const Rectification &rect, co
 		*why = "no GPU pass";
 		return false;
 	}
+	if (f.gpu || f.data.size() == 0) {
+		*why = "the frame's pixels are on the GPU only (hardware-buffer stream)";
+		return false;
+	}
 	if (f.width > max_dim_ || f.height > max_dim_) {
 		*why = "the frame is larger than the GPU's image limit";
 		return false;
@@ -343,6 +347,10 @@ StillCapture::render(const CpuStereoFrame &f, const Rectification &rect, const S
 {
 	const uint32_t W = f.width / 2, H = f.height;
 	const uint32_t OW = win.out_w, OH = win.out_h; // one stored eye (the whole rectified eye, or its cut)
+	if (f.gpu || f.data.size() == 0) {
+		*why = "the frame's pixels are on the GPU only (hardware-buffer stream)";
+		return false;
+	}
 	std::string gwhy;
 	const int64_t t0 = now_ns();
 	if (!quit_ && prepare_gpu(f, rect, win, turn180, &gwhy)) {
@@ -543,7 +551,8 @@ StillCapture::take(const ShotContext &ctx)
 			still_usable = true;
 		}
 	}
-	StillChoice choice = choose_still_source(still_ok, same_stream, still_usable, ctx.frame != nullptr,
+	// A hardware-buffer stream frame has no CPU pixels: the still API is the only source then.
+	StillChoice choice = choose_still_source(still_ok, same_stream, still_usable, ctx.frame != nullptr && !ctx.frame->gpu,
 	                                         still_ok && same_stream && !still_usable ? how : why);
 
 	// 3. Rectify (GPU, else CPU); a full-resolution still that cannot be rendered falls back too.

@@ -245,7 +245,9 @@ test_release_scheduler()
 		s.retire(1, 8, 1);
 		a = s.take();
 		CHECK(a.size() == 1 && a[0].fd >= 0 && a[0].fd != f1);
-		fds.close(a[0].fd); // the runtime owns it now (here: closes it)
+		if (!a.empty()) {
+			fds.close(a[0].fd); // the runtime owns it now (here: closes it)
+		}
 
 		// Read by submission 2, not submitted yet as far as the scheduler knows: waits.
 		s.retire(1, 9, 2);
@@ -258,7 +260,9 @@ test_release_scheduler()
 		s.submitted(2, f2);
 		a = s.take();
 		CHECK(a.size() == 1 && a[0].frame_index == 9 && a[0].fd >= 0);
-		fds.close(a[0].fd);
+		if (!a.empty() && a[0].fd >= 0) {
+			fds.close(a[0].fd);
+		}
 		CHECK(!fds.open.count(f1) && !fds.open.count(f1b)); // superseded fences closed
 
 		// No fence exported: the completion of its submission releases it, with -1.
@@ -283,11 +287,23 @@ test_release_scheduler()
 		a = s.take();
 		CHECK(a.size() == 1 && a[0].frame_index == 11 && a[0].fd == -1);
 
+		// The kept fence stays while its submission has not completed: a frame
+		// retired then still gets a dup of it (no wait for the completion).
+		const int f4b = fds.make();
+		s.submitted(5, f4b);
+		s.completed(4);
+		s.retire(1, 14, 5);
+		a = s.take();
+		CHECK(a.size() == 1 && a[0].frame_index == 14 && a[0].fd >= 0);
+		if (!a.empty() && a[0].fd >= 0) {
+			fds.close(a[0].fd);
+		}
+
 		// Teardown with queued actions and a kept fence: every fd closed once.
 		const int f5 = fds.make();
-		s.submitted(5, f5);
-		s.retire(2, 12, 5);
-		s.retire(2, 13, 6); // waiting
+		s.submitted(6, f5);
+		s.retire(2, 12, 6);
+		s.retire(2, 13, 7); // waiting
 		s.clear();
 		CHECK(s.take().empty() && s.waiting() == 0);
 	}
