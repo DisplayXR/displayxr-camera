@@ -167,7 +167,8 @@ both eyes fill that rectangle with the region both have and its edges are on
 the glass; nothing is drawn outside the rectangle. A still's crop follows the
 depth plane slider (one value per position, nothing to settle on release); a
 clip takes one value from the largest |c| of its track, so playback does not
-change the picture's size. The enlargement stops at 15 % (`kEdgeCropMax`); a
+change the picture's size. At most 15 % of the width and height is cropped
+(`kEdgeCropMax`; the picture is then 17.6 % larger, 1 / 0.85); past that a
 larger |c| narrows the frame instead, equally in both eyes. This is display
 only, like the depth plane itself: files stay rectified and unconverged (rule
 3), and a player that reads the stored convergence can derive the same window

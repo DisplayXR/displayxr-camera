@@ -142,7 +142,8 @@ struct EyeSampling
  * shape is kept); at w = |c| both eyes fill exactly that rectangle with the
  * common region and the frame's edges are on the glass for both.
  *
- * The enlargement is limited to kEdgeCropMax. Past it (|c| > w) the frame is
+ * kEdgeCropMax is the largest crop w: at most 15 % of the width and height is
+ * cropped (the picture is then 1 / 0.85 = 17.6 % larger). Past it (|c| > w) the frame is
  * narrowed instead, by the same amount in both eyes (EyeSampling::clip), so
  * what is left over is a slightly narrower picture with black on the glass,
  * never a strip seen by one eye.

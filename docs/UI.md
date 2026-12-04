@@ -171,8 +171,9 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
   rectangle and its edges sit on the glass. A still follows the Depth plane
   slider as it moves (c of 0.03 is 3 %); a clip uses one value for the whole
   clip (its largest |c|, plus the slider's adjustment), so the size does not
-  follow the per-frame convergence while it plays. The enlargement stops at
-  15 %; past it the frame narrows instead, the same in both eyes. 2D shows
+  follow the per-frame convergence while it plays. At most 15 % of the width
+  and height is cropped (the picture is then 17.6 % larger); past that the
+  frame narrows instead, the same in both eyes. 2D shows
   the whole picture. Display only: files, Open in Player and Post to Gallery
   get the capture as saved (DESIGN.md "Review's common window").
 
