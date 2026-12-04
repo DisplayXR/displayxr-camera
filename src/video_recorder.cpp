@@ -31,7 +31,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+
+#include <sys/system_properties.h>
 
 namespace dxrcam {
 
@@ -443,6 +446,23 @@ VideoRecorder::start(const ShotContext &ctx, uint32_t eye_w, uint32_t eye_h, boo
 	rectify_uniforms(rect0_, &uniforms0_);
 	raw0_ = app_rect_ && ctx.cs_matches ? ctx.cs.raw_calib : RawCalibration();
 	first_frame_ = true;
+	{
+		// The clip's frame rate: 30 (every second frame of a 59 / 60 fps stream).
+		// `setprop debug.dxrcam.clip_fps 0` records every camera frame.
+		double clip_fps = 30.0;
+		char v[PROP_VALUE_MAX] = {0};
+		if (__system_property_get("debug.dxrcam.clip_fps", v) > 0) {
+			clip_fps = std::atof(v);
+		}
+		cadence_.start(clip_fps);
+		frames_not_taken_ = 0;
+		if (clip_fps > 0) {
+			LOGW("video: clip frame rate at most %.0f: a faster stream gives every second frame (debug.dxrcam.clip_fps)",
+			     clip_fps);
+		} else {
+			LOGW("video: clip takes every camera frame (debug.dxrcam.clip_fps)");
+		}
+	}
 	last_frame_index_ = 0;
 	ticks_since_present_ = 0;
 	cut_latch_ = SceneCutLatch();
@@ -770,6 +790,11 @@ VideoRecorder::frame(VkCommandBuffer cmd,
 		return; // not the clip's rectification path (cannot happen within one stream)
 	}
 	const int64_t cap = pair->time.left_ns > 0 ? pair->time.left_ns : t0;
+	if (!cadence_.take(cap)) {
+		last_frame_index_ = pair->time.frame_index;
+		frames_not_taken_++;
+		return; // the viewfinder's frame between two of the clip's
+	}
 	int64_t media = 0;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
