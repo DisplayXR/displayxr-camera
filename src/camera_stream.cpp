@@ -2123,7 +2123,16 @@ CameraStream::run()
 		if (wake_fd_ >= 0) {
 			// The frames' wake, and the worker's own (a still asked for or ready).
 			struct pollfd pfd[2] = {{wake_fd_, POLLIN, 0}, {self_wake_[0], POLLIN, 0}};
-			if (poll(pfd, self_wake_[0] >= 0 ? 2 : 1, 100) > 0) {
+			// Refused at the limit while we hold fewer than maxHeldFrames: the frame
+			// the runtime still counts is behind our release fence, which signals
+			// within a frame and wakes nobody. The newest frame stays queued
+			// (latest-wins), so retry shortly rather than wait a whole frame period.
+			const bool fence_wait = gpu_ && gpu_held_.blocked() && gpu_held_.held() < gpu_held_.max();
+			const int pr = poll(pfd, self_wake_[0] >= 0 ? 2 : 1, fence_wait ? HeldFrames::kRetryMs : 100);
+			if (pr == 0 && fence_wait) {
+				gpu_held_.frame_published(); // retry the refused acquire now
+			}
+			if (pr > 0) {
 				// POSIX wake = the read end of a non-blocking pipe, one byte per
 				// published frame: drain it all, then acquire the newest.
 				uint8_t buf[64];

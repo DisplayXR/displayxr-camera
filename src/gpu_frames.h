@@ -138,8 +138,9 @@ fallback_reason_name(uint32_t reason);
  * app is never told about. With one frame on screen (released only when a
  * newer frame replaces it) and one released behind a fence, waiting for "our"
  * next release would wait forever. So a refusal while we hold fewer than
- * maxHeldFrames is retried at the next frame wake: at most one refused
- * acquire per published frame.
+ * maxHeldFrames is retried at the next frame wake, or after kRetryMs when no
+ * frame comes first (the newest frame waits in the runtime's latest-wins
+ * queue; retrying only at the next wake skipped every other frame on device).
  */
 class HeldFrames
 {
@@ -182,7 +183,8 @@ public:
 	{
 		return blocked_ && held_.empty() && empty_refusals_ >= kStuckRefusals;
 	}
-	static constexpr uint32_t kStuckRefusals = 30; //!< ~0.5 s of published frames
+	static constexpr uint32_t kStuckRefusals = 250; //!< >= 0.5 s of retries (kRetryMs apart at most)
+	static constexpr int kRetryMs = 2;               //!< retry of a refused acquire while a fence is out
 	uint32_t
 	held() const
 	{
