@@ -516,4 +516,25 @@ KeepBeforeClose::kept(uint64_t serial, bool ok)
 	ok_ = ok;
 }
 
+PendingRecord::Step
+PendingRecord::step(bool have_frame, bool frame_gpu, bool video_mode, double now)
+{
+	if (!pending_) {
+		return Step::None;
+	}
+	if (!video_mode) {
+		pending_ = false;
+		return Step::Cancel;
+	}
+	if (have_frame && !frame_gpu) {
+		pending_ = false;
+		return Step::Start;
+	}
+	if (now - since_ >= kMaxWaitS) {
+		pending_ = false;
+		return Step::GiveUp;
+	}
+	return Step::Wait;
+}
+
 } // namespace dxrcam

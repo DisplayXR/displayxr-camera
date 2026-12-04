@@ -418,6 +418,9 @@ struct Run
 	VideoVulkanCaps g_video_caps;
 	bool g_capture_ready = false;
 	bool g_record_after_audio_answer = false; //!< the first video start waits for the RECORD_AUDIO answer
+	//! A record press during the move to shared memory (Video mode on a GPU-buffer
+	//! stream): started by the first CPU frame, never dropped (gpu_frames.h).
+	PendingRecord g_record_pending;
 	ConvergenceSnapshot g_frame_conv;          //!< this frame's convergence, of the shown stream
 	uint32_t g_last_cuts = 0;
 	uint64_t g_frame_conv_gen = 0;             //!< the stream g_frame_conv belongs to
@@ -1852,12 +1855,18 @@ struct Run
 	{
 		ShotContext ctx;
 		std::string why;
-		if (!make_shot(&ctx)) {
-			why = "no camera picture yet";
-		} else if (ctx.frame->gpu) {
-			// Video mode moves the stream to shared memory; this press came before that.
+		const bool have = make_shot(&ctx);
+		if (!have || ctx.frame->gpu) {
+			// Video mode moves a GPU-buffer stream to shared memory (recording reads
+			// CPU frames); a press during that switch waits for its first frame.
 			g_camera->set_cpu_frames_needed(true);
-			why = "the stream is still on GPU buffers (moving to shared memory for recording): try again";
+			if (!g_record_pending.pending()) {
+				g_record_pending.press((double)mono_ns() / 1e9);
+				g_feedback = (int)CaptureFeedback::RecordingStarted; // the press is taken (review #18)
+				LOGW("video: the press waits for the stream (%s)",
+				     have ? "moving from GPU buffers to shared memory" : "no camera picture yet");
+			}
+			return;
 		} else {
 			rec_fps_before = idle_fps;
 			rec_fps_sum = 0;
@@ -1977,6 +1986,13 @@ struct Run
 		case VideoRecorder::State::Paused: stop_recording("the shutter"); break;
 		case VideoRecorder::State::Finishing: LOGW("video: the previous clip is still being saved"); break;
 		case VideoRecorder::State::Idle:
+			if (g_record_pending.pending()) {
+				// The shutter toggles: a second press while the first waits for the stream.
+				g_record_pending.cancel();
+				LOGW("video: the waiting press is cancelled (the shutter again)");
+				g_feedback = (int)CaptureFeedback::RecordingStopped;
+				break;
+			}
 			if (!g_audio_decided.load() && !g_audio_granted.load()) {
 				// First video start: ask for the microphone; record once answered
 				// (with sound if granted, silent if refused).
@@ -2144,8 +2160,27 @@ struct Run
 			g_record_after_audio_answer = false;
 			start_recording();
 		}
+		if (g_record_pending.pending()) {
+			auto lf = g_camera->latest();
+			const bool have = lf && lf->id.valid;
+			switch (g_record_pending.step(have, have && lf->gpu, g_host_ui.mode == camui::Mode::Video,
+			                              (double)mono_ns() / 1e9)) {
+			case PendingRecord::Step::Start:
+				LOGW("video: the waiting press starts the clip (the stream is on shared memory)");
+				start_recording();
+				break;
+			case PendingRecord::Step::GiveUp:
+				LOGW("video: NOT started: the stream did not come back on shared memory within %.0f s",
+				     PendingRecord::kMaxWaitS);
+				g_feedback = (int)CaptureFeedback::Failed;
+				break;
+			case PendingRecord::Step::Cancel: LOGW("video: the waiting press is dropped (left Video mode)"); break;
+			default: break;
+			}
+		}
 		const VideoRecorder::State st = g_video.state();
-		g_host_ui.rec = (st == VideoRecorder::State::Recording || st == VideoRecorder::State::Starting)
+		g_host_ui.rec = (st == VideoRecorder::State::Recording || st == VideoRecorder::State::Starting ||
+		                 g_record_pending.pending())
 		                    ? camui::RecState::Recording
 		                : st == VideoRecorder::State::Paused ? camui::RecState::Paused
 		                                                     : camui::RecState::Idle;
@@ -2859,6 +2894,7 @@ struct Run
 			g_still.destroy();
 		}
 		g_record_after_audio_answer = false;
+		g_record_pending.cancel();
 		g_review.destroy(); // after wait_idle: its images
 		g_review_open = false;
 		g_renderer.set_overlays({});
@@ -3033,6 +3069,7 @@ struct Run
 			const bool shown = have_window && g_running && session_visible();
 			if (g_capture_ready && !shown) {
 				stop_recording("the app is no longer visible"); // never a clip the user cannot see being made
+				g_record_pending.cancel();
 			}
 			// Nor a clip that plays (and sounds) where nobody sees it: Home, another
 			// app (Open in Player), the screen off.

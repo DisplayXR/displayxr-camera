@@ -409,7 +409,8 @@ FocusWindow
 focus_window(float sx, float sy, uint32_t ew, uint32_t eh);
 
 // ---------------------------------------------------------------------------
-// The last GPU frame kept across a stream change.
+// The last GPU frame kept across a stream change, and a record press that
+// waits for the stream to be able to record.
 // ---------------------------------------------------------------------------
 
 /*!
@@ -463,6 +464,51 @@ private:
 	double since_ = 0;
 	bool answered_ = false, ok_ = false;
 	uint32_t timeouts_ = 0;
+};
+
+/*!
+ * A record press the stream cannot serve yet: in Video mode the app moves a
+ * GPU-buffer stream to shared memory (recording reads CPU frames), and a press
+ * that lands during that switch (no frame, or still a GPU frame) is kept and
+ * carried out by the first CPU frame, never dropped. A second press while it
+ * waits cancels it (the shutter toggles), so does leaving Video mode; after
+ * kMaxWaitS the press fails with its reason (the stream did not come back).
+ */
+class PendingRecord
+{
+public:
+	enum class Step
+	{
+		None,   //!< nothing waits
+		Wait,   //!< keep waiting
+		Start,  //!< a CPU frame is here: start the clip now
+		GiveUp, //!< waited kMaxWaitS: report the failure
+		Cancel, //!< left Video mode: the press no longer applies
+	};
+	void
+	press(double now)
+	{
+		pending_ = true;
+		since_ = now;
+	}
+	void
+	cancel()
+	{
+		pending_ = false;
+	}
+	bool
+	pending() const
+	{
+		return pending_;
+	}
+	//! Every frame: @p have_frame a frame of the current stream, @p frame_gpu it is a GPU frame.
+	Step
+	step(bool have_frame, bool frame_gpu, bool video_mode, double now);
+	static constexpr double kMaxWaitS = 4.0; //!< a stream reopen takes < 1 s
+
+private:
+	bool pending_ = false;
+	double since_ = 0;
 };
 
 } // namespace dxrcam

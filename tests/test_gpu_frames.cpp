@@ -564,6 +564,35 @@ test_keep_before_close()
 	CHECK(!k.have_copy(9));
 }
 
+void
+test_pending_record()
+{
+	using S = PendingRecord::Step;
+	PendingRecord p;
+	CHECK(p.step(true, false, true, 0.0) == S::None);
+	// Pressed while the stream is moving off GPU buffers: kept, started by the first CPU frame.
+	p.press(1.0);
+	CHECK(p.pending());
+	CHECK(p.step(false, false, true, 1.1) == S::Wait); // no frame (the stream is closed)
+	CHECK(p.step(true, true, true, 1.2) == S::Wait);   // still a GPU frame
+	CHECK(p.step(true, false, true, 1.5) == S::Start);
+	CHECK(!p.pending());
+	CHECK(p.step(true, false, true, 1.6) == S::None);  // once
+	// Leaving Video mode drops it.
+	p.press(2.0);
+	CHECK(p.step(true, true, false, 2.1) == S::Cancel);
+	CHECK(!p.pending());
+	// The stream does not come back: fail after kMaxWaitS, not before.
+	p.press(3.0);
+	CHECK(p.step(false, false, true, 3.0 + PendingRecord::kMaxWaitS * 0.9) == S::Wait);
+	CHECK(p.step(false, false, true, 3.0 + PendingRecord::kMaxWaitS + 1e-3) == S::GiveUp);
+	CHECK(!p.pending());
+	CHECK(PendingRecord::kMaxWaitS >= 2.0); // longer than a stream reopen
+	p.press(9.0);
+	p.cancel();
+	CHECK(p.step(true, false, true, 9.1) == S::None);
+}
+
 int
 main()
 {
@@ -575,6 +604,7 @@ main()
 	test_transport_unusable();
 	test_held_frames();
 	test_keep_before_close();
+	test_pending_record();
 	test_release_scheduler();
 	test_geometry();
 	test_colour();
