@@ -93,6 +93,28 @@ test_area()
 		canvas_to_upright_left(q, q.area.x - 0.05f, 0.5f, &u, &v);
 		CHECK(u < 0.0f || u > 1.0f);
 	}
+	// The viewfinder's edge crop in an area off the canvas's centre (the 4:3
+	// framing): the enlarged picture stays inside the area in BOTH eyes, and a
+	// convergence past the crop narrows the area the same in both eyes.
+	for (int k = 0; k < 2; k++) {
+		ViewParams q = p;
+		q.edge_crop = kViewfinderEdgeCrop;
+		q.convergence = k == 0 ? 0.02f : 0.08f;
+		const ViewMapping mq = compute_view_mapping(q);
+		CHECK(mq.edge_crop > 0.0f);
+		for (int e = 0; e < 2; e++) {
+			CHECK(!sample_source(mq.eye[e], q.area.x - 1e-3f, 0.5f, &s, &t));
+			CHECK(!sample_source(mq.eye[e], q.area.x + q.area.w + 1e-3f, 0.5f, &s, &t));
+			CHECK(sample_source(mq.eye[e], q.area.x + q.area.w * 0.5f, 0.5f, &s, &t));
+		}
+		// Where one eye has picture the other has it too (no strip seen by one eye).
+		for (int i = 1; i < 200; i++) {
+			const float x = q.area.x + q.area.w * (float)i / 200.0f;
+			const bool l = sample_source(mq.eye[0], x, 0.5f, &s, &t);
+			const bool r = sample_source(mq.eye[1], x, 0.5f, &s, &t);
+			CHECK(l == r);
+		}
+	}
 	// The default area is the whole canvas: the mapping is what it was.
 	ViewParams d;
 	d.eye_w = 1920, d.eye_h = 1440;

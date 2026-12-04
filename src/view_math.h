@@ -118,14 +118,17 @@ stereo_screen_class(int32_t frame_orientation_deg, bool natural_portrait);
 
 //! One displayed eye's sampling: half_uv = (a0*x + a1*y + a2, a3*x + a4*y + a5)
 //! for tile UV (x, y); outside [0,1]^2 = black (an uncovered edge), and so is
-//! a tile point further than clip[] from the tile's centre (|x - 0.5| > clip[0]
-//! or |y - 0.5| > clip[1]; 0.5 = the whole tile). The clip is the SAME in both
-//! eyes: what it blacks out is black for both, on the glass.
+//! a tile point further than clip[] from clip_c (|x - clip_c[0]| > clip[0]
+//! or |y - clip_c[1]| > clip[1]; centre 0.5 and 0.5 = the whole tile). clip_c
+//! is the centre of the picture's area (ViewParams::area), so the clip also
+//! keeps the picture inside an area that is not the whole canvas. The clip is
+//! the SAME in both eyes: what it blacks out is black for both, on the glass.
 struct EyeSampling
 {
 	float a[6];
 	uint32_t source_half; //!< 0 = the left half of the SBS frame, 1 = the right half
-	float clip[2] = {0.5f, 0.5f};
+	float clip[2] = {0.5f, 0.5f};   //!< half extents, tile units
+	float clip_c[2] = {0.5f, 0.5f}; //!< centre, tile units
 };
 
 /*!

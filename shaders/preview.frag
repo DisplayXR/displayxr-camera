@@ -3,9 +3,9 @@
 // One displayed eye of the viewfinder. The tile UV goes through the eye's affine
 // map (src/view_math.h: fill crop, convergence shift, selfie mirror, the turn that
 // makes the frame upright) to the eye's own UV in the RECTIFIED eye; outside 0..1
-// is the uncovered edge (black), and so is a tile point further from the tile's
-// centre than the eye's clip (rowS.w, rowT.w: Review's common window, the same
-// in both eyes). A RAW pair (flags.x == 2) is rectified here, as
+// is the uncovered edge (black), and so is a tile point further from the clip's
+// centre (clipC.xy: the picture's area's centre) than the eye's clip (rowS.w,
+// rowT.w: the common window and the picture's area, the same in both eyes). A RAW pair (flags.x == 2) is rectified here, as
 // it is sampled (shaders/rectify_map.glsl): one resample from the lens pixels to
 // the screen. Then into the eye's rectangle of its images, and NV12 or RGBA to RGB.
 //
@@ -22,11 +22,12 @@ layout(binding = 0) uniform sampler2D plane0; // Y (NV12) or RGBA
 layout(binding = 1) uniform sampler2D plane1; // interleaved CbCr (NV12)
 
 layout(push_constant) uniform Push {
-    vec4 rowS;    // half_s = dot(rowS.xyz, vec3(x, y, 1)); .w = clip: black where |x - 0.5| > it
-    vec4 rowT;    // half_t = dot(rowT.xyz, vec3(x, y, 1)); .w = clip: black where |y - 0.5| > it
+    vec4 rowS;    // half_s = dot(rowS.xyz, vec3(x, y, 1)); .w = clip: black where |x - clipC.x| > it
+    vec4 rowT;    // half_t = dot(rowT.xyz, vec3(x, y, 1)); .w = clip: black where |y - clipC.y| > it
     vec4 rect;    // .xy = the eye's offset in its images, .zw = its scale
     ivec4 flags;  // .x = 0 NV12 / 1 RGBA / 2 RAW NV12 (rectified here) / 3 clip NV12 (BT.709 limited), .y = 1 when the target is _SRGB,
                   // .z = how much darker the picture is drawn, 0 (as it is) .. 1024 (black): a camera switch's held frame and the fade back in
+    vec4 clipC;   // .xy = the clip's centre in tile UV (0.5, 0.5 unless the picture has an area of the canvas)
 } pc;
 
 struct Eye {
@@ -48,7 +49,7 @@ void main() {
     vec3 p = vec3(vUV, 1.0);
     vec2 h = vec2(dot(pc.rowS.xyz, p), dot(pc.rowT.xyz, p));
     if (any(lessThan(h, vec2(0.0))) || any(greaterThan(h, vec2(1.0))) ||
-        any(greaterThan(abs(vUV - vec2(0.5)), vec2(pc.rowS.w, pc.rowT.w)))) {
+        any(greaterThan(abs(vUV - pc.clipC.xy), vec2(pc.rowS.w, pc.rowT.w)))) {
         outColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }

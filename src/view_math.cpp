@@ -194,8 +194,11 @@ compute_view_mapping(const ViewParams &p)
 		out.a[4] = t.cy;
 		out.a[5] = t.c0;
 		out.source_half = half;
-		out.clip[0] = clip_x;
-		out.clip[1] = clip_y;
+		// clip_x / clip_y are fractions of the area: into tile units, about its centre.
+		out.clip[0] = clip_x * aw;
+		out.clip[1] = clip_y * ah;
+		out.clip_c[0] = ax + 0.5f * aw;
+		out.clip_c[1] = ay + 0.5f * ah;
 	}
 	return m;
 }
@@ -256,7 +259,7 @@ sample_source(const EyeSampling &e, float x, float y, float *s, float *t)
 {
 	const float hs = e.a[0] * x + e.a[1] * y + e.a[2];
 	const float ht = e.a[3] * x + e.a[4] * y + e.a[5];
-	if (std::fabs(x - 0.5f) > e.clip[0] || std::fabs(y - 0.5f) > e.clip[1]) {
+	if (std::fabs(x - e.clip_c[0]) > e.clip[0] || std::fabs(y - e.clip_c[1]) > e.clip[1]) {
 		return false;
 	}
 	if (hs < 0.0f || hs > 1.0f || ht < 0.0f || ht > 1.0f) {
