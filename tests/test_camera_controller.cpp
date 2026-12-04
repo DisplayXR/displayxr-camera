@@ -216,6 +216,32 @@ main()
 		d.on_closed(10);
 		CHECK(d.should_open(12.0)); // no reason came: a transient loss
 	}
+	std::printf("TRANSPORT_LOST (spec v9): reopened at once, no back-off, no unavailable card\n");
+	{
+		CameraController c = ready();
+		c.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		c.on_first_frame();
+		// The acquire saw the end first (grace), then the reason arrived.
+		c.on_stream_ended_reason_pending(10);
+		c.on_closed(10);
+		c.on_stream_ended(EndReason::TransportLost, 10.1);
+		CHECK(!c.should_open(10.55));
+		CHECK(c.should_open(10.6)); // the reopen guard only, not the 2 s grace nor a back-off
+		CHECK(c.phase() != CameraPhase::Unavailable);
+		// Repeated losses never grow a back-off (the app's transport policy limits flapping).
+		for (int i = 0; i < 5; i++) {
+			c.on_open_result(OpenResult::Ok, Facing::Rear, 20.0 + i);
+			c.on_stream_ended(EndReason::TransportLost, 20.0 + i);
+			c.on_closed(20.0 + i);
+		}
+		CHECK(c.should_open(24.5));
+		// The event first, then the close: the same.
+		CameraController d = ready();
+		d.on_open_result(OpenResult::Ok, Facing::Rear, 0);
+		d.on_stream_ended(EndReason::TransportLost, 5);
+		d.on_closed(5);
+		CHECK(d.should_open(5.5));
+	}
 
 	std::printf("consent: the waiting card says permission until a start succeeded\n");
 	{

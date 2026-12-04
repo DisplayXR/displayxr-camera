@@ -46,7 +46,8 @@ add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/capture_sweep.cpp
     ${REPO_ROOT}/src/capture_list.cpp
     ${REPO_ROOT}/src/review_model.cpp
-    ${REPO_ROOT}/src/review_media.cpp)
+    ${REPO_ROOT}/src/review_media.cpp
+    ${REPO_ROOT}/src/gpu_frames.cpp)
 target_include_directories(dxrcam_core PUBLIC ${REPO_ROOT}/src ${REPO_ROOT}/shaders)
 target_include_directories(dxrcam_core PRIVATE ${REPO_ROOT}/third_party/stb)
 # The format library (DisplayXR/displayxr-media): the capture metadata is written with it.
@@ -65,7 +66,7 @@ foreach(t test_convergence test_near_meter test_view_math test_screen_layout tes
          test_camera_modes test_focus test_rate_limit test_pair_sync test_clip_cadence
          test_refinement test_capture_geometry test_capture_meta test_recording test_thumbnail
          test_still_logic test_capture_settings test_capture_sweep test_capture_list test_review_model test_review_media test_deferred_release
-         test_shutter_blink)
+         test_shutter_blink test_gpu_frames)
     add_executable(${t} ${t}.cpp)
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})

@@ -206,6 +206,12 @@ CameraController::on_stream_ended(EndReason r, double now)
 	switch (r) {
 	case EndReason::UserStopped: block_ = Block::UserStopped; break;
 	case EndReason::Disabled: block_ = Block::Disabled; break;
+	case EndReason::TransportLost:
+		// Reopen as after any close (kMinReopen), overriding the grace an ended
+		// acquire set while its reason was unknown.
+		wait_ = Wait::None;
+		next_open_ = now + kMinReopen;
+		break;
 	case EndReason::SourceLost:
 	case EndReason::SourceBusy:
 	case EndReason::Other:
