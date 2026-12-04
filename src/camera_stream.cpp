@@ -2129,6 +2129,9 @@ CameraStream::run()
 				uint8_t buf[64];
 				while (read(wake_fd_, buf, sizeof(buf)) > 0) {
 				}
+				if ((pfd[0].revents & POLLIN) != 0) {
+					gpu_held_.frame_published(); // a refused acquire may be retried (HeldFrames)
+				}
 				if ((pfd[1].revents & POLLIN) != 0) {
 					while (read(self_wake_[0], buf, sizeof(buf)) > 0) {
 					}
@@ -2167,7 +2170,7 @@ CameraStream::run()
 		if (gpu_ && !gpu_held_.may_acquire()) {
 			// At the hold budget (or the runtime said LIMIT_REACHED): no acquire until
 			// a release, which wakes this thread. Never a retry loop.
-			if (gpu_held_.blocked() && gpu_held_.held() == 0) {
+			if (gpu_held_.stuck()) {
 				// The runtime refuses with nothing of ours held: we cannot make progress.
 				LOGW("camera: LIMIT_REACHED with no frame held by the app: GPU buffers unusable on this stream");
 				policy_.unusable(mono_s(), false);

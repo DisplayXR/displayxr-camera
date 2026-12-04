@@ -157,12 +157,14 @@ HeldFrames::reset(uint32_t max_held)
 	held_.clear();
 	max_ = max_held;
 	blocked_ = false;
+	empty_refusals_ = 0;
 }
 
 void
 HeldFrames::acquired(uint64_t frame_index)
 {
 	held_.push_back(frame_index);
+	empty_refusals_ = 0;
 }
 
 bool

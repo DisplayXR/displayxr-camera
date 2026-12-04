@@ -184,6 +184,38 @@ test_held_frames()
 	CHECK(h.limit_refusals() == 1);
 	CHECK(h.released(11));
 	CHECK(h.may_acquire());
+	// ... or until the next published frame: the runtime counts a frame released
+	// behind a release fence as held until the fence signals (the device deadlock:
+	// one frame on screen + one behind a fence, refused, nothing ever released).
+	h.acquired(12);
+	h.limit_reached();
+	CHECK(!h.may_acquire());
+	h.frame_published();
+	CHECK(h.may_acquire());
+	CHECK(!h.stuck());
+	// At maxHeldFrames by our own count a published frame changes nothing.
+	h.acquired(13);
+	CHECK(!h.may_acquire());
+	h.frame_published();
+	CHECK(!h.may_acquire());
+	CHECK(h.released(13));
+	// Refused with nothing held: stuck only after kStuckRefusals refusals in a row,
+	// each after a published frame; an acquire in between starts the count again.
+	CHECK(h.released(12));
+	for (uint32_t i = 0; i + 1 < HeldFrames::kStuckRefusals; i++) {
+		h.limit_reached();
+		CHECK(!h.stuck());
+		h.frame_published();
+	}
+	h.acquired(14);
+	CHECK(h.released(14));
+	h.limit_reached();
+	CHECK(!h.stuck());
+	for (uint32_t i = 1; i < HeldFrames::kStuckRefusals; i++) {
+		h.frame_published();
+		h.limit_reached();
+	}
+	CHECK(h.stuck());
 	h.acquired(12);
 	h.reset(1); // a new stream: the runtime reclaimed the old one's frames
 	CHECK(h.held() == 0 && h.may_acquire());

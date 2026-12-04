@@ -129,8 +129,17 @@ fallback_reason_name(uint32_t reason);
 /*!
  * The frames this stream holds (acquired, not yet released), against the
  * granted maxHeldFrames. The worker acquires only while may_acquire(); a
- * LIMIT_REACHED from the runtime blocks acquiring until a release (no spinning
- * on a refused acquire). One per stream: reset() at every start.
+ * LIMIT_REACHED from the runtime blocks acquiring until a release or the next
+ * published frame (no spinning on a refused acquire). One per stream: reset()
+ * at every start.
+ *
+ * Why the next published frame unblocks too: the runtime may count a frame
+ * released with a release fence as held until that fence signals, which the
+ * app is never told about. With one frame on screen (released only when a
+ * newer frame replaces it) and one released behind a fence, waiting for "our"
+ * next release would wait forever. So a refusal while we hold fewer than
+ * maxHeldFrames is retried at the next frame wake: at most one refused
+ * acquire per published frame.
  */
 class HeldFrames
 {
@@ -153,7 +162,27 @@ public:
 	{
 		blocked_ = true;
 		limit_refusals_++;
+		if (held_.empty()) {
+			empty_refusals_++;
+		}
 	}
+	//! The stream's wake fired (a frame was published): a refusal while we hold
+	//! fewer than maxHeldFrames may be retried now (see the class comment).
+	void
+	frame_published()
+	{
+		if (held_.size() < max_) {
+			blocked_ = false;
+		}
+	}
+	//! Refused again and again with nothing of ours held: the runtime will not
+	//! give this stream frames (each refusal came after a published frame).
+	bool
+	stuck() const
+	{
+		return blocked_ && held_.empty() && empty_refusals_ >= kStuckRefusals;
+	}
+	static constexpr uint32_t kStuckRefusals = 30; //!< ~0.5 s of published frames
 	uint32_t
 	held() const
 	{
@@ -180,6 +209,7 @@ private:
 	uint32_t max_ = 0;
 	bool blocked_ = false;
 	uint64_t limit_refusals_ = 0;
+	uint32_t empty_refusals_ = 0; //!< consecutive refusals with nothing held (reset by an acquire)
 };
 
 // ---------------------------------------------------------------------------
