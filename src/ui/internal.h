@@ -47,6 +47,7 @@ constexpr Color accent = rgb(0xF5C542);
 constexpr Color record = rgb(0xFF453A);
 constexpr Color warn = rgb(0xFF9F0A);
 constexpr Color grid = rgb(0xFFFFFF, 0.28f);
+constexpr Color mat = rgb(0x000000);                 // beside a framed picture (opaque)
 constexpr Color divider = rgb(0xFFFFFF, 0.10f);
 constexpr Color clear = {0, 0, 0, 0};
 }  // namespace tok

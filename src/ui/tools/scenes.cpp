@@ -148,6 +148,27 @@ std::vector<Scene> scenes()
 		v.push_back({"ProSizes", "", "Pro", s});
 	}
 	{
+		// The whole 4:3 picture, framed beside the rail on the 16:10 tablet
+		// (1066.7 of 1280 dp wide, against the rail), the shape button "4:3".
+		State s = main_state();
+		s.shape_label = "4:3";
+		s.shape_fill = false;
+		s.framed = true;
+		s.frame_w = (800.0f * 4 / 3) / 1280.0f;
+		s.frame_x = (1280.0f - 132.0f) / 1280.0f - s.frame_w;
+		s.frame_y = 0, s.frame_h = 1;
+		s.pro.grid = true;
+		v.push_back({"MainWhole", "", "Main", s});
+	}
+	{
+		// The picture fills the screen and the photo is cut to it: "16:10".
+		State s = main_state();
+		s.shape_label = "16:10";
+		s.shape_fill = true;
+		s.capture_text = "4096 \xC3\x97 2560 per eye";
+		v.push_back({"MainFill", "", "Main", s});
+	}
+	{
 		// A device with a front pair only (a phone): no flip button.
 		State s = main_state();
 		s.camera_name = "Front camera";

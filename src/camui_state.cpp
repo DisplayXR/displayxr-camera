@@ -40,13 +40,31 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.thumbnail_serial = host.thumbnail_serial;
 	s.shutter_veil = host.shutter_veil;
 	s.notice = host.notice;
-	// The chip shows the size the NEXT photo or clip will have (capture_settings.h).
+	// The chip shows the size the NEXT photo or clip will have (capture_settings.h),
+	// cut to the screen's shape when the viewfinder fills it.
+	const bool photo_mode = host.mode == camui::Mode::Photo;
+	const float canvas_aspect = host.canvas_h > 0 ? (float)host.canvas_w / (float)host.canvas_h : 0.0f;
 	{
 		uint32_t w = 0, h = 0;
-		next_capture_size(host.mode == camui::Mode::Photo, host.sizes, in.sizes, &w, &h);
+		next_capture_size(photo_mode, host.sizes, in.sizes, &w, &h,
+		                  capture_crop_aspect(host.sizes, photo_mode, canvas_aspect));
 		if (w > 0) {
 			s.capture_text = format_per_eye(w, h);
 		}
+	}
+	// The shape button: only when the screen's shape is not the camera's own
+	// (else both shapes are one picture). It reads the shape in force.
+	if (in.sizes.stream.w > 0 && canvas_aspect > 0.0f) {
+		const std::string whole = shape_label(in.sizes.stream.w, in.sizes.stream.h);
+		const std::string fill = shape_label(host.canvas_w, host.canvas_h);
+		if (whole != fill) {
+			s.shape_fill = host.sizes.shape == PictureShape::Fill;
+			s.shape_label = s.shape_fill ? fill : whole;
+		}
+	}
+	s.framed = host.framed && host.frame.w > 0 && host.frame.h > 0;
+	if (s.framed) {
+		s.frame_x = host.frame.x, s.frame_y = host.frame.y, s.frame_w = host.frame.w, s.frame_h = host.frame.h;
 	}
 
 	// Reticle: canvas -> the UI's picture rect; hidden when it falls outside.

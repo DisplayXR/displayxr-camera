@@ -42,9 +42,99 @@ base()
 	return p;
 }
 
+#define CHECK_NEAR_T(a, b, tol)                                                                                        \
+	do {                                                                                                           \
+		const double _a = (a), _b = (b);                                                                       \
+		if (!(std::fabs(_a - _b) <= (tol))) {                                                                  \
+			std::printf("  FAIL %s:%d: %s = %.6f, expected %.6f\n", __FILE__, __LINE__, #a, _a, _b);       \
+			g_fail++;                                                                                      \
+		}                                                                                                      \
+	} while (0)
+
+// The picture laid out in a part of the canvas (the whole picture beside the rail).
+static void
+test_area()
+{
+	// A 4:3 eye fitted in a 4:3 area of a 16:10 canvas, against the right-hand rail.
+	ViewParams p;
+	p.eye_w = 1920, p.eye_h = 1440;
+	p.canvas_aspect = 1.6f;
+	p.fit = true;
+	p.area.w = (4.0f / 3.0f) / 1.6f;
+	p.area.x = 0.9f - p.area.w;
+	const ViewMapping m = compute_view_mapping(p);
+	CHECK_NEAR_T(m.visible_u, 1.0, 1e-5);
+	CHECK_NEAR_T(m.visible_v, 1.0, 1e-5);
+	// The area's corners are the picture's corners; outside it there is no picture.
+	float s = 0, t = 0;
+	CHECK(sample_source(m.eye[0], p.area.x + 1e-4f, 1e-4f, &s, &t));
+	CHECK_NEAR_T(s, 0.0, 1e-3); // the left half's left edge
+	CHECK_NEAR_T(t, 0.0, 1e-3);
+	CHECK(sample_source(m.eye[0], p.area.x + p.area.w - 1e-4f, 1.0f - 1e-4f, &s, &t));
+	CHECK_NEAR_T(s, 0.5, 1e-3);
+	CHECK_NEAR_T(t, 1.0, 1e-3);
+	CHECK(sample_source(m.eye[1], p.area.x + p.area.w * 0.5f, 0.5f, &s, &t));
+	CHECK_NEAR_T(s, 0.75, 1e-4); // the right half's centre
+	CHECK(!sample_source(m.eye[0], p.area.x - 0.01f, 0.5f, &s, &t));
+	CHECK(!sample_source(m.eye[0], p.area.x + p.area.w + 0.01f, 0.5f, &s, &t));
+	// Taps and the reticle go through the area both ways; with a convergence and a mirror too.
+	for (int k = 0; k < 4; k++) {
+		ViewParams q = p;
+		q.convergence = (k & 1) ? 0.02f : 0.0f;
+		q.mirror = (k & 2) != 0;
+		float u = 0, v = 0, cx = 0, cy = 0;
+		canvas_to_upright_left(q, q.area.x + q.area.w * 0.25f, 0.75f, &u, &v);
+		CHECK_NEAR_T(v, 0.75, 1e-5);
+		CHECK_NEAR_T(u, (q.mirror ? 0.75 : 0.25) + 0.5 * q.convergence, 1e-5);
+		upright_left_to_canvas(q, u, v, &cx, &cy);
+		CHECK_NEAR_T(cx, q.area.x + q.area.w * 0.25f, 1e-5);
+		CHECK_NEAR_T(cy, 0.75, 1e-5);
+		// A point of the canvas beside the area is outside the picture.
+		canvas_to_upright_left(q, q.area.x - 0.05f, 0.5f, &u, &v);
+		CHECK(u < 0.0f || u > 1.0f);
+	}
+	// The viewfinder's edge crop in an area off the canvas's centre (the 4:3
+	// framing): the enlarged picture stays inside the area in BOTH eyes, and a
+	// convergence past the crop narrows the area the same in both eyes.
+	for (int k = 0; k < 2; k++) {
+		ViewParams q = p;
+		q.edge_crop = kViewfinderEdgeCrop;
+		q.convergence = k == 0 ? 0.02f : 0.08f;
+		const ViewMapping mq = compute_view_mapping(q);
+		CHECK(mq.edge_crop > 0.0f);
+		for (int e = 0; e < 2; e++) {
+			CHECK(!sample_source(mq.eye[e], q.area.x - 1e-3f, 0.5f, &s, &t));
+			CHECK(!sample_source(mq.eye[e], q.area.x + q.area.w + 1e-3f, 0.5f, &s, &t));
+			CHECK(sample_source(mq.eye[e], q.area.x + q.area.w * 0.5f, 0.5f, &s, &t));
+		}
+		// Where one eye has picture the other has it too (no strip seen by one eye).
+		for (int i = 1; i < 200; i++) {
+			const float x = q.area.x + q.area.w * (float)i / 200.0f;
+			const bool l = sample_source(mq.eye[0], x, 0.5f, &s, &t);
+			const bool r = sample_source(mq.eye[1], x, 0.5f, &s, &t);
+			CHECK(l == r);
+		}
+	}
+	// The default area is the whole canvas: the mapping is what it was.
+	ViewParams d;
+	d.eye_w = 1920, d.eye_h = 1440;
+	d.canvas_aspect = 1.6f;
+	const ViewMapping md = compute_view_mapping(d);
+	CHECK_NEAR_T(md.visible_u, 1.0, 1e-6);
+	CHECK_NEAR_T(md.visible_v, (4.0 / 3.0) / 1.6, 1e-6); // fill: 83.3 % of the picture's height shows
+	CHECK_NEAR_T(md.eye[0].a[0], 1.0, 1e-6);
+	CHECK_NEAR_T(md.eye[0].a[4], (4.0 / 3.0) / 1.6, 1e-6);
+	// What the filling viewfinder shows is what aspect_window stores: rows 1/12 .. 11/12 of the eye.
+	CHECK(sample_source(md.eye[0], 0.5f, 0.0f, &s, &t));
+	CHECK_NEAR_T(t, 120.0 / 1440.0, 1e-5);
+	CHECK(sample_source(md.eye[0], 0.5f, 1.0f, &s, &t));
+	CHECK_NEAR_T(t, 1320.0 / 1440.0, 1e-5);
+}
+
 int
 main()
 {
+	test_area();
 	std::printf("orientation (Camera2 rule)\n");
 	// The tablet NP02J (portrait-natural, used landscape): rear pair reported 90,
 	// held landscape both ways.

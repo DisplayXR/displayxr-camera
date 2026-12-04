@@ -151,6 +151,21 @@ struct State {
 	// (it knows when the camera's stream is past the still).
 	float shutter_veil = 0.0f;
 
+	// The picture shape button (appended; rail, after the pro button): its
+	// label is the shape the next photo has, "4:3" (the camera's whole picture)
+	// or "16:10" (the picture fills the screen and the photo is cut to it); a
+	// tap emits SetPictureShape with the other one. Empty = no button. Hidden
+	// in Video mode and while recording (a clip always fills the screen).
+	std::string shape_label;
+	bool shape_fill = false;             // the shape in force: false whole picture, true fill
+	// Whole-picture framing (appended): the host shows the camera's whole
+	// picture inside this rect (fractions of the surface, y down) and nothing
+	// of it is cut. The UI then paints everything outside the rect opaque
+	// (the rail included: controls sit beside the picture, not over it), and
+	// the grid divides the frame. false: the picture fills the surface.
+	bool framed = false;
+	float frame_x = 0, frame_y = 0, frame_w = 1, frame_h = 1;
+
 	ReticleState reticle;
 	DepthMeterState meter;
 	WarningState warning;
@@ -196,6 +211,7 @@ enum class IntentKind {
 	CancelDelete,       // the confirmation card's Cancel
 	SetPhotoSize,       // value: (int)PhotoSize
 	SetVideoSize,       // value: (int)VideoSize
+	SetPictureShape,    // value: 0 whole picture, 1 fill the screen
 };
 
 // Slider gestures: Begin, Change..., then End (commit) or Cancel (the touch
@@ -349,6 +365,7 @@ enum ControlId : int {
 	kCtlBlurSlider, kCtlReviewPlaneSlider, kCtlScrubSlider,
 	kCtlReviewPrev, kCtlReviewNext, kCtlPlayPause, kCtlDeleteConfirm, kCtlDeleteCancel,
 	kCtlPhotoFull, kCtlPhotoFast, kCtlVideoFull, kCtlVideoSmooth,
+	kCtlShape,
 	kCtlCount
 };
 

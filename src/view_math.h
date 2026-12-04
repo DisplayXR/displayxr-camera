@@ -118,14 +118,17 @@ stereo_screen_class(int32_t frame_orientation_deg, bool natural_portrait);
 
 //! One displayed eye's sampling: half_uv = (a0*x + a1*y + a2, a3*x + a4*y + a5)
 //! for tile UV (x, y); outside [0,1]^2 = black (an uncovered edge), and so is
-//! a tile point further than clip[] from the tile's centre (|x - 0.5| > clip[0]
-//! or |y - 0.5| > clip[1]; 0.5 = the whole tile). The clip is the SAME in both
-//! eyes: what it blacks out is black for both, on the glass.
+//! a tile point further than clip[] from clip_c (|x - clip_c[0]| > clip[0]
+//! or |y - clip_c[1]| > clip[1]; centre 0.5 and 0.5 = the whole tile). clip_c
+//! is the centre of the picture's area (ViewParams::area), so the clip also
+//! keeps the picture inside an area that is not the whole canvas. The clip is
+//! the SAME in both eyes: what it blacks out is black for both, on the glass.
 struct EyeSampling
 {
 	float a[6];
 	uint32_t source_half; //!< 0 = the left half of the SBS frame, 1 = the right half
-	float clip[2] = {0.5f, 0.5f};
+	float clip[2] = {0.5f, 0.5f};   //!< half extents, tile units
+	float clip_c[2] = {0.5f, 0.5f}; //!< centre, tile units
 };
 
 /*!
@@ -172,6 +175,12 @@ constexpr float kViewfinderEdgeCrop = 0.04f;
 float
 edge_crop_for(float c);
 
+//! A rectangle of the canvas, as fractions of it (y down).
+struct CanvasRect
+{
+	float x = 0, y = 0, w = 1, h = 1;
+};
+
 struct ViewParams
 {
 	uint32_t eye_w = 0, eye_h = 0;   //!< one half of the source frame, pixels
@@ -193,6 +202,12 @@ struct ViewParams
 	//! frame for the excess. Display only; ignored after a quarter turn (no
 	//! stereo, no shift).
 	float edge_crop = -1.0f;
+	//! The part of the canvas the picture is laid out in (fill or fit happens
+	//! inside it; the rest of the canvas is black). The whole canvas by
+	//! default. The viewfinder's whole-picture framing puts the picture beside
+	//! the controls with it (picture_frame.h). @c canvas_aspect stays the
+	//! whole canvas's.
+	CanvasRect area;
 };
 
 struct ViewMapping
@@ -201,7 +216,7 @@ struct ViewMapping
 	bool stereo = true;   //!< false: the turned pair is stacked (90/270), both eyes show one lens
 	float upright_w = 0;  //!< upright eye size, pixels
 	float upright_h = 0;
-	float visible_u = 1;  //!< fraction of the upright eye width the canvas shows (fill + centre crop; > 1 with fit), the edge crop included
+	float visible_u = 1;  //!< fraction of the upright eye width the picture's area shows (fill + centre crop; > 1 with fit), the edge crop included
 	float visible_v = 1;  //!< same, height
 	float edge_crop = 0;  //!< the enlargement applied, as w of 1 / (1 - w) (0 when off or covered by spare width)
 };

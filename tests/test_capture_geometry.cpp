@@ -441,9 +441,99 @@ test_portrait_session()
 	CHECK(s.cyFrac && std::fabs(*s.cyFrac - 640.1 / 1280.0) < 1e-4);
 }
 
+// The part of an eye a filling viewfinder shows: one centred window, both eyes.
+static void
+test_aspect_window()
+{
+	// The tablet's rear Full still on the 16:10 screen: 4096x3072 -> 4096x2560, 256 rows off each end.
+	StoredWindow w = aspect_window(4096, 3072, 1.6);
+	CHECK(w.out_w == 4096 && w.out_h == 2560);
+	CHECK_NEAR(w.crop_x, 0.0, 1e-9);
+	CHECK_NEAR(w.crop_y, 256.0, 1e-9);
+	CHECK_NEAR(w.scale, 1.0, 1e-12);
+	// The float the app has (2560 / 1600 as a float) gives the same.
+	w = aspect_window(4096, 3072, (double)(2560.0f / 1600.0f));
+	CHECK(w.out_w == 4096 && w.out_h == 2560);
+	w = aspect_window(1920, 1440, 1.6);
+	CHECK(w.out_w == 1920 && w.out_h == 1200 && w.crop_y == 120.0);
+	w = aspect_window(1280, 960, 1.6);
+	CHECK(w.out_w == 1280 && w.out_h == 800 && w.crop_y == 80.0);
+	// No shape, or the eye's own: the whole eye.
+	w = aspect_window(4096, 3072, 0);
+	CHECK(w.out_w == 4096 && w.out_h == 3072 && w.crop_x == 0 && w.crop_y == 0);
+	w = aspect_window(4096, 3072, 4.0 / 3.0);
+	CHECK(w.out_w == 4096 && w.out_h == 3072 && w.crop_y == 0);
+	// An eye wider than the screen (a 16:9 eye on a 16:10 screen): the sides go, evenly, even width.
+	w = aspect_window(1280, 720, 1.6);
+	CHECK(w.out_w == 1152 && w.out_h == 720);
+	CHECK_NEAR(w.crop_x, 64.0, 1e-9);
+	// A portrait eye on a taller portrait screen (9:16 on 9:20): the sides go.
+	w = aspect_window(720, 1280, 1080.0 / 2400.0);
+	CHECK(w.out_w == 576 && w.out_h == 1280 && w.crop_x == 72.0);
+
+	// BOTH eyes get the same window: a stored pixel reads the same rectified
+	// (x, y) in the left and in the right eye, so rows stay aligned and a point
+	// at infinity keeps one x (FORMAT.md section 0), also after a half turn.
+	const StoredWindow c = aspect_window(4096, 3072, 1.6);
+	for (bool turn : {false, true}) {
+		const EyeMap l = stored_eye_map(0, c, turn), r = stored_eye_map(1, c, turn);
+		CHECK(l.src_eye != r.src_eye);
+		CHECK(l.ax == r.ax && l.bx == r.bx && l.ay == r.ay && l.by == r.by);
+	}
+	// The window is the centre of the eye: stored (0, 0) is rectified (0, 256); the last row 2815.
+	const EyeMap m = stored_eye_map(0, c, false);
+	CHECK_NEAR(m.ax * 0 + m.bx, 0.0, 1e-4);
+	CHECK_NEAR(m.ay * 0 + m.by, 256.0, 1e-4);
+	CHECK_NEAR(m.ay * 2559 + m.by, 2815.0, 1e-3);
+	// The stored pinhole: the focal length unchanged, cy moved by the rows cut; FocalFrac (fx / W) unchanged.
+	Rectification rc;
+	rc.valid = true;
+	rc.width = 4096, rc.height = 3072;
+	rc.f = 3000, rc.cx = 2040, rc.cy = 1530;
+	const Pinhole whole = stored_pinhole(rc, full_window(4096, 3072), false), cut = stored_pinhole(rc, c, false);
+	CHECK(cut.valid && cut.w == 4096 && cut.h == 2560);
+	CHECK_NEAR(cut.fx, whole.fx, 1e-9);
+	CHECK_NEAR(cut.cx, whole.cx, 1e-9);
+	CHECK_NEAR(cut.cy, whole.cy - 256.0, 1e-9);
+	// Disparities are fractions of the eye's WIDTH: unchanged when only rows are cut, larger when the sides are.
+	CHECK_NEAR(window_disparity_scale(c, 4096), 1.0, 1e-12);
+	CHECK_NEAR(disparity_scale(whole, cut), 1.0, 1e-12);
+	CHECK_NEAR(window_disparity_scale(aspect_window(1280, 720, 1.6), 1280), 1280.0 / 1152.0, 1e-12);
+}
+
+// A clip: cut to the screen's shape first, then the encoder's limits.
+static void
+test_layout_shape()
+{
+	VideoLimits lim;
+	SbsLayout l = choose_sbs_layout(1920, 1440, lim, 1.6);
+	CHECK(l.valid && l.eye_w == 1920 && l.eye_h == 1200 && l.width == 3840 && l.height == 1200);
+	CHECK(!l.scaled && l.cropped);
+	CHECK_NEAR(l.window.crop_y, 120.0, 1e-9);
+	CHECK_NEAR(l.window.crop_x, 0.0, 1e-9);
+	l = choose_sbs_layout(1280, 960, lim, 1.6);
+	CHECK(l.valid && l.eye_w == 1280 && l.eye_h == 800 && !l.scaled);
+	// No shape: as before.
+	l = choose_sbs_layout(1920, 1440, lim);
+	CHECK(l.valid && l.eye_w == 1920 && l.eye_h == 1440 && !l.cropped);
+	// A cut eye too large for the encoder: scaled after the cut, the window still centred on the eye.
+	l = choose_sbs_layout(4096, 3072, lim, 1.6);
+	CHECK(l.valid && l.scaled && l.cropped);
+	CHECK((uint64_t)l.width * l.height <= lim.max_pixels);
+	CHECK_NEAR((double)l.eye_w / l.eye_h, 1.6, 0.01);
+	CHECK_NEAR(l.window.crop_y + l.eye_h / l.window.scale * 0.5, 1536.0, 1e-6);
+	CHECK_NEAR(l.window.crop_x + l.eye_w / l.window.scale * 0.5, 2048.0, 1e-6);
+	// The 16-aligned retry keeps the shape cut: 1200 -> 1200 (already a multiple), 800 -> 800.
+	lim.align = 16;
+	l = choose_sbs_layout(1920, 1440, lim, 1.6);
+	CHECK(l.eye_w == 1920 && l.eye_h == 1200);
+}
+
 int
 main()
 {
+	test_aspect_window();
+	test_layout_shape();
 	test_raw_turn();
 	test_rect_turn();
 	test_still();

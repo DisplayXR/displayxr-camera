@@ -134,6 +134,7 @@ const TextStyle chip3d{12, 700, 0.04f, tok::ground};
 const TextStyle chip{12, 500, 0, tok::ink};
 const TextStyle seg_rail_on{12, 700, 0.06f, tok::ground, false};
 const TextStyle seg_rail_off{12, 600, 0.06f, tok::ink, false};
+const TextStyle shape{12, 700, 0, tok::ink, false};
 const TextStyle meter{11, 600, 0.06f, tok::ink};
 const TextStyle reticle{12, 600, 0, tok::accent};
 const TextStyle hint{13, 500, 0, tok::ink};
@@ -198,6 +199,8 @@ struct Pt {
 //   2  thumbnail 48
 //   3  the pro button leaves the rail for the picture's top-right corner
 //   4  the thumbnail leaves the rail for the picture's bottom-right corner
+//   5  the picture shape button (when there is one) leaves the rail too, for
+//      the picture's right edge under the pro button
 struct RailLayout {
 	bool portrait = false;
 	int stage = 0;
@@ -205,6 +208,8 @@ struct RailLayout {
 	float pad = 24, gap = 22, thumb = 60;
 	bool pro_in_rail = true, thumb_in_rail = true;
 	Rect pro, thumb_r;
+	bool has_shape = false, shape_in_rail = true;
+	Pt shape;           // the picture shape button (48 round), after the pro button
 	Rect seg;           // segmented mode switch container
 	float seg_bw = 0;   // one segment button's length along the switch
 	Pt shutter_idle, shutter_rec, flip, pwr, pause;
@@ -402,6 +407,7 @@ void Ui::Impl::fire(int id, const State &st)
 	case kCtlPhotoFast: emit(IntentKind::SetPhotoSize, (float)PhotoSize::Fast); break;
 	case kCtlVideoFull: emit(IntentKind::SetVideoSize, (float)VideoSize::Full); break;
 	case kCtlVideoSmooth: emit(IntentKind::SetVideoSize, (float)VideoSize::Smooth); break;
+	case kCtlShape: emit(IntentKind::SetPictureShape, st.shape_fill ? 0.0f : 1.0f); break;
 	case kCtlWarningAction: emit(IntentKind::WarningAction); break;
 	case kCtlCameraCardAction: emit(IntentKind::CameraCardAction); break;
 	case kCtlBack: emit(IntentKind::Back); break;
@@ -666,6 +672,7 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 	// and the shutter only, centred the same way.
 	const float flip_len = st.can_flip ? lay::kRound : 0.0f;
 	RailLayout r;
+	r.has_shape = !st.shape_label.empty();
 	float W_ = W(), H_ = H();
 	r.portrait = H_ > W_;
 	r.rail = r.portrait ? Rect{0, H_ - lay::kRail, W_, lay::kRail} : Rect{W_ - lay::kRail, 0, lay::kRail, H_};
@@ -678,20 +685,23 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 
 	struct Stage {
 		float pad, gap, thumb;
-		bool pro_in, thumb_in;
-	} stages[5] = {{24, 22, 60, true, true}, {12, 12, 60, true, true}, {12, 12, 48, true, true},
-	               {12, 12, 48, false, true}, {12, 12, 48, false, false}};
-	for (int i = 0; i < 5; i++) {
+		bool pro_in, thumb_in, shape_in;
+	} stages[6] = {{24, 22, 60, true, true, true},   {12, 12, 60, true, true, true},
+	               {12, 12, 48, true, true, true},   {12, 12, 48, false, true, true},
+	               {12, 12, 48, false, false, true}, {12, 12, 48, false, false, false}};
+	for (int i = 0; i < 6; i++) {
 		const Stage &sg = stages[i];
 		float group = std::max(seg_len + sg.gap + lay::kShutter + (st.can_flip ? sg.gap + flip_len : 0.0f),
 		                       lay::kRound + sg.gap + lay::kShutter + sg.gap + lay::kRound);
-		float need = 2 * sg.pad + (sg.pro_in ? lay::kRound + sg.gap : 0) + group + (sg.thumb_in ? sg.gap + sg.thumb : 0);
+		float need = 2 * sg.pad + (sg.pro_in ? lay::kRound + sg.gap : 0) + (r.has_shape && sg.shape_in ? lay::kRound + sg.gap : 0) +
+		             group + (sg.thumb_in ? sg.gap + sg.thumb : 0);
 		r.stage = i;
 		r.pad = sg.pad;
 		r.gap = sg.gap;
 		r.thumb = sg.thumb;
 		r.pro_in_rail = sg.pro_in;
 		r.thumb_in_rail = sg.thumb_in;
+		r.shape_in_rail = sg.shape_in;
 		if (need <= len) break;
 	}
 
@@ -707,6 +717,15 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 	// Stage 0 is the mock-up's space-between: the group centred between the
 	// pro button and the thumbnail.
 	float s_idle = a - (r.pro_in_rail ? r.gap : 0) + ((b + (r.thumb_in_rail ? r.gap : 0)) - (a - (r.pro_in_rail ? r.gap : 0)) - g_idle) * 0.5f;
+	if (r.has_shape && r.shape_in_rail) {
+		// The shape button follows the pro button. The group keeps the
+		// mock-up's place while a gap is left before it; else it is centred
+		// in what the button leaves.
+		float c0 = r.pad + (r.pro_in_rail ? lay::kRound + r.gap : 0);
+		r.shape = at(c0 + lay::kRound * 0.5f);
+		float lo = c0 + lay::kRound, hi = b + (r.thumb_in_rail ? r.gap : 0);
+		if (s_idle < lo + r.gap) s_idle = std::max(lo + r.gap, lo + (hi - lo - g_idle) * 0.5f);
+	}
 	float s_rec = a - (r.pro_in_rail ? r.gap : 0) + ((b + (r.thumb_in_rail ? r.gap : 0)) - (a - (r.pro_in_rail ? r.gap : 0)) - g_rec) * 0.5f;
 	if (r.portrait) {
 		r.seg = {s_idle, cross - 26, seg_len, 52};
@@ -726,6 +745,7 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 	} else {
 		r.pro = {r.pic.x + r.pic.w - 16 - 48, r.pic.y + 16, 48, 48};
 	}
+	if (r.has_shape && !r.shape_in_rail) r.shape = {r.pro.x + 24, r.pro.y + 48 + 12 + 24};
 	if (r.thumb_in_rail) {
 		Pt c = at(len - r.pad - r.thumb * 0.5f);
 		r.thumb_r = {c.x - r.thumb * 0.5f, c.y - r.thumb * 0.5f, r.thumb, r.thumb};
@@ -1149,6 +1169,7 @@ void Ui::Impl::warning_card(Painter &p, const State &st)
 	if (reticle_shown) avoid.push_back(reticle_rect);
 	if (rec_shown) avoid.push_back(rec_pill_rect);
 	if (!L.pro_in_rail) avoid.push_back(L.pro);
+	if (L.has_shape && !L.shape_in_rail) avoid.push_back({L.shape.x - 24, L.shape.y - 24, 48, 48});
 	if (!L.thumb_in_rail) avoid.push_back(L.thumb_r);
 	float beside = meter_rect.w > 0 ? meter_rect.x + meter_rect.w + 12 : pic.x + 16;
 	float right_of_thumb = L.thumb_in_rail ? pic.x + pic.w - 16 : L.thumb_r.x - 12;
@@ -1354,6 +1375,20 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 		} else {
 			p.rrect(r, 14, rgb(0xFFFFFF, 0.06f), rgb(0xFFFFFF, 0.35f), 2);
 		}
+	}
+	// Picture shape: a round control reading the shape in force ("4:3",
+	// "16:10"); photo mode only (a clip always fills the screen).
+	if (R.has_shape && (R.shape_in_rail || !panel_covers_pro)) {
+		p.alpha = pa * (1 - rec) * (1 - vid);
+		float pr = press_anim(kCtlShape).value(t);
+		Color base = R.shape_in_rail ? rgb(0xFFFFFF, 0.12f + 0.12f * pr) : mix(tok::scrim, rgb(0x2A2B30, 0.9f), pr);
+		p.circle(R.shape.x, R.shape.y, lay::kRound, base);
+		std::string label = fit(st.shape_label, ts::shape, lay::kRound - 8);
+		float tw = text.measure(label, ts::shape);
+		p.owner = kCtlShape;
+		p.text(R.shape.x - tw * 0.5f, R.shape.y - lh(12) * 0.5f, label, ts::shape);
+		p.owner = 0;
+		if (idle && st.mode == Mode::Photo) p.hit(kCtlShape, {R.shape.x - 24, R.shape.y - 24, 48, 48});
 	}
 	// Mode switch: rgba(.1) r14 pad 4 gap 4; buttons 44 r10; PHOTO/VIDEO 12
 	// caps +.06em, 700 on white / 600 off. Vertical in landscape.
@@ -1617,6 +1652,21 @@ void Ui::Impl::paint_viewfinder(Painter &p, const State &st, double t)
 	picture = {pic.x * s, pic.y * s, pic.w * s, pic.h * s};
 	bool live = st.camera_status == CameraStatus::Live;
 
+	// Whole-picture framing: the picture is shown whole inside the frame;
+	// everything else is opaque (the rail too, its scrim then over black), so
+	// the controls sit beside the picture and the frame's edges are at the
+	// screen plane in both eyes.
+	Rect frame = pic;
+	if (st.framed && st.frame_w > 0 && st.frame_h > 0) {
+		float W_ = W(), H_ = H();
+		frame = {st.frame_x * W_, st.frame_y * H_, st.frame_w * W_, st.frame_h * H_};
+		float fx1 = frame.x + frame.w, fy1 = frame.y + frame.h;
+		if (frame.y > 0) p.rrect({0, 0, W_, frame.y}, 0, tok::mat);
+		if (fy1 < H_) p.rrect({0, fy1, W_, H_ - fy1}, 0, tok::mat);
+		if (frame.x > 0) p.rrect({0, frame.y, frame.x, frame.h}, 0, tok::mat);
+		if (fx1 < W_) p.rrect({fx1, frame.y, W_ - fx1, frame.h}, 0, tok::mat);
+	}
+
 	// The shutter blink: one black quad over the whole surface, under every
 	// control (the rail's scrim and the chips stay as they are).
 	if (st.shutter_veil > 0) {
@@ -1628,14 +1678,14 @@ void Ui::Impl::paint_viewfinder(Painter &p, const State &st, double t)
 		// 8 %); a white line is seen against any picture. It is at full
 		// strength as soon as the veil is half closed and fades with it.
 		float fa = std::min(1.0f, v * 2.0f);
-		p.rrect({pic.x + 10, pic.y + 10, pic.w - 20, pic.h - 20}, 14, tok::clear, rgb(0xFFFFFF, fa), 3);
+		p.rrect({frame.x + 10, frame.y + 10, frame.w - 20, frame.h - 20}, 14, tok::clear, rgb(0xFFFFFF, fa), 3);
 	}
 
 	if (st.pro.grid && live) {
 		// Rule of thirds over the picture: 1 px, 28 % white.
 		for (int i = 1; i <= 2; i++) {
-			p.line_v(pic.x + pic.w * (float)i / 3.0f - 0.5f, pic.y, pic.y + pic.h, 1, tok::grid);
-			p.line_h(pic.x, pic.x + pic.w, pic.y + pic.h * (float)i / 3.0f - 0.5f, 1, tok::grid);
+			p.line_v(frame.x + frame.w * (float)i / 3.0f - 0.5f, frame.y, frame.y + frame.h, 1, tok::grid);
+			p.line_h(frame.x, frame.x + frame.w, frame.y + frame.h * (float)i / 3.0f - 0.5f, 1, tok::grid);
 		}
 	}
 	meter_rect = {};

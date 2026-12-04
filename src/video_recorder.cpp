@@ -580,13 +580,15 @@ VideoRecorder::setup()
 	} else {
 		LOGW("video: RECORD_AUDIO not granted: recording without sound");
 	}
-	// Layout: full resolution, 4:2:0 alignment (2); an encoder that refuses it gets
-	// a 16-aligned crop (never a one-axis resample, review #8).
+	// Layout: the part of the eye the filling viewfinder showed (ctx.crop_aspect:
+	// the screen's shape, the same window on both eyes), at full resolution,
+	// 4:2:0 alignment (2); an encoder that refuses it gets a 16-aligned crop
+	// (never a one-axis resample, review #8).
 	media_status_t ms = AMEDIA_OK;
 	for (uint32_t align : {2u, 16u}) {
 		VideoLimits lim;
 		lim.align = align;
-		layout_ = choose_sbs_layout(eye_w_, eye_h_, lim);
+		layout_ = choose_sbs_layout(eye_w_, eye_h_, lim, ctx0_.crop_aspect);
 		if (!layout_.valid) {
 			break;
 		}

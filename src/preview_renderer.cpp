@@ -43,6 +43,7 @@ struct EyePush
 	float rowT[4];
 	float rect[4];
 	int32_t flags[4];
+	float clip_c[4]; //!< .xy = the clip's centre (EyeSampling::clip_c)
 };
 
 VkFormat
@@ -681,6 +682,8 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		p.rowT[1] = es.a[4];
 		p.rowT[2] = es.a[5];
 		p.rowT[3] = es.clip[1];
+		p.clip_c[0] = es.clip_c[0];
+		p.clip_c[1] = es.clip_c[1];
 		p.rect[0] = src.uv_offset[0];
 		p.rect[1] = src.uv_offset[1];
 		p.rect[2] = src.uv_scale[0];

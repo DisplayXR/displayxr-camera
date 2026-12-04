@@ -61,6 +61,10 @@ struct ShotContext
 	WallTime time;
 	int64_t t_ns = 0;         //!< CLOCK_MONOTONIC at the shutter
 	bool full_resolution = false; //!< Photo Full: ask the runtime for the full still (else Fast: this frame; capture_settings.h)
+	//! The shape (width / height) the stored eyes are cut to: the screen's when
+	//! the viewfinder filled it (capture_settings.h capture_crop_aspect), so the
+	//! capture holds what was framed; 0 = the camera's whole picture.
+	double crop_aspect = 0;
 };
 
 } // namespace dxrcam

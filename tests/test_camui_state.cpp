@@ -108,5 +108,39 @@ main()
 	CHECK(to_camui_state(in, host, pic).pro.focus_m == 2.5f);
 	in.focus_relative = true;
 	CHECK(to_camui_state(in, host, pic).pro.focus_relative);
+	// The picture shape: the button's label, the chip's size, the frame.
+	{
+		UiInputs ti;
+		ti.sizes.stream.w = 1920, ti.sizes.stream.h = 1440;
+		ti.sizes.still.w = 4096, ti.sizes.still.h = 3072;
+		HostUiState th;
+		th.sizes.photo = PhotoSize::Full;
+		camui::State q = to_camui_state(ti, th, pic);
+		CHECK(q.shape_label.empty() && !q.framed); // the screen's shape unknown: no button
+		th.canvas_w = 2560, th.canvas_h = 1600;
+		th.framed = true;
+		th.frame.x = 0.0633f, th.frame.w = 0.8336f;
+		q = to_camui_state(ti, th, pic);
+		CHECK(q.shape_label == "4:3" && !q.shape_fill); // the default: the whole picture
+		CHECK(q.framed && q.frame_x == 0.0633f && q.frame_w == 0.8336f && q.frame_h == 1.0f);
+		CHECK(q.capture_text == "4096 \xC3\x97 3072 per eye");
+		th.sizes.shape = PictureShape::Fill;
+		th.framed = false;
+		q = to_camui_state(ti, th, pic);
+		CHECK(q.shape_label == "16:10" && q.shape_fill && !q.framed);
+		CHECK(q.capture_text == "4096 \xC3\x97 2560 per eye"); // the chip: what the next photo will be
+		th.sizes.photo = PhotoSize::Fast;
+		CHECK(to_camui_state(ti, th, pic).capture_text == "1920 \xC3\x97 1200 per eye");
+		// A clip fills the screen in both shapes.
+		th.mode = camui::Mode::Video;
+		CHECK(to_camui_state(ti, th, pic).capture_text == "1920 \xC3\x97 1200 per eye");
+		th.sizes.shape = PictureShape::Whole;
+		CHECK(to_camui_state(ti, th, pic).capture_text == "1920 \xC3\x97 1200 per eye");
+		th.mode = camui::Mode::Photo;
+		CHECK(to_camui_state(ti, th, pic).capture_text == "1920 \xC3\x97 1440 per eye");
+		// A screen of the camera's own shape: one picture, no button.
+		th.canvas_w = 1600, th.canvas_h = 1200;
+		CHECK(to_camui_state(ti, th, pic).shape_label.empty());
+	}
 	return CHECK_DONE();
 }
