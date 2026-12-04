@@ -10,6 +10,8 @@
  *
  *  - Nv12PairSource (nv12_pair_source.h): the runtime's RECTIFIED NV12 stream
  *    (a v7 runtime, or the fallback), uploaded as is;
+ *  - GpuPairSource (gpu_pair_source.h, spec v9): RAW frames delivered as
+ *    hardware buffers, imported and sampled where they are (no CPU copy);
  *  - RawPairSource (raw_pair_source.h, spec v8): RAW frames + the RAW
  *    calibration, rectified by the app in one GPU pass (stereo_rectify.h,
  *    shaders/rectify.frag) into an RGBA intermediate pair at stream size.
@@ -55,6 +57,12 @@ enum class PixelKind : uint32_t
 	//! plane0 = an imported hardware buffer sampled through a Y'CbCr conversion
 	//! (RectifiedStereoPair::ycbcr_sampler, immutable): reads as RGB, like Rgba.
 	External = 4,
+	//! A RAW camera frame delivered as hardware buffers (spec v9 §5.10): eye e
+	//! is its OWN imported buffer, sampled through the Y'CbCr sampler like
+	//! External. The consumer rectifies as it samples (rect, like Nv12Raw), then
+	//! maps the published-eye point into the buffer (SampledEye::buf_a, the
+	//! eyeRect + eyeRotation of the frame) and clamps to SampledEye::lo / hi.
+	ExternalRaw = 5,
 };
 
 //! One eye of the pair as something a fragment shader can sample.
@@ -66,6 +74,10 @@ struct SampledEye
 	//! shares one image between both eyes: x offset 0 / 0.5, width 0.5).
 	float uv_offset[2] = {0, 0};
 	float uv_scale[2] = {1, 1};
+	//! ExternalRaw: published-eye UV -> buffer UV (u = a0 x + a1 y + a2, v = a3 x + a4 y + a5)
+	//! and the box the filter stays inside (gpu_frames.h EyeBufferMap).
+	float buf_a[6] = {1, 0, 0, 0, 1, 0};
+	float lo[2] = {0, 0}, hi[2] = {1, 1};
 };
 
 struct RectifiedStereoPair

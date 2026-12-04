@@ -44,7 +44,10 @@ struct EyePush
 	float rect[4];
 	int32_t flags[4];
 	float clip_c[4]; //!< .xy = the clip's centre (EyeSampling::clip_c)
+	float rowU[4]; //!< ExternalRaw: published eye -> buffer UV (shaders/preview.frag)
+	float rowV[4];
 };
+static_assert(sizeof(EyePush) == 112, "shaders/preview.frag push block");
 
 VkFormat
 unorm_of(VkFormat f)
@@ -593,12 +596,15 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 	const Target *t = target_for(image, image_w, image_h);
 	if (t == nullptr) {
 		vkEndCommandBuffer(cmd);
-		extra_wait_ = extra_signal_ = VK_NULL_HANDLE; // not submitted: the caller handles its own sync
+		waits_.clear(); // not submitted: the callers handle their own sync
+		wait_stages_.clear();
+		signals_.clear();
 		return false;
 	}
 
 	// An imported hardware buffer: the layout with its conversion's sampler.
-	const bool ext = pair != nullptr && pair->kind == PixelKind::External;
+	const bool ext =
+	    pair != nullptr && (pair->kind == PixelKind::External || pair->kind == PixelKind::ExternalRaw);
 	if (ext && !ensure_external(pair->ycbcr_sampler, pair->ycbcr_gen)) {
 		// No pipeline for this conversion: black this frame, and the caller
 		// (take_external_failure) reloads the clip on the CPU path.
@@ -689,11 +695,24 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 		p.rect[2] = src.uv_scale[0];
 		p.rect[3] = src.uv_scale[1];
 		p.flags[0] = pair->kind == PixelKind::Rgba || pair->kind == PixelKind::External ? 1
-		             : pair->kind == PixelKind::Nv12Raw   ? 2
-		             : pair->kind == PixelKind::Nv12Video ? 3
-		                                                  : 0;
+		             : pair->kind == PixelKind::Nv12Raw     ? 2
+		             : pair->kind == PixelKind::Nv12Video   ? 3
+		             : pair->kind == PixelKind::ExternalRaw ? 4
+		                                                    : 0;
 		p.flags[1] = srgb_ ? 1 : 0;
 		p.flags[2] = (int32_t)std::lround((1.0f - std::min(1.0f, std::max(0.0f, picture_gain_))) * 1024.0f);
+		if (pair->kind == PixelKind::ExternalRaw) {
+			// The eye's own buffer: rectified in the shader, then eyeRect + eyeRotation.
+			p.flags[3] = (int32_t)es.source_half;
+			for (int i = 0; i < 3; i++) {
+				p.rowU[i] = src.buf_a[i];
+				p.rowV[i] = src.buf_a[3 + i];
+			}
+			p.rect[0] = src.lo[0];
+			p.rect[1] = src.lo[1];
+			p.rect[2] = src.hi[0];
+			p.rect[3] = src.hi[1];
+		}
 		vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &sets[slot][es.source_half], 0,
 		                        nullptr);
@@ -762,18 +781,16 @@ PreviewRenderer::render_and_submit(VkCommandBuffer cmd,
 	VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
 	si.commandBufferCount = 1;
 	si.pCommandBuffers = &cmd;
-	if (extra_wait_ != VK_NULL_HANDLE) {
-		si.waitSemaphoreCount = 1;
-		si.pWaitSemaphores = &extra_wait_;
-		si.pWaitDstStageMask = &extra_stage_;
-	}
-	if (extra_signal_ != VK_NULL_HANDLE) {
-		si.signalSemaphoreCount = 1;
-		si.pSignalSemaphores = &extra_signal_;
-	}
+	si.waitSemaphoreCount = (uint32_t)waits_.size();
+	si.pWaitSemaphores = waits_.data();
+	si.pWaitDstStageMask = wait_stages_.data();
+	si.signalSemaphoreCount = (uint32_t)signals_.size();
+	si.pSignalSemaphores = signals_.data();
 	const VkResult r = vkQueueSubmit(ctx_.queue, 1, &si, fences_[slot]);
 	prof_queue_ns_ += os_now_ns() - tq0;
-	extra_wait_ = extra_signal_ = VK_NULL_HANDLE;
+	waits_.clear();
+	wait_stages_.clear();
+	signals_.clear();
 	if (r != VK_SUCCESS) {
 		LOGE("preview: vkQueueSubmit -> %d", (int)r); // (extra sync was cleared above: not signalled)
 		return false;

@@ -54,6 +54,10 @@ enum class EndReason : uint32_t
 	SourceLost,
 	SourceBusy,
 	Other,
+	//! A GPU-buffer stream lost its transport (spec v9 §5.10.1 rule 5): the app
+	//! re-creates it at once (on shared memory if the GPU path is still off). Not
+	//! a failure of the camera: no retry back-off, no "unavailable" card.
+	TransportLost,
 };
 
 //! What the card's button does (the host carries out the non-camera ones).

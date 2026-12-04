@@ -22,6 +22,11 @@ struct VkCtx
 	//! The device has VK_ANDROID_external_memory_android_hardware_buffer + Y'CbCr
 	//! conversion enabled (Review's clips are then imported, not copied).
 	bool ahb_import = false;
+	//! VK_KHR_external_semaphore_fd with SYNC_FD: a camera frame's acquire fence is
+	//! waited on the GPU (import) and its release fence comes from the GPU (export).
+	//! Without them: a CPU wait on the acquire fence, a release after completion.
+	bool sync_fd_import = false;
+	bool sync_fd_export = false;
 };
 
 uint32_t

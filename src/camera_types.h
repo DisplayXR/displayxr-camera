@@ -168,6 +168,8 @@ struct CameraStats
 	bool refinement_applied = false; //!< ... and whether the app applies it (refinement.h policy)
 	ControlCaps caps;
 	ControlState controls = ControlState::None;
+	bool gpu_frames = false;     //!< the stream delivers hardware buffers (spec v9 §5.10)
+	std::string transport;       //!< the stream's transport and why, for the HUD / log
 	CaptureResult result;        //!< the newest frame's
 	float first_frame_ms = 0;    //!< start -> first frame of the current stream
 	float ring_copy_ms = 0;      //!< ring -> app copy per frame, mean of the last second

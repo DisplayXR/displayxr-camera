@@ -105,9 +105,25 @@ public:
 	void
 	add_submit_sync(VkSemaphore wait, VkPipelineStageFlags stage, VkSemaphore signal)
 	{
-		extra_wait_ = wait;
-		extra_stage_ = stage;
-		extra_signal_ = signal;
+		add_wait(wait, stage);
+		add_signal(signal);
+	}
+	//! For the NEXT render_and_submit only: one more wait (e.g. a camera frame's
+	//! acquire fence imported as a semaphore) / one more signal (its release fence).
+	void
+	add_wait(VkSemaphore wait, VkPipelineStageFlags stage)
+	{
+		if (wait != VK_NULL_HANDLE) {
+			waits_.push_back(wait);
+			wait_stages_.push_back(stage);
+		}
+	}
+	void
+	add_signal(VkSemaphore signal)
+	{
+		if (signal != VK_NULL_HANDLE) {
+			signals_.push_back(signal);
+		}
 	}
 
 private:
@@ -198,9 +214,9 @@ private:
 	std::string dump_path_;
 	std::atomic<int> dump_workers_{0};
 	std::unordered_map<VkImage, Target> targets_;
-	VkSemaphore extra_wait_ = VK_NULL_HANDLE, extra_signal_ = VK_NULL_HANDLE;
+	std::vector<VkSemaphore> waits_, signals_;
+	std::vector<VkPipelineStageFlags> wait_stages_;
 	float picture_gain_ = 1.0f;
-	VkPipelineStageFlags extra_stage_ = 0;
 };
 
 } // namespace dxrcam

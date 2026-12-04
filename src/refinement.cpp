@@ -80,17 +80,44 @@ CorrectionRamp::step(float *a, float *b)
 	return left_ > 0;
 }
 
+RefinementReport
+RefinementMemory::choose(uint64_t camera_id, const RefinementReport &now)
+{
+	if (now.valid) {
+		has_ = true;
+		camera_ = camera_id;
+		last_ = now;
+		last_.paused = false;
+		last_.from_memory = false;
+		return now;
+	}
+	if (now.paused && has_ && camera_ == camera_id) {
+		RefinementReport r = last_;
+		r.paused = true;
+		r.from_memory = true;
+		return r;
+	}
+	return now;
+}
+
 std::string
 describe(const RefinementReport &r)
 {
-	char b[320];
+	char b[360];
 	if (!r.present) {
 		return "no refinement from the runtime";
+	}
+	if (r.paused && !r.valid) {
+		return "paused (the camera's frames are in GPU-only buffers; nothing fitted before the pause)";
 	}
 	std::snprintf(b, sizeof(b),
 	              "%s: offset %+.6f (%+.2f px at f %.1f, %ux%u) slope %+.6f, residual %+.3f px, matches %u, windows %u, "
 	              "updates %u",
-	              r.valid ? "VALID" : "not valid", r.A, r.A * r.measured_f, r.measured_f, r.measured_w, r.measured_h, r.B,
+	              r.from_memory ? "paused, the last fit read for this camera"
+	              : r.paused && r.valid ? "VALID (paused, the runtime's last fit)"
+	              : r.valid   ? "VALID"
+	                          : "not valid",
+	              r.A, r.A * r.measured_f, r.measured_f, r.measured_w, r.measured_h, r.B,
 	              r.residual_px, r.matches, r.windows, r.updates);
 	return b;
 }

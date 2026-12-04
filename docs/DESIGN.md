@@ -19,8 +19,12 @@
 
 ## Frame path
 
-1. Stream RAW frames + calibration from the runtime (GPU buffers once v8
-   lands; RECTIFIED NV12 over shared memory at 2 x 1280x720 until then).
+1. Stream RAW frames + calibration from the runtime. Spec v9: as hardware
+   buffers (one per eye, imported and sampled where they are, never copied;
+   `src/gpu_pair_source.h`) when the camera offers them and the app is not
+   recording; shared memory otherwise, and as the fallback whenever the
+   runtime declines or loses the GPU path (`src/gpu_frames.h` decides and
+   logs why). RECTIFIED NV12 over shared memory on a runtime before v8.
 2. One shader pass rectifies both eyes at stream resolution.
 3. The rectified pair feeds: the 3D preview (convergence shift applied), the
    video encoder (no shift), a small luma grid for the convergence

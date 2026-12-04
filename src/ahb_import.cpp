@@ -2,12 +2,21 @@
 // SPDX-License-Identifier: Apache-2.0
 #define VK_USE_PLATFORM_ANDROID_KHR
 #include "ahb_import.h"
+
+#include <atomic>
+#include "gpu_frames.h"
 #include "log.h"
 
 #include <android/hardware_buffer.h>
 #include <vulkan/vulkan_android.h>
 
 namespace dxrcam {
+
+static_assert(kVkModel709 == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709, "gpu_frames.h model numbers");
+static_assert(kVkModel601 == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601, "gpu_frames.h model numbers");
+static_assert(kVkModel2020 == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020, "gpu_frames.h model numbers");
+static_assert(kVkRangeFull == VK_SAMPLER_YCBCR_RANGE_ITU_FULL, "gpu_frames.h range numbers");
+static_assert(kVkRangeNarrow == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW, "gpu_frames.h range numbers");
 
 namespace {
 constexpr size_t kMaxCached = 24; // more than any decoder's pool: past it, a new pool (start over)
@@ -90,9 +99,15 @@ AhbImporter::destroy()
 }
 
 bool
-AhbImporter::make_conversion(uint64_t external_format, VkFormat format, VkFormatFeatureFlags features)
+AhbImporter::make_conversion(uint64_t external_format,
+                             VkFormat format,
+                             VkFormatFeatureFlags features,
+                             uint32_t model,
+                             uint32_t range,
+                             const char *colour_why)
 {
-	if (conv_ != VK_NULL_HANDLE && external_format == external_format_ && format == format_) {
+	if (conv_ != VK_NULL_HANDLE && external_format == external_format_ && format == format_ && model == model_ &&
+	    range == range_) {
 		return true;
 	}
 	// A new format: the old images, sampler and conversion go once the frames
@@ -128,8 +143,8 @@ AhbImporter::make_conversion(uint64_t external_format, VkFormat format, VkFormat
 	VkSamplerYcbcrConversionCreateInfo ci = {VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO};
 	ci.pNext = &ef;
 	ci.format = format;
-	ci.ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709; // FORMAT.md §3.1
-	ci.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
+	ci.ycbcrModel = (VkSamplerYcbcrModelConversion)model;
+	ci.ycbcrRange = (VkSamplerYcbcrRange)range;
 	ci.components = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
 	                 VK_COMPONENT_SWIZZLE_IDENTITY};
 	ci.xChromaOffset = (features & VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT) && !(features & VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT)
@@ -139,7 +154,8 @@ AhbImporter::make_conversion(uint64_t external_format, VkFormat format, VkFormat
 	ci.chromaFilter = filter;
 	ci.forceExplicitReconstruction = VK_FALSE;
 	if (((PFN_vkCreateSamplerYcbcrConversion)create_conv_)(ctx_.device, &ci, nullptr, &conv_) != VK_SUCCESS) {
-		LOGW("review: no Y'CbCr conversion for the decoder's buffers");
+		LOGW("%s: no Y'CbCr conversion for the buffers (external format 0x%llx, format %d)", label_,
+		     (unsigned long long)external_format, (int)format);
 		conv_ = VK_NULL_HANDLE;
 		return false;
 	}
@@ -156,20 +172,32 @@ AhbImporter::make_conversion(uint64_t external_format, VkFormat format, VkFormat
 	}
 	external_format_ = external_format;
 	format_ = format;
-	generation_++;
-	LOGW("review: clip frames imported as hardware buffers (external format 0x%llx, format %d, %s chroma filter)",
-	     (unsigned long long)external_format, (int)format, linear ? "linear" : "nearest");
+	model_ = model;
+	range_ = range;
+	// Unique across importers (Review's clips, the camera's frames): the
+	// renderer keys its one external pipeline on this number alone.
+	static std::atomic<uint64_t> next_generation{0};
+	generation_ = ++next_generation;
+	LOGW("%s: frames imported as hardware buffers (external format 0x%llx, format %d, %s chroma filter, "
+	     "Y'CbCr %s %s range: %s)",
+	     label_, (unsigned long long)external_format, (int)format, linear ? "linear" : "nearest",
+	     model == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709    ? "BT.709"
+	     : model == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601  ? "BT.601"
+	     : model == VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020 ? "BT.2020"
+	                                                             : "other",
+	     range == VK_SAMPLER_YCBCR_RANGE_ITU_FULL ? "full" : "narrow", colour_why);
 	return true;
 }
 
 bool
-AhbImporter::import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler, uint64_t *generation)
+AhbImporter::import(AHardwareBuffer *buffer, uint64_t key, Imported *out, VkSampler *sampler, uint64_t *generation)
 {
 	if (!ready_ || buffer == nullptr) {
 		return false;
 	}
-	auto it = cache_.find(buffer);
-	if (it != cache_.end()) {
+	auto it = cache_.find(key);
+	if (it != cache_.end() && it->second.buffer == buffer &&
+	    (!stated_ || (xr_model_ == seen_model_ && xr_range_ == seen_range_))) {
 		*out = it->second.im;
 		*sampler = sampler_;
 		*generation = generation_;
@@ -183,8 +211,39 @@ AhbImporter::import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler, 
 	    props.memoryTypeBits == 0) {
 		return false;
 	}
-	if (!make_conversion(fp.externalFormat, fp.format, fp.formatFeatures)) {
+	// Colour: Review's clips are BT.709 limited range (FORMAT.md §3.1); camera
+	// frames what the runtime states, else the driver's suggestion (spec §5.10.2).
+	uint32_t model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709, range = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
+	const char *colour_why = "the clip format's (FORMAT.md 3.1)";
+	if (stated_) {
+		const YcbcrChoice c =
+		    choose_ycbcr(xr_model_, xr_range_, (uint32_t)fp.suggestedYcbcrModel, (uint32_t)fp.suggestedYcbcrRange);
+		model = c.model;
+		range = c.range;
+		colour_why = c.stated ? "as the runtime states it" : "the driver's suggestion (the runtime states none)";
+		seen_model_ = xr_model_;
+		seen_range_ = xr_range_;
+	}
+	if (!make_conversion(fp.externalFormat, fp.format, fp.formatFeatures, model, range, colour_why)) {
 		return false;
+	}
+	it = cache_.find(key); // a new conversion retired the whole cache
+	if (it != cache_.end()) {
+		// Another buffer under this key (or the colour changed): its image goes once unused.
+		const Entry old = it->second;
+		cache_.erase(it);
+		const VkDevice d = ctx_.device;
+		auto drop = [d, old] {
+			vkDestroyImageView(d, old.im.view, nullptr);
+			vkDestroyImage(d, old.im.image, nullptr);
+			vkFreeMemory(d, old.mem, nullptr);
+			AHardwareBuffer_release(old.buffer);
+		};
+		if (later_ != nullptr) {
+			later_->retire(drop, retire_frames_);
+		} else {
+			drop();
+		}
 	}
 	if (cache_.size() >= kMaxCached) {
 		retire_all(); // a new buffer pool: the old one's images go once unused
@@ -249,7 +308,7 @@ AhbImporter::import(AHardwareBuffer *buffer, Imported *out, VkSampler *sampler, 
 	e.im.h = desc.height;
 	AHardwareBuffer_acquire(buffer);
 	e.buffer = buffer;
-	cache_[buffer] = e;
+	cache_[key] = e;
 	*out = e.im;
 	*sampler = sampler_;
 	*generation = generation_;

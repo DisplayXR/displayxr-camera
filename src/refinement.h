@@ -20,6 +20,12 @@ struct RefinementReport
 {
 	bool present = false; //!< the runtime filled the struct (a runtime before 250a441cf leaves it untouched)
 	bool valid = false;   //!< VALID_BIT
+	//! PAUSED_BIT (spec v9 §5.9 point 5): the runtime cannot measure this camera now (its frames
+	//! are in GPU-only buffers). Independent of valid.
+	bool paused = false;
+	//! Not what the runtime said now: the last VALID report this app read for the camera, used
+	//! because the runtime's refinement is paused (choose_refinement).
+	bool from_memory = false;
 	float A = 0, B = 0;   //!< D(y) = A + B y, right minus left, normalised rectified units
 	float rot[2][4] = {{0, 0, 0, 1}, {0, 0, 0, 1}}; //!< the service's rectifying rotations (x y z w)
 	uint32_t measured_w = 0, measured_h = 0;
@@ -92,6 +98,30 @@ public:
 private:
 	float fa_ = 0, fb_ = 0, ta_ = 0, tb_ = 0, ca_ = 0, cb_ = 0;
 	uint32_t n_ = 0, left_ = 0;
+};
+
+/*!
+ * What the app uses when the runtime's refinement is paused (spec v9 §5.10.5:
+ * GPU-only frames, nothing to measure from): the last VALID report it read for
+ * the same camera, if any. A report that is VALID now is used as it is (and
+ * remembered); one that is merely not valid (nothing fitted, refinement off)
+ * is used as it is too: only PAUSED falls back to the memory. One per app run.
+ */
+class RefinementMemory
+{
+public:
+	RefinementReport
+	choose(uint64_t camera_id, const RefinementReport &now);
+	void
+	forget()
+	{
+		has_ = false;
+	}
+
+private:
+	bool has_ = false;
+	uint64_t camera_ = 0;
+	RefinementReport last_;
 };
 
 //! One line for the log.

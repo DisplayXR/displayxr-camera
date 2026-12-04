@@ -33,6 +33,7 @@
 #pragma once
 
 #include "camera_stream.h"
+#include "gpu_pair_source.h"
 #include "stereo_source.h"
 #include "vk_util.h"
 
@@ -134,18 +135,20 @@ private:
 	std::atomic<int> dump_workers_{0};
 };
 
-//! Picks the source for the newest frame: RAW frames (they carry a
-//! Rectification) go through RawPairSource, rectified ones through
-//! Nv12PairSource. Downstream sees one StereoPairSource.
+//! Picks the source for the newest frame: hardware-buffer frames (spec v9)
+//! through GpuPairSource, other RAW frames (they carry a Rectification)
+//! through RawPairSource, rectified ones through Nv12PairSource. Downstream
+//! sees one StereoPairSource.
 class AutoPairSource : public StereoPairSource
 {
 public:
 	void
-	init(CameraStream *camera, StereoPairSource *rectified, StereoPairSource *raw)
+	init(CameraStream *camera, StereoPairSource *rectified, StereoPairSource *raw, GpuPairSource *gpu = nullptr)
 	{
 		camera_ = camera;
 		rectified_ = rectified;
 		raw_ = raw;
+		gpu_ = gpu;
 	}
 	bool
 	prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *out) override
@@ -154,30 +157,64 @@ public:
 		if (!f) {
 			f = camera_->held(); // a camera switch in progress: the source that showed it keeps it
 		}
+		const bool gpu = f && f->gpu && gpu_ != nullptr;
+		if (!gpu && gpu_ != nullptr) {
+			gpu_->drop(cmd); // a GPU frame shown before goes back
+		}
 		using_raw_ = f && f->rect != nullptr;
-		return (using_raw_ ? raw_ : rectified_)->prepare(cmd, slot, out);
+		using_gpu_ = gpu;
+		return pick(f.get())->prepare(cmd, slot, out);
 	}
 	LumaPair
 	latest_luma() override
 	{
 		auto f = camera_->latest();
-		return (f && f->rect != nullptr ? raw_ : rectified_)->latest_luma();
+		return pick(f.get())->latest_luma();
 	}
 	LumaPair
 	cached_luma() override
 	{
-		return (using_raw_.load() ? raw_ : rectified_)->cached_luma();
+		return (using_gpu_.load() ? gpu_ : using_raw_.load() ? raw_ : rectified_)->cached_luma();
 	}
 	bool
 	using_raw() const
 	{
 		return using_raw_;
 	}
+	bool
+	using_gpu() const
+	{
+		return using_gpu_;
+	}
 
 private:
+	StereoPairSource *
+	pick(const CpuStereoFrame *f) const
+	{
+		if (f != nullptr && f->gpu) {
+			return gpu_ != nullptr ? (StereoPairSource *)gpu_ : (StereoPairSource *)&none_;
+		}
+		return f != nullptr && f->rect != nullptr ? raw_ : rectified_;
+	}
+	//! A GPU frame without a GPU source (cannot happen: the stream asks only when one exists).
+	struct None : StereoPairSource
+	{
+		bool
+		prepare(VkCommandBuffer, uint32_t, RectifiedStereoPair *) override
+		{
+			return false;
+		}
+		LumaPair
+		latest_luma() override
+		{
+			return LumaPair();
+		}
+	};
 	CameraStream *camera_ = nullptr;
 	StereoPairSource *rectified_ = nullptr, *raw_ = nullptr;
-	std::atomic<bool> using_raw_{false};
+	GpuPairSource *gpu_ = nullptr;
+	mutable None none_;
+	std::atomic<bool> using_raw_{false}, using_gpu_{false};
 };
 
 } // namespace dxrcam

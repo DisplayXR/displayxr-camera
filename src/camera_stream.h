@@ -29,12 +29,24 @@
  *
  * POSIX transport only (Android, Linux): the ring is an fd to mmap, the wake a
  * non-blocking pipe.
+ *
+ * GPU-buffer delivery (spec v9, §5.10): a RAW stream asks for hardware buffers
+ * when the camera lists them (gpu_frames.h TransportPolicy decides; the
+ * runtime may still start it on shared memory, and says why). A granted
+ * stream's frames are one AHardwareBuffer per eye, HELD until released:
+ * latest_gpu() hands the newest to the render thread (GpuPairSource), whose
+ * last reference sends it to the release scheduler; the worker makes every
+ * xrReleaseStereoCameraFrameDXR, on the stream the frame came from, never more
+ * than maxHeldFrames held. latest() then carries the frame's metadata only
+ * (CpuStereoFrame::gpu, no pixels): stills come from the still API, recording
+ * runs on shared memory (set_cpu_frames_needed).
  */
 
 #pragma once
 
 #include "camera_controller.h"
 #include "connection_gate.h"
+#include "gpu_frames.h"
 #include "stereo_source.h"
 #include "still_logic.h"
 #include "screen_layout.h"
@@ -113,6 +125,55 @@ struct CpuStereoFrame
 	//! RAW frames: the rectification the app applies to exactly these pixels
 	//! (null for a frame that is already rectified).
 	std::shared_ptr<const Rectification> rect;
+	//! A hardware-buffer frame (spec v9): its pixels are on the GPU only
+	//! (CameraStream::latest_gpu), data is empty, width / height are the
+	//! stream mode's (the published eye may be s x larger, same aspect).
+	bool gpu = false;
+};
+
+/*!
+ * A hardware-buffer frame (spec v9 §5.10.2), HELD from the runtime while any
+ * reference to this object lives. Its destructor closes the acquire fences
+ * nobody took and hands the frame to the release scheduler with the number of
+ * the last GPU submission that read it (note_use). Buffers: this object's own
+ * references (AHardwareBuffer_acquire), valid as long as it lives.
+ */
+struct GpuStereoFrame
+{
+	GpuStereoFrame() = default;
+	GpuStereoFrame(const GpuStereoFrame &) = delete;
+	GpuStereoFrame &
+	operator=(const GpuStereoFrame &) = delete;
+	~GpuStereoFrame();
+
+	void *buffer[2] = {nullptr, nullptr}; //!< AHardwareBuffer*, acquired by this object
+	uint32_t buf_w[2] = {0, 0}, buf_h[2] = {0, 0};
+	uint64_t buffer_set = 0;
+	uint32_t buffer_index[2] = {0, 0};
+	EyeBufferMap map[2]; //!< published eye -> buffer UV (eyeRect + eyeRotation)
+	uint32_t xr_model = 0, xr_range = 0; //!< XrStereoCameraYcbcrModelDXR / RangeDXR (0 = UNKNOWN)
+	uint64_t frame_index = 0;
+	uint64_t serial = 0; //!< the CameraStream's stream serial: released on that stream only
+	std::shared_ptr<const CpuStereoFrame> meta; //!< time, capture result, calibration, rectification
+
+	//! The consumer takes eye @p e's acquire fence (sync_file, -1 = complete) and owns it then.
+	int
+	take_acquire_fd(uint32_t e) const
+	{
+		return acquire_fd[e].exchange(-1);
+	}
+	//! Submission @p seq reads it (render thread; the last one counts).
+	void
+	note_use(uint64_t seq) const
+	{
+		uint64_t cur = last_use.load();
+		while (seq > cur && !last_use.compare_exchange_weak(cur, seq)) {
+		}
+	}
+
+	mutable std::atomic<int> acquire_fd[2] = {{-1}, {-1}};
+	mutable std::atomic<uint64_t> last_use{0};
+	std::shared_ptr<ReleaseScheduler> sched;
 };
 
 //! What the app wants the camera's controls to be (spec v8 §5.6). Fields
@@ -150,6 +211,7 @@ struct StillResult
 class CameraStream
 {
 public:
+	CameraStream();
 	~CameraStream();
 
 	//! Resolve the entry points. @p spec_version = the extension version the
@@ -218,7 +280,8 @@ public:
 	void
 	on_event(const XrEventDataBuffer &ev);
 
-	//! The newest frame of the CURRENT stream; null while not streaming.
+	//! The newest frame of the CURRENT stream; null while not streaming. On a
+	//! GPU-buffer stream: metadata only (CpuStereoFrame::gpu), never pinning a buffer.
 	std::shared_ptr<const CpuStereoFrame>
 	latest() const;
 
@@ -243,6 +306,86 @@ public:
 	 */
 	void
 	set_state_dir(const std::string &dir);
+
+	// ---- GPU-buffer delivery (spec v9, §5.10) ----
+
+	//! The newest hardware-buffer frame (render thread); null on a shared-memory stream.
+	std::shared_ptr<const GpuStereoFrame>
+	latest_gpu() const;
+	//! The app's GPU can import hardware buffers (set before start()).
+	void
+	set_gpu_import(bool ok)
+	{
+		gpu_import_ok_ = ok;
+	}
+	//! The app needs CPU frames now (Video mode): GPU streams move to shared memory.
+	void
+	set_cpu_frames_needed(bool needed)
+	{
+		if (cpu_needed_.exchange(needed) != needed) {
+			wake_worker();
+		}
+	}
+	//! Render thread: submission @p seq was made; @p fd its release fence (taken), -1 = none.
+	void
+	gpu_submitted(uint64_t seq, int fd)
+	{
+		sched_->submitted(seq, fd);
+	}
+	//! Render thread: every submission up to @p seq completed.
+	void
+	gpu_completed(uint64_t seq)
+	{
+		sched_->completed(seq);
+	}
+	/*!
+	 * Render thread: the frames of stream @p serial cannot be shown (@p why);
+	 * @p permanent = never ask for GPU buffers again this run. The worker
+	 * re-creates the stream on shared memory.
+	 */
+	void
+	gpu_unusable(uint64_t serial, const char *why, bool permanent);
+	/*!
+	 * Render thread: the GPU stream whose frame on screen the worker wants
+	 * copied before it closes the stream for a reopen (KeepBeforeClose,
+	 * gpu_frames.h), 0 = none. Answer with gpu_kept() once the copy completed
+	 * on the GPU (or cannot be made); held() then carries that stream's last
+	 * frame (CpuStereoFrame::gpu) and the copy stands in for it.
+	 */
+	uint64_t
+	gpu_keep_asked() const
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		return keep_.asked();
+	}
+	void
+	gpu_kept(uint64_t serial, bool ok)
+	{
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			keep_.kept(serial, ok);
+		}
+		wake_worker();
+	}
+	//! The current stream delivers hardware buffers.
+	bool
+	gpu_active() const
+	{
+		return gpu_active_;
+	}
+	//! The newest GPU frame's stream serial (0 = none): gpu_unusable()'s argument.
+	uint64_t
+	gpu_serial() const
+	{
+		auto g = latest_gpu();
+		return g ? g->serial : 0;
+	}
+	//! After stop(): close every release fence still kept (nothing more will be released).
+	void
+	gpu_discard_releases()
+	{
+		sched_->clear();
+	}
 
 	CameraStats
 	stats() const;
@@ -333,6 +476,21 @@ private:
 	still_done(StillResult r);
 	void
 	wake_worker();
+	//! Make the releases the scheduler has ready (worker): on their own stream, else just close the fd.
+	void
+	drain_releases();
+	//! The transport inputs of the open camera.
+	TransportEnv
+	transport_env() const;
+	//! A frame of a GPU stream (worker): the hardware-buffer struct of a successful acquire.
+	void
+	take_gpu_frame(const XrStereoCameraFrameDXR &fr,
+	               const XrStereoCameraFrameHardwareBuffersDXR &hb,
+	               const CaptureResult &result,
+	               int64_t cap_ns);
+	//! Release a frame the worker never published (a rejected one), closing its fences.
+	void
+	release_now(uint64_t frame_index, const XrStereoCameraFrameHardwareBuffersDXR &hb);
 
 	XrInstance instance_ = XR_NULL_HANDLE;
 	XrSystemId system_ = XR_NULL_SYSTEM_ID;
@@ -356,6 +514,9 @@ private:
 	PFN_xrAcquireStereoCameraStillDXR acquire_still_ = nullptr;
 	PFN_xrReleaseStereoCameraStillDXR release_still_ = nullptr;
 	bool stills_ = false; //!< the three still entry points exist
+	// Spec v9: GPU-buffer delivery.
+	bool v9_ = false;
+	PFN_xrReleaseStereoCameraFrameDXR release_frame_ = nullptr;
 
 	std::thread thread_;
 	std::atomic<bool> quit_{false};
@@ -406,6 +567,7 @@ private:
 	bool calib_gen_seen_ = false;
 	RawCalibration raw_cal_;         //!< the RAW calibration rect_ was built from
 	RefinementReport refinement_;    //!< the latest one read (query_raw_calibration)
+	RefinementMemory refinement_memory_; //!< the last VALID one per camera, for a paused refinement (worker thread)
 	std::string last_refinement_log_;
 	CorrectionRamp ramp_;            //!< eases a new vertical correction in
 	bool listed_ = false; //!< an enumeration said which facings exist (guarded by mutex_)
@@ -421,6 +583,30 @@ private:
 	std::string last_camera_list_;
 	std::string last_start_failure_;
 	std::string last_reject_;
+	// GPU-buffer delivery (worker).
+	TransportPolicy policy_;
+	HeldFrames gpu_held_;
+	KeepBeforeClose keep_; //!< the frame on screen copied before a GPU stream closes (mutex_)
+	//! Worker: may the GPU stream close now for a reopen (its frame on screen kept)?
+	//! False = wait (on the wake) and ask again.
+	bool
+	keep_ready_to_close(double now);
+	bool gpu_ = false;              //!< the open stream delivers hardware buffers
+	bool ended_gpu_ = false;        //!< ended_stream_ was a GPU stream
+	uint64_t serial_ = 0;           //!< bumps at every open: a release names its stream
+	bool cam_offers_gpu_ = false;   //!< the open camera lists AHARDWAREBUFFER
+	bool cam_gpu_raw_ = false;      //!< ... for RAW outputs
+	std::string transport_log_;     //!< the last transport line logged (once per change)
+	uint64_t gpu_frames_n_ = 0, gpu_released_n_ = 0, gpu_release_fenced_n_ = 0, gpu_rejected_n_ = 0;
+	uint64_t gpu_release_fail_n_ = 0, gpu_replaced_n_ = 0;
+	std::atomic<bool> gpu_import_ok_{false};
+	std::atomic<bool> cpu_needed_{false};
+	std::atomic<bool> gpu_active_{false};
+	std::atomic<uint64_t> gpu_failed_serial_{0}; //!< gpu_unusable() for this serial (0 = none)
+	std::atomic<bool> gpu_failed_permanent_{false};
+	uint64_t gpu_failed_seen_ = 0; //!< the last gpu_unusable() serial the worker acted on
+	bool app_gpu_enabled_ = true;  //!< debug.dxrcam.gpu_frames != 0, read at each open
+	std::shared_ptr<ReleaseScheduler> sched_;
 
 	// Shared (mutex_).
 	mutable std::mutex mutex_;
@@ -431,6 +617,7 @@ private:
 	double held_since_ = 0;
 	std::string consent_marker_;                 //!< set_state_dir(): the file that says "allowed before"
 	bool consent_marker_written_ = false;
+	std::shared_ptr<const GpuStereoFrame> latest_gpu_; //!< the newest held frame not yet replaced
 	CameraStats stats_;
 	std::string last_logged_;
 	ControlWish wish_;          //!< what the app wants (set_controls)

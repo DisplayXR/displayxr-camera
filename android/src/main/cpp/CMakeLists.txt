@@ -20,7 +20,7 @@ if(NOT GLSLANG)
     message(FATAL_ERROR "glslangValidator is required (the Vulkan SDK or `brew install glslang`)")
 endif()
 set(SHADER_HEADERS "")
-foreach(S fullscreen.vert preview.frag rectify.frag capture.frag hud.vert hud.frag)
+foreach(S fullscreen.vert preview.frag rectify.frag capture.frag hud.vert hud.frag luma.frag)
     string(REPLACE "." "_" VN "${S}")
     set(HDR "${CMAKE_CURRENT_BINARY_DIR}/${S}.h")
     add_custom_command(
@@ -74,11 +74,13 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/depth_math.cpp
     ${REPO_ROOT}/src/focus_controller.cpp
     ${REPO_ROOT}/src/frame_layout.cpp
+    ${REPO_ROOT}/src/gpu_frames.cpp
     ${REPO_ROOT}/src/host_intents.cpp
     ${REPO_ROOT}/src/jpeg_encode.cpp
     ${REPO_ROOT}/src/nv12_pair_source.cpp
     ${REPO_ROOT}/src/preview_renderer.cpp
     ${REPO_ROOT}/src/raw_pair_source.cpp
+    ${REPO_ROOT}/src/gpu_pair_source.cpp
     ${REPO_ROOT}/src/recording.cpp
     ${REPO_ROOT}/src/refinement.cpp
     ${REPO_ROOT}/src/stereo_rectify.cpp
