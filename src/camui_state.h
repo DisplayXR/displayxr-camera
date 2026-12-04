@@ -35,6 +35,8 @@ struct HostUiState
 	double clip_target_s = 0;     //!< the gallery clip length mark (0 = none)
 	bool thumbnail = false;       //!< a last-capture image is bound to kSlotThumbnail
 	float thumbnail_aspect = 1.0f;
+	uint32_t thumbnail_serial = 0; //!< bumped for every new capture's thumbnail (it pops once)
+	float shutter_veil = 0;       //!< the shutter blink's opacity this frame (shutter_blink.h)
 	std::string notice;           //!< a one-line notice in the hint pill (empty = none)
 	CaptureSettings sizes;        //!< the photo / video sizes the user chose (persisted, capture_settings.h)
 };

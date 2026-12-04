@@ -451,6 +451,24 @@ void
 StillCapture::take(const ShotContext &ctx)
 {
 	const int64_t t0 = now_ns();
+	// Past the camera (settled_count()): once per still, whichever way it ends.
+	struct Settle
+	{
+		std::atomic<uint32_t> &n;
+		bool done = false;
+		void
+		now()
+		{
+			if (!done) {
+				done = true;
+				n++;
+			}
+		}
+		~Settle()
+		{
+			now();
+		}
+	} settle{settled_};
 	auto fail = [&](const std::string &why) {
 		LOGW("still: NOT saved: %s", why.c_str());
 		if (host_->feedback) {
@@ -494,6 +512,7 @@ StillCapture::take(const ShotContext &ctx)
 		}
 	}
 	const int64_t t_still = now_ns();
+	settle.now();
 	const bool still_ok = got && still.ok && still.frame != nullptr;
 	const bool same_stream = still_ok && ctx.frame && still.stream_generation == ctx.frame->id.generation;
 

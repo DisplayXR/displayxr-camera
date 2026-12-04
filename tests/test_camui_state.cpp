@@ -41,6 +41,14 @@ main()
 	CHECK(s.warning.kind == camui::Warning::TooNear && s.warning.offer_front_camera);
 	CHECK(s.pro.grid && !s.pro.open);
 	CHECK(!s.thumbnail_available);
+	CHECK(s.shutter_veil == 0.0f && s.thumbnail_serial == 0);
+	{
+		HostUiState hb = host; // the shutter blink and the thumbnail's pop pass through
+		hb.shutter_veil = 0.5f;
+		hb.thumbnail_serial = 3;
+		const camui::State sb = to_camui_state(in, hb, pic);
+		CHECK(sb.shutter_veil == 0.5f && sb.thumbnail_serial == 3);
+	}
 	CHECK(s.can_flip);
 	in.can_flip = false; // one facing only: no flip button
 	CHECK(!to_camui_state(in, host, pic).can_flip);

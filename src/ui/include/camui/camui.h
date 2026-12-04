@@ -138,6 +138,14 @@ struct State {
 	double clip_target_s = 0.0;          // 0: no target (no progress line)
 	bool thumbnail_available = true;
 	float thumbnail_aspect = 1.0f;       // width / height of the image in kSlotThumbnail
+	// Bump when a new capture's image arrives in kSlotThumbnail: the thumbnail
+	// pops once (the "saved" confirmation). The first value seen does not pop.
+	uint32_t thumbnail_serial = 0;
+	// The shutter blink (appended): a black veil of this opacity (0 none .. 1)
+	// over the picture and under every control, flat like the rest of the UI;
+	// the shutter's disc stays pressed in while it is up. The host animates it
+	// (it knows when the camera's stream is past the still).
+	float shutter_veil = 0.0f;
 
 	ReticleState reticle;
 	DepthMeterState meter;
