@@ -130,17 +130,18 @@ fallback_reason_name(uint32_t reason);
  * The frames this stream holds (acquired, not yet released), against the
  * granted maxHeldFrames. The worker acquires only while may_acquire(); a
  * LIMIT_REACHED from the runtime blocks acquiring until a release or the next
- * published frame (no spinning on a refused acquire). One per stream: reset()
- * at every start.
+ * published frame. One per stream: reset() at every start.
  *
- * Why the next published frame unblocks too: the runtime may count a frame
- * released with a release fence as held until that fence signals, which the
- * app is never told about. With one frame on screen (released only when a
- * newer frame replaces it) and one released behind a fence, waiting for "our"
- * next release would wait forever. So a refusal while we hold fewer than
- * maxHeldFrames is retried at the next frame wake, or after kRetryMs when no
- * frame comes first (the newest frame waits in the runtime's latest-wins
- * queue; retrying only at the next wake skipped every other frame on device).
+ * Spec v9 §5.10.3 (revised 2026-12-04): a frame we released with a release
+ * fence that has not signalled is NOT held by us any more; the runtime counts
+ * it against the camera's budget, at most 2 per stream, and past that answers
+ * an acquire with XR_STEREO_CAMERA_FRAME_NOT_READY_DXR (nothing changes: a
+ * "no new frame") and signals the stream's wake when one of those fences
+ * signals. So with at most the shown frame + the newly acquired one held, a
+ * correct app never sees LIMIT_REACHED. If it does anyway (a runtime of the
+ * first v9 draft counted fence-pending frames as held), the refused acquire is
+ * retried at most once per wake (a published frame, or our own release),
+ * never on a timer: the worker's wait is worker_poll_ms() whatever the block.
  */
 class HeldFrames
 {
@@ -183,8 +184,27 @@ public:
 	{
 		return blocked_ && held_.empty() && empty_refusals_ >= kStuckRefusals;
 	}
-	static constexpr uint32_t kStuckRefusals = 250; //!< >= 0.5 s of retries (kRetryMs apart at most)
-	static constexpr int kRetryMs = 2;               //!< retry of a refused acquire while a fence is out
+	static constexpr uint32_t kStuckRefusals = 30; //!< ~0.5 s of published frames, one refusal each
+	//! The runtime answered XR_STEREO_CAMERA_FRAME_NOT_READY_DXR: no new frame (or its
+	//! pending-release allowance is used). Counted only; acquiring is not blocked.
+	void
+	not_ready()
+	{
+		not_ready_++;
+	}
+	uint64_t
+	not_ready_count() const
+	{
+		return not_ready_;
+	}
+	//! The worker's wait for the stream's wake, ms. The same whether or not an
+	//! acquire was refused: a refusal is retried at a wake, never on a short timer.
+	int
+	worker_poll_ms() const
+	{
+		return kIdlePollMs;
+	}
+	static constexpr int kIdlePollMs = 100;
 	uint32_t
 	held() const
 	{
@@ -212,6 +232,7 @@ private:
 	bool blocked_ = false;
 	uint64_t limit_refusals_ = 0;
 	uint32_t empty_refusals_ = 0; //!< consecutive refusals with nothing held (reset by an acquire)
+	uint64_t not_ready_ = 0;
 };
 
 // ---------------------------------------------------------------------------

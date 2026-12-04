@@ -1410,10 +1410,10 @@ CameraStream::close_stream(double now)
 		last.reset();
 		drain_releases();
 		LOGW("camera: GPU stream #%llu closing: %llu frames, %llu released (%llu with a release fence), %u still "
-		     "held (reclaimed by the runtime), %llu acquires refused at the limit, %llu rejected",
+		     "held (reclaimed by the runtime), %llu acquires refused at the limit, %llu not ready, %llu rejected",
 		     (unsigned long long)serial_, (unsigned long long)gpu_frames_n_, (unsigned long long)gpu_released_n_,
 		     (unsigned long long)gpu_release_fenced_n_, gpu_held_.held(), (unsigned long long)gpu_held_.limit_refusals(),
-		     (unsigned long long)gpu_rejected_n_);
+		     (unsigned long long)gpu_held_.not_ready_count(), (unsigned long long)gpu_rejected_n_);
 	}
 	gpu_ = false;
 	gpu_active_ = false;
@@ -2123,15 +2123,10 @@ CameraStream::run()
 		if (wake_fd_ >= 0) {
 			// The frames' wake, and the worker's own (a still asked for or ready).
 			struct pollfd pfd[2] = {{wake_fd_, POLLIN, 0}, {self_wake_[0], POLLIN, 0}};
-			// Refused at the limit while we hold fewer than maxHeldFrames: the frame
-			// the runtime still counts is behind our release fence, which signals
-			// within a frame and wakes nobody. The newest frame stays queued
-			// (latest-wins), so retry shortly rather than wait a whole frame period.
-			const bool fence_wait = gpu_ && gpu_held_.blocked() && gpu_held_.held() < gpu_held_.max();
-			const int pr = poll(pfd, self_wake_[0] >= 0 ? 2 : 1, fence_wait ? HeldFrames::kRetryMs : 100);
-			if (pr == 0 && fence_wait) {
-				gpu_held_.frame_published(); // retry the refused acquire now
-			}
+			// One wait per wake, whatever the hold state: a refused acquire is retried
+			// at the next wake (a published frame, our release, or the runtime's wake
+			// when a release fence of ours signalled), never on a short timer.
+			const int pr = poll(pfd, self_wake_[0] >= 0 ? 2 : 1, gpu_held_.worker_poll_ms());
 			if (pr > 0) {
 				// POSIX wake = the read end of a non-blocking pipe, one byte per
 				// published frame: drain it all, then acquire the newest.
@@ -2199,6 +2194,9 @@ CameraStream::run()
 		if (gpu_ && r == XR_ERROR_LIMIT_REACHED) {
 			gpu_held_.limit_reached();
 			continue;
+		}
+		if (gpu_ && r == XR_STEREO_CAMERA_FRAME_NOT_READY_DXR) {
+			gpu_held_.not_ready(); // no new frame, or our pending-release allowance is used: wait for the wake
 		}
 		if (r == XR_ERROR_STEREO_CAMERA_STREAM_ENDED_DXR) {
 			// The ENDED event carrying the reason (the user's Stop, ...) reaches us

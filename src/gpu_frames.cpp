@@ -158,6 +158,7 @@ HeldFrames::reset(uint32_t max_held)
 	max_ = max_held;
 	blocked_ = false;
 	empty_refusals_ = 0;
+	not_ready_ = 0;
 }
 
 void

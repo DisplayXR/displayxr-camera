@@ -216,6 +216,32 @@ test_held_frames()
 		h.limit_reached();
 	}
 	CHECK(h.stuck());
+	// NOT_READY (no new frame, or the runtime's pending-release allowance used):
+	// counted, never a block, never a change to what we hold.
+	CHECK(h.released(12) == false);
+	h.reset(2);
+	h.acquired(20);
+	const uint64_t refused = h.limit_refusals();
+	h.not_ready();
+	CHECK(h.may_acquire());
+	CHECK(h.held() == 1);
+	CHECK(h.not_ready_count() == 1);
+	CHECK(h.limit_refusals() == refused);
+	// The shown frame + the one just acquired: at the limit by our own count, and
+	// a release (its fence may still be out) frees the slot at once (spec §5.10.3).
+	h.acquired(21);
+	CHECK(!h.may_acquire());
+	CHECK(h.released(20));
+	CHECK(h.may_acquire());
+	// Never a timer retry: the worker's wait does not shorten while refused.
+	const int idle = h.worker_poll_ms();
+	h.limit_reached();
+	CHECK(!h.may_acquire());
+	CHECK(h.worker_poll_ms() == idle);
+	CHECK(idle >= 50);
+	// "Stuck" needs about half a second of published frames, not hundreds of
+	// timer retries: the bound counts wakes.
+	CHECK(HeldFrames::kStuckRefusals <= 60);
 	h.acquired(12);
 	h.reset(1); // a new stream: the runtime reclaimed the old one's frames
 	CHECK(h.held() == 0 && h.may_acquire());
