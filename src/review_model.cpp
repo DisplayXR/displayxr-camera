@@ -121,6 +121,25 @@ ClipTimeline::finish()
 }
 
 bool
+ClipTimeline::range(float *lo, float *hi) const
+{
+	bool any = false;
+	for (size_t k = 0; k < c_.size(); k++) {
+		if (!valid_[k]) {
+			continue;
+		}
+		*lo = any ? std::min(*lo, c_[k]) : c_[k];
+		*hi = any ? std::max(*hi, c_[k]) : c_[k];
+		any = true;
+	}
+	if (!any && has_static_) {
+		*lo = *hi = static_;
+		any = true;
+	}
+	return any;
+}
+
+bool
 ClipTimeline::at(int64_t t_us, float *c) const
 {
 	// The latest sample at or before t (the first one before the first sample).
@@ -442,6 +461,20 @@ ReviewModel::display_convergence(float frame_conv, bool frame_valid) const
 	}
 	const float base = frame_valid ? frame_conv : (media_.has_convergence ? media_.as_shot : 0.0f);
 	return base + plane_offset();
+}
+
+float
+ReviewModel::display_edge_crop(float shown, const ClipTimeline *track) const
+{
+	if (show_2d_) {
+		return 0.0f;
+	}
+	float lo = 0, hi = 0;
+	if (track != nullptr && track->range(&lo, &hi)) {
+		const float off = plane_offset();
+		return edge_crop_for(std::max(std::fabs(lo + off), std::fabs(hi + off)));
+	}
+	return edge_crop_for(shown);
 }
 
 void

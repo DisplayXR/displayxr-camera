@@ -95,6 +95,16 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
   focus). Appears on tap, relaxes to a smaller idle state after 2 s.
 - Hint pill, bottom centre of the picture area: shown the first few sessions
   only.
+- The picture is enlarged by a fixed 4.2 % about its centre
+  (`kViewfinderEdgeCrop` = 0.04 of the eye's width cut, shape kept), so the
+  convergence shift leaves no strip at the sides that one eye only has
+  picture for, up to |c| = 0.04 (typical: 0.01 - 0.05). It does NOT follow
+  the convergence (the picture would pulse); a larger |c| narrows the frame
+  for the excess, the same in both eyes. An eye wider than the screen uses
+  its hidden spare width first (16:9 on 16:10: no enlargement). Taps, the
+  reticle and the comfort bounds use the same mapping. Display only: photos
+  and clips are not cropped, they save the full frame
+  (DESIGN.md "The viewfinder's edge crop").
 
 ### Depth guide warning (`DepthHint`)
 - The part of the scene range outside the comfortable box is drawn in warn,
@@ -153,6 +163,19 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
   (what happened, what to do). On a clip it is dimmed: "Video posting is
   coming".
 - Videos replace the blur slider with a scrubber.
+- The picture shows the common window: the shift that sets the depth plane
+  leaves a strip at each side that one eye only has picture for (a doubled
+  black bar on a 3D display), so the picture is enlarged about its centre
+  inside the same rectangle, by 1 / (1 - |c|) for a shown convergence c (the
+  same share cut top and bottom: the shape is kept), until both eyes fill the
+  rectangle and its edges sit on the glass. A still follows the Depth plane
+  slider as it moves (c of 0.03 is 3 %); a clip uses one value for the whole
+  clip (its largest |c|, plus the slider's adjustment), so the size does not
+  follow the per-frame convergence while it plays. At most 15 % of the width
+  and height is cropped (the picture is then 17.6 % larger); past that the
+  frame narrows instead, the same in both eyes. 2D shows
+  the whole picture. Display only: files, Open in Player and Post to Gallery
+  get the capture as saved (DESIGN.md "Review's common window").
 
 ## States not drawn (follow the same rules)
 

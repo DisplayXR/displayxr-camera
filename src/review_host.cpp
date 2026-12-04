@@ -491,6 +491,8 @@ ReviewHost::frame(VkCommandBuffer cmd, uint32_t slot, float canvas_aspect, doubl
 	vp->canvas_aspect = canvas_aspect;
 	vp->fit = true;              // the whole capture, letterboxed
 	vp->convergence = model_.display_convergence(frame_conv, frame_valid);
+	// The common window: no strip seen by one eye at the picture's sides.
+	vp->edge_crop = model_.display_edge_crop(vp->convergence, clip_ ? &clip_->timeline() : nullptr);
 	return true;
 }
 
