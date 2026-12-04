@@ -71,5 +71,50 @@ main()
 	ramp.step(&a1, &b);
 	CHECK(std::fabs(a1 - mid) < 0.001f); // no jump back to the old start
 	CHECK(describe(r).find("matches 456") != std::string::npos);
+
+	// Spec v9 §5.9 PAUSED (GPU-only frames): the last VALID fit read for the
+	// SAME camera, else "paused" (never reported as "not valid").
+	{
+		RefinementMemory mem;
+		RefinementReport paused;
+		paused.present = true;
+		paused.paused = true;
+		RefinementReport got = mem.choose(7, paused); // nothing remembered yet
+		CHECK(!got.valid && got.paused && !got.from_memory);
+		CHECK(describe(got).find("paused") != std::string::npos);
+		CHECK(describe(got).find("not valid") == std::string::npos);
+		CHECK(describe(got).find("VALID") == std::string::npos);
+		CHECK(describe(got).find("nothing fitted") != std::string::npos);
+		RefinementReport fit;
+		fit.present = true;
+		fit.valid = true;
+		fit.A = 0.004f;
+		fit.matches = 120;
+		fit.windows = 3;
+		got = mem.choose(7, fit);
+		CHECK(got.valid && !got.from_memory && got.A == fit.A);
+		got = mem.choose(7, paused);
+		CHECK(got.valid && got.from_memory && got.paused);
+		CHECK(got.A == fit.A && got.matches == fit.matches);
+		CHECK(describe(got).find("last fit") != std::string::npos);
+		// Another camera: never its fit.
+		got = mem.choose(8, paused);
+		CHECK(!got.valid && !got.from_memory);
+		// Not valid and NOT paused (nothing fitted, refinement off): as it is.
+		RefinementReport none;
+		none.present = true;
+		got = mem.choose(7, none);
+		CHECK(!got.valid && !got.from_memory);
+		CHECK(describe(got).find("not valid") != std::string::npos);
+		// Valid AND paused (the runtime's last fit in force): as it is.
+		RefinementReport vp = fit;
+		vp.paused = true;
+		vp.A = 0.001f;
+		got = mem.choose(7, vp);
+		CHECK(got.valid && !got.from_memory && got.A == 0.001f);
+		mem.forget();
+		got = mem.choose(7, paused);
+		CHECK(!got.valid);
+	}
 	return CHECK_DONE();
 }

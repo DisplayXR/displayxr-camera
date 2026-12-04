@@ -545,6 +545,11 @@ StillCapture::take(const ShotContext &ctx)
 		} else if (still.raw) {
 			const Rectification view = ctx.frame->rect ? *ctx.frame->rect : Rectification();
 			still_usable = still_rectification(view, still.raw_cal, W, H, &still_rect, &how);
+			if (still.refinement.paused) {
+				// Spec v9 §5.9: the runtime could not measure (GPU-only frames): say so, not "not valid".
+				how += still.refinement.from_memory ? "; vertical refinement paused: the last fit read for this camera"
+				                                    : "; vertical refinement paused (nothing fitted yet)";
+			}
 		} else {
 			still_rect = identity_rectification(still.rect_cal, W, H);
 			how = "the runtime's rectified still";

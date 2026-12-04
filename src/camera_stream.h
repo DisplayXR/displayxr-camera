@@ -545,6 +545,7 @@ private:
 	bool calib_gen_seen_ = false;
 	RawCalibration raw_cal_;         //!< the RAW calibration rect_ was built from
 	RefinementReport refinement_;    //!< the latest one read (query_raw_calibration)
+	RefinementMemory refinement_memory_; //!< the last VALID one per camera, for a paused refinement (worker thread)
 	std::string last_refinement_log_;
 	CorrectionRamp ramp_;            //!< eases a new vertical correction in
 	bool listed_ = false; //!< an enumeration said which facings exist (guarded by mutex_)

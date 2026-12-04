@@ -690,6 +690,8 @@ CameraStream::query_raw_calibration(uint64_t camera_id, const ModeDesc *mode, Ra
 	rr.matches = ref.matchCount;
 	rr.windows = ref.windowCount;
 	rr.updates = ref.updateCount;
+	rr.paused = (ref.flags & XR_STEREO_CAMERA_VERTICAL_REFINEMENT_PAUSED_BIT_DXR) != 0;
+	rr = refinement_memory_.choose(camera_id, rr); // paused: the last fit read for this camera, if any
 	std::string rwhy;
 	RefinementPolicy policy;
 #ifdef __ANDROID__
@@ -1998,6 +2000,8 @@ CameraStream::still_ready(uint64_t request_id, XrStereoCameraStreamDXR stream)
 			rr.matches = ref.matchCount;
 			rr.windows = ref.windowCount;
 			rr.updates = ref.updateCount;
+			rr.paused = (ref.flags & XR_STEREO_CAMERA_VERTICAL_REFINEMENT_PAUSED_BIT_DXR) != 0;
+			rr = refinement_memory_.choose(camera_id_, rr);
 			if (!c.valid) {
 				res.error = "the still came without its RAW calibration";
 			}
