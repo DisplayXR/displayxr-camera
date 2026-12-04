@@ -345,6 +345,28 @@ public:
 	 */
 	void
 	gpu_unusable(uint64_t serial, const char *why, bool permanent);
+	/*!
+	 * Render thread: the GPU stream whose frame on screen the worker wants
+	 * copied before it closes the stream for a reopen (KeepBeforeClose,
+	 * gpu_frames.h), 0 = none. Answer with gpu_kept() once the copy completed
+	 * on the GPU (or cannot be made); held() then carries that stream's last
+	 * frame (CpuStereoFrame::gpu) and the copy stands in for it.
+	 */
+	uint64_t
+	gpu_keep_asked() const
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		return keep_.asked();
+	}
+	void
+	gpu_kept(uint64_t serial, bool ok)
+	{
+		{
+			std::lock_guard<std::mutex> lk(mutex_);
+			keep_.kept(serial, ok);
+		}
+		wake_worker();
+	}
 	//! The current stream delivers hardware buffers.
 	bool
 	gpu_active() const
@@ -564,6 +586,11 @@ private:
 	// GPU-buffer delivery (worker).
 	TransportPolicy policy_;
 	HeldFrames gpu_held_;
+	KeepBeforeClose keep_; //!< the frame on screen copied before a GPU stream closes (mutex_)
+	//! Worker: may the GPU stream close now for a reopen (its frame on screen kept)?
+	//! False = wait (on the wake) and ask again.
+	bool
+	keep_ready_to_close(double now);
 	bool gpu_ = false;              //!< the open stream delivers hardware buffers
 	bool ended_gpu_ = false;        //!< ended_stream_ was a GPU stream
 	uint64_t serial_ = 0;           //!< bumps at every open: a release names its stream

@@ -124,6 +124,23 @@ GpuPairSource::init(const VkCtx &ctx, CameraStream *camera, uint32_t slots)
 	if (luma_pass_ == VK_NULL_HANDLE) {
 		luma_failed_ = true;
 	}
+	// The keep copy: RGBA8 (the sampler's R'G'B' as they are, like the preview
+	// reads them), every pixel written, ends ready for the preview to sample.
+	at.format = VK_FORMAT_R8G8B8A8_UNORM;
+	at.finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	dep[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	dep[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	dep[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	if (vkCreateRenderPass(d, &rp, nullptr, &keep_pass_) != VK_SUCCESS) {
+		keep_pass_ = VK_NULL_HANDLE; // no copy: a switch shows black as before
+	}
+	if (!vk_create_host_buffer(ctx_, sizeof(RectifyUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &keep_rect_ubo_) ||
+	    !vk_create_host_buffer(ctx_, sizeof(LumaParams), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &keep_param_ubo_)) {
+		if (keep_pass_ != VK_NULL_HANDLE) {
+			vkDestroyRenderPass(d, keep_pass_, nullptr);
+			keep_pass_ = VK_NULL_HANDLE;
+		}
+	}
 	ready_ = true;
 	LOGW("gpu frames: ready (acquire fences waited on the %s, release fences %s)",
 	     import_fd_ != nullptr ? "GPU" : "CPU (no sync_file import)",
@@ -156,6 +173,14 @@ GpuPairSource::destroy()
 	if (luma_pass_ != VK_NULL_HANDLE) {
 		vkDestroyRenderPass(d, luma_pass_, nullptr);
 		luma_pass_ = VK_NULL_HANDLE;
+	}
+	free_keep();
+	later_.flush();
+	vk_destroy_buffer(ctx_, &keep_rect_ubo_);
+	vk_destroy_buffer(ctx_, &keep_param_ubo_);
+	if (keep_pass_ != VK_NULL_HANDLE) {
+		vkDestroyRenderPass(d, keep_pass_, nullptr);
+		keep_pass_ = VK_NULL_HANDLE;
 	}
 	auto drop_sems = [&](std::vector<VkSemaphore> &v) {
 		for (VkSemaphore s : v) {
@@ -214,6 +239,11 @@ GpuPairSource::frame_begun(uint32_t slot)
 	slot_waits_[slot].clear();
 	if (slot_seq_[slot] > 0) {
 		camera_->gpu_completed(slot_seq_[slot]);
+	}
+	if (keep_seq_ != 0 && !keep_done_ && slot_seq_[slot] >= keep_seq_) {
+		// The keep copy completed (one queue: submissions complete in order).
+		keep_done_ = true;
+		camera_->gpu_kept(keep_serial_, true);
 	}
 	harvest(slot);
 }
@@ -343,6 +373,38 @@ GpuPairSource::barrier_images(VkCommandBuffer cmd, const std::vector<VkImage> &i
 void
 GpuPairSource::drop(VkCommandBuffer cmd)
 {
+	free_keep(); // the next stream delivers (or nothing is shown any more): the copy goes
+	release_shown(cmd);
+}
+
+void
+GpuPairSource::free_keep()
+{
+	if (keep_img_.image == VK_NULL_HANDLE && keep_serial_ == 0) {
+		return;
+	}
+	const VkCtx c = ctx_;
+	VkImageMem img = keep_img_;
+	const VkFramebuffer fb = keep_fb_;
+	auto f = [c, img, fb]() mutable {
+		if (fb != VK_NULL_HANDLE) {
+			vkDestroyFramebuffer(c.device, fb, nullptr);
+		}
+		vk_destroy_image(c, &img);
+	};
+	later_.retire(f, slots_ + 1); // the frames in flight may still sample it
+	keep_img_ = VkImageMem();
+	keep_fb_ = VK_NULL_HANDLE;
+	keep_serial_ = 0;
+	keep_recorded_ = false;
+	keep_seq_ = 0;
+	keep_done_ = false;
+	keep_pair_ = RectifiedStereoPair();
+}
+
+void
+GpuPairSource::release_shown(VkCommandBuffer cmd)
+{
 	if (!shown_) {
 		have_ = false;
 		return;
@@ -380,9 +442,22 @@ GpuPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 		redo_acquire_.clear();
 	}
 	auto f = camera_->latest_gpu();
+	if (!f) {
+		// The stream closed for a reopen: the copy of its last frame stands in
+		// for it while the camera holds that frame (CameraStream::held()).
+		auto h = camera_->held();
+		if (keep_done_ && h && h->gpu && h->id.generation == keep_pair_.id.generation) {
+			release_shown(cmd);
+			*out = keep_pair_;
+			return true;
+		}
+	}
 	if (!f || !f->meta || !f->meta->rect || f->serial == failed_serial_) {
 		drop(cmd);
 		return false;
+	}
+	if (f->serial != keep_serial_ && keep_serial_ != 0) {
+		free_keep(); // a new GPU stream delivers
 	}
 	if (f != shown_) {
 		const CpuStereoFrame &m = *f->meta;
@@ -449,6 +524,14 @@ GpuPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 	shown_->note_use(seq_ + 1);
 	stamped_ = true;
 	record_luma(cmd, slot, *shown_, shown_im_);
+	const uint64_t ask = camera_->gpu_keep_asked();
+	if (ask != 0 && ask != keep_serial_) {
+		// The worker closes this stream for a reopen once the frame on screen is ours.
+		if (ask != shown_->serial || !record_keep(cmd, *shown_, shown_im_)) {
+			keep_serial_ = ask;
+			camera_->gpu_kept(ask, false);
+		}
+	}
 	*out = pair_;
 	return have_;
 }
@@ -473,6 +556,14 @@ GpuPairSource::frame_submitted(uint32_t slot, bool submitted)
 {
 	if (!ready_ || slot >= slots_) {
 		return;
+	}
+	if (keep_recorded_) {
+		keep_recorded_ = false;
+		if (submitted) {
+			keep_seq_ = seq_ + 1; // numbered below
+		} else {
+			keep_serial_ = 0; // never ran: recorded again by the next prepare
+		}
 	}
 	if (!submitted) {
 		// Nothing reached the queue: the waits and the ownership transfers go
@@ -521,12 +612,16 @@ GpuPairSource::destroy_luma_pipeline(bool now)
 {
 	VkDevice d = ctx_.device;
 	const VkPipeline p = luma_pipe_;
+	const VkPipeline kp = keep_pipe_;
 	const VkDescriptorPool dp = luma_pool_;
 	const VkPipelineLayout pl = luma_pl_;
 	const VkDescriptorSetLayout dl = luma_layout_;
-	auto f = [d, p, dp, pl, dl] {
+	auto f = [d, p, kp, dp, pl, dl] {
 		if (p != VK_NULL_HANDLE) {
 			vkDestroyPipeline(d, p, nullptr);
+		}
+		if (kp != VK_NULL_HANDLE) {
+			vkDestroyPipeline(d, kp, nullptr);
 		}
 		if (dp != VK_NULL_HANDLE) {
 			vkDestroyDescriptorPool(d, dp, nullptr);
@@ -544,6 +639,8 @@ GpuPairSource::destroy_luma_pipeline(bool now)
 		later_.retire(f, slots_ + 1);
 	}
 	luma_pipe_ = VK_NULL_HANDLE;
+	keep_pipe_ = VK_NULL_HANDLE;
+	keep_set_ = VK_NULL_HANDLE;
 	luma_pool_ = VK_NULL_HANDLE;
 	luma_pl_ = VK_NULL_HANDLE;
 	luma_layout_ = VK_NULL_HANDLE;
@@ -584,10 +681,11 @@ GpuPairSource::ensure_luma_pipeline(VkSampler ycbcr, uint64_t gen)
 		return false;
 	}
 	// A Y'CbCr sampler may take several descriptors (multi-planar): room for 3 each.
-	VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 3},
-	                              {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2}};
+	// Two sets: the luma pass's and the keep copy's (each its own uniforms).
+	VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * 2 * 3},
+	                              {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * 2}};
 	VkDescriptorPoolCreateInfo dpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-	dpi.maxSets = 1;
+	dpi.maxSets = 2;
 	dpi.poolSizeCount = 2;
 	dpi.pPoolSizes = ps;
 	if (vkCreateDescriptorPool(d, &dpi, nullptr, &luma_pool_) != VK_SUCCESS) {
@@ -602,6 +700,9 @@ GpuPairSource::ensure_luma_pipeline(VkSampler ycbcr, uint64_t gen)
 	if (vkAllocateDescriptorSets(d, &ai, &luma_set_) != VK_SUCCESS) {
 		destroy_luma_pipeline(true);
 		return false;
+	}
+	if (vkAllocateDescriptorSets(d, &ai, &keep_set_) != VK_SUCCESS) {
+		keep_set_ = VK_NULL_HANDLE; // no keep copy; the luma pass is unaffected
 	}
 	VkShaderModule vs = vk_shader(d, fullscreen_vert_data, sizeof(fullscreen_vert_data));
 	VkShaderModule fs = vk_shader(d, luma_frag_data, sizeof(luma_frag_data));
@@ -647,6 +748,15 @@ GpuPairSource::ensure_luma_pipeline(VkSampler ycbcr, uint64_t gen)
 	gp.layout = luma_pl_;
 	gp.renderPass = luma_pass_;
 	const VkResult r = vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gp, nullptr, &luma_pipe_);
+	if (r == VK_SUCCESS && keep_pass_ != VK_NULL_HANDLE && keep_set_ != VK_NULL_HANDLE) {
+		// The keep copy: the same shader (luma.z = 1), RGBA, its own pass.
+		cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT |
+		                     VK_COLOR_COMPONENT_A_BIT;
+		gp.renderPass = keep_pass_;
+		if (vkCreateGraphicsPipelines(d, VK_NULL_HANDLE, 1, &gp, nullptr, &keep_pipe_) != VK_SUCCESS) {
+			keep_pipe_ = VK_NULL_HANDLE;
+		}
+	}
 	vkDestroyShaderModule(d, vs, nullptr);
 	vkDestroyShaderModule(d, fs, nullptr);
 	if (r != VK_SUCCESS) {
@@ -723,6 +833,156 @@ GpuPairSource::ensure_luma_target(uint32_t w, uint32_t h)
 	if (!vk_create_readback_buffer(ctx_, (VkDeviceSize)w * h, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &luma_read_)) {
 		return false;
 	}
+	return true;
+}
+
+bool
+GpuPairSource::ensure_keep_target(uint32_t w, uint32_t h)
+{
+	if (keep_img_.image != VK_NULL_HANDLE && keep_img_.w == w && keep_img_.h == h) {
+		return true;
+	}
+	free_keep();
+	VkDevice d = ctx_.device;
+	VkImageCreateInfo ii = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+	ii.imageType = VK_IMAGE_TYPE_2D;
+	ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+	ii.extent = {w, h, 1};
+	ii.mipLevels = 1;
+	ii.arrayLayers = 1;
+	ii.samples = VK_SAMPLE_COUNT_1_BIT;
+	ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+	ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+	ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (vkCreateImage(d, &ii, nullptr, &keep_img_.image) != VK_SUCCESS) {
+		keep_img_.image = VK_NULL_HANDLE;
+		return false;
+	}
+	VkMemoryRequirements mr;
+	vkGetImageMemoryRequirements(d, keep_img_.image, &mr);
+	VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+	mai.allocationSize = mr.size;
+	mai.memoryTypeIndex = vk_find_memory_type(ctx_.phys, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+	if (mai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(d, &mai, nullptr, &keep_img_.memory) != VK_SUCCESS ||
+	    vkBindImageMemory(d, keep_img_.image, keep_img_.memory, 0) != VK_SUCCESS) {
+		vk_destroy_image(ctx_, &keep_img_);
+		return false;
+	}
+	VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+	vi.image = keep_img_.image;
+	vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+	vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+	if (vkCreateImageView(d, &vi, nullptr, &keep_img_.view) != VK_SUCCESS) {
+		vk_destroy_image(ctx_, &keep_img_);
+		return false;
+	}
+	keep_img_.w = w;
+	keep_img_.h = h;
+	keep_img_.format = VK_FORMAT_R8G8B8A8_UNORM;
+	VkFramebufferCreateInfo fi = {VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+	fi.renderPass = keep_pass_;
+	fi.attachmentCount = 1;
+	fi.pAttachments = &keep_img_.view;
+	fi.width = w;
+	fi.height = h;
+	fi.layers = 1;
+	if (vkCreateFramebuffer(d, &fi, nullptr, &keep_fb_) != VK_SUCCESS) {
+		keep_fb_ = VK_NULL_HANDLE;
+		vk_destroy_image(ctx_, &keep_img_);
+		return false;
+	}
+	return true;
+}
+
+bool
+GpuPairSource::record_keep(VkCommandBuffer cmd, const GpuStereoFrame &f, const AhbImporter::Imported im[2])
+{
+	if (cmd == VK_NULL_HANDLE || keep_pass_ == VK_NULL_HANDLE || !f.meta || !f.meta->rect) {
+		return false;
+	}
+	const Rectification &rect = *f.meta->rect;
+	const uint32_t kw = std::min(kKeepMaxW, rect.width);
+	const uint32_t kh = std::max(2u, (uint32_t)((uint64_t)rect.height * kw / rect.width));
+	if (!ensure_luma_pipeline(pair_.ycbcr_sampler, pair_.ycbcr_gen) || keep_pipe_ == VK_NULL_HANDLE ||
+	    !ensure_keep_target(kw, kh)) {
+		return false;
+	}
+	rectify_uniforms(rect, (RectifyUniforms *)keep_rect_ubo_.mapped);
+	LumaParams lp = {};
+	for (uint32_t e = 0; e < 2; e++) {
+		for (int i = 0; i < 3; i++) {
+			lp.mapU[e][i] = f.map[e].a[i];
+			lp.mapV[e][i] = f.map[e].a[3 + i];
+		}
+		lp.box[e][0] = f.map[e].lo[0];
+		lp.box[e][1] = f.map[e].lo[1];
+		lp.box[e][2] = f.map[e].hi[0];
+		lp.box[e][3] = f.map[e].hi[1];
+	}
+	luma_weights(ahb_.model(), lp.weights);
+	lp.scale[0] = (float)rect.width / (float)kw;
+	lp.scale[1] = (float)rect.height / (float)kh;
+	lp.scale[2] = (float)rect.width;
+	lp.scale[3] = (float)rect.height;
+	lp.luma[0] = (int32_t)kw;
+	lp.luma[1] = (int32_t)kh;
+	lp.luma[2] = 1; // the keep copy (shaders/luma.frag)
+	std::memcpy(keep_param_ubo_.mapped, &lp, sizeof(lp));
+
+	VkDescriptorImageInfo ii[2] = {{VK_NULL_HANDLE, im[0].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+	                               {VK_NULL_HANDLE, im[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+	VkDescriptorBufferInfo bi[2] = {{keep_rect_ubo_.buffer, 0, sizeof(RectifyUniforms)},
+	                                {keep_param_ubo_.buffer, 0, sizeof(LumaParams)}};
+	VkWriteDescriptorSet w[4] = {};
+	for (uint32_t i = 0; i < 4; i++) {
+		w[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+		w[i].dstSet = keep_set_;
+		w[i].dstBinding = i;
+		w[i].descriptorCount = 1;
+		w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+		if (i < 2) {
+			w[i].pImageInfo = &ii[i];
+		} else {
+			w[i].pBufferInfo = &bi[i - 2];
+		}
+	}
+	vkUpdateDescriptorSets(ctx_.device, 4, w, 0, nullptr);
+
+	VkRenderPassBeginInfo rb = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+	rb.renderPass = keep_pass_;
+	rb.framebuffer = keep_fb_;
+	rb.renderArea = {{0, 0}, {kw, kh}};
+	vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+	VkViewport vp = {0, 0, (float)kw, (float)kh, 0, 1};
+	VkRect2D sc = {{0, 0}, {kw, kh}};
+	vkCmdSetViewport(cmd, 0, 1, &vp);
+	vkCmdSetScissor(cmd, 0, 1, &sc);
+	vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, keep_pipe_);
+	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, luma_pl_, 0, 1, &keep_set_, 0, nullptr);
+	vkCmdDraw(cmd, 3, 1, 0, 0);
+	vkCmdEndRenderPass(cmd);
+
+	// What the preview is handed in place of the camera's frame: the same
+	// stream identity and geometry, one already rectified RGBA eye (shown flat).
+	keep_pair_ = RectifiedStereoPair();
+	keep_pair_.kind = PixelKind::Rgba;
+	keep_pair_.eye_w = pair_.eye_w;
+	keep_pair_.eye_h = pair_.eye_h;
+	keep_pair_.calib = pair_.calib;
+	keep_pair_.time = pair_.time;
+	keep_pair_.id = pair_.id;
+	keep_pair_.held = true;
+	for (uint32_t e = 0; e < 2; e++) {
+		keep_pair_.eye[e].plane0 = keep_pair_.eye[e].plane1 = keep_img_.view;
+	}
+	keep_serial_ = f.serial;
+	keep_recorded_ = true;
+	keep_seq_ = 0;
+	keep_done_ = false;
+	LOGW("gpu frames: the frame on screen copied (%ux%u, eye 0 rectified) to stay on screen while stream #%llu is "
+	     "replaced",
+	     kw, kh, (unsigned long long)f.serial);
 	return true;
 }
 

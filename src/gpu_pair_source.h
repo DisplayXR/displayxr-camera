@@ -142,6 +142,20 @@ private:
 	ensure_luma_target(uint32_t w, uint32_t h);
 	void
 	record_luma(VkCommandBuffer cmd, uint32_t slot, const GpuStereoFrame &f, const AhbImporter::Imported im[2]);
+	//! The keep copy (KeepBeforeClose, gpu_frames.h): eye 0 of the frame on
+	//! screen, rectified, into keep_img_ (this app's own texture), once, when the
+	//! camera asks before closing the GPU stream for a reopen. Shown (held: dimmed,
+	//! flat) while the next stream opens; freed when it delivers.
+	bool
+	record_keep(VkCommandBuffer cmd, const GpuStereoFrame &f, const AhbImporter::Imported im[2]);
+	bool
+	ensure_keep_target(uint32_t w, uint32_t h);
+	//! The keep copy goes (after the frames in flight).
+	void
+	free_keep();
+	//! The camera's frame on screen goes back (release barrier into @p cmd).
+	void
+	release_shown(VkCommandBuffer cmd);
 	void
 	harvest(uint32_t slot);
 	VkSemaphore
@@ -179,6 +193,20 @@ private:
 	VkSemaphore release_sem_[kMaxSlots] = {};         //!< exportable: the release fence of a slot's submission
 	bool signalled_[kMaxSlots] = {};
 	uint64_t exported_ = 0, export_failed_ = 0;
+
+	// The keep copy (render thread).
+	static constexpr uint32_t kKeepMaxW = 1280; //!< shown dimmed and flat: no need for more
+	VkRenderPass keep_pass_ = VK_NULL_HANDLE;
+	VkPipeline keep_pipe_ = VK_NULL_HANDLE;
+	VkDescriptorSet keep_set_ = VK_NULL_HANDLE;
+	VkImageMem keep_img_;
+	VkFramebuffer keep_fb_ = VK_NULL_HANDLE;
+	VkBufferMem keep_rect_ubo_, keep_param_ubo_;
+	uint64_t keep_serial_ = 0;   //!< the stream whose frame the copy is of (recorded)
+	bool keep_recorded_ = false; //!< ... into the command buffer being built
+	uint64_t keep_seq_ = 0;      //!< ... by this submission (0 = not submitted yet)
+	bool keep_done_ = false;     //!< ... completed on the GPU: showable
+	RectifiedStereoPair keep_pair_;
 
 	// The luma pass (render thread records; worker reads).
 	VkRenderPass luma_pass_ = VK_NULL_HANDLE;

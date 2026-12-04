@@ -482,4 +482,38 @@ focus_window(float sx, float sy, uint32_t ew, uint32_t eh)
 	return w;
 }
 
+bool
+KeepBeforeClose::may_close(uint64_t serial, double now)
+{
+	if (serial == 0) {
+		return true;
+	}
+	if (serial != asked_) {
+		asked_ = serial;
+		since_ = now;
+		answered_ = ok_ = false;
+		return false;
+	}
+	if (answered_) {
+		return true;
+	}
+	if (now - since_ >= kMaxWaitS) {
+		answered_ = true; // the render thread did not answer: close without a copy
+		ok_ = false;
+		timeouts_++;
+		return true;
+	}
+	return false;
+}
+
+void
+KeepBeforeClose::kept(uint64_t serial, bool ok)
+{
+	if (serial == 0 || serial != asked_ || answered_) {
+		return;
+	}
+	answered_ = true;
+	ok_ = ok;
+}
+
 } // namespace dxrcam

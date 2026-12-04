@@ -11,6 +11,11 @@
 //  rows [luma.y, ...): the focus windows, RAW eye pixels (not rectified), eye 0
 //    at x [0, patch0.z), eye 1 right after it: (x0 + i, y0 + j) of the eye.
 //
+// luma.z == 1: the KEEP copy instead (gpu_pair_source.h): eye 0 RECTIFIED, as
+//   R'G'B' as the sampler returns them, every pixel (i, j) the rectified pixel
+//   centre ((i + 0.5) * sx - 0.5, (j + 0.5) * sy - 0.5), 0 outside the raw eye:
+//   the frame on screen kept in the app's own texture while its stream closes.
+//
 // The value is Y' recovered from the Y'CbCr sampler's R'G'B' with the
 // conversion's own weights: full range whatever the buffer's range.
 #version 450
@@ -35,7 +40,7 @@ layout(std140, binding = 3) uniform Params {
     vec4 box[2];    // clamp box: lo.xy, hi.zw
     vec4 weights;   // Kr, Kg, Kb
     vec4 scale;     // sx, sy (rectified pixels per luma pixel), raw eye width, raw eye height
-    ivec4 luma;     // luma eye width, luma height, 0, 0
+    ivec4 luma;     // luma eye width, luma height, mode (0 luma, 1 keep copy), 0
     ivec4 patch0;   // eye 0's focus window: x0, y0, width, height (0 = none)
     ivec4 patch1;
 } p;
@@ -49,9 +54,27 @@ float lumaAt(int e, vec2 n) {
     return clamp(dot(c, p.weights.xyz), 0.0, 1.0);
 }
 
+vec3 colourAt(int e, vec2 n) {
+    vec3 q = vec3(n, 1.0);
+    vec2 bu = clamp(vec2(dot(p.mapU[e].xyz, q), dot(p.mapV[e].xyz, q)), p.box[e].xy, p.box[e].zw);
+    return e == 0 ? texture(eye0, bu).rgb : texture(eye1, bu).rgb;
+}
+
 void main() {
     ivec2 px = ivec2(gl_FragCoord.xy);
     float W = p.scale.z, H = p.scale.w;
+    if (p.luma.z == 1) {
+        float ru = (float(px.x) + 0.5) * p.scale.x - 0.5;
+        float rv = (float(px.y) + 0.5) * p.scale.y - 0.5;
+        Eye E = u.eye[0];
+        vec3 r = dxr_rect_to_raw(u.rect, E.k, E.model, E.d0, E.d1, E.rt0, E.rt1, E.rt2, ru, rv);
+        vec3 c = vec3(0.0);
+        if (r.z > 0.5 && r.x >= 0.0 && r.y >= 0.0 && r.x <= W - 1.0 && r.y <= H - 1.0) {
+            c = clamp(colourAt(0, vec2((r.x + 0.5) / W, (r.y + 0.5) / H)), 0.0, 1.0);
+        }
+        outColor = vec4(c, 1.0);
+        return;
+    }
     float y = 0.0;
     if (px.y < p.luma.y) {
         int e = px.x >= p.luma.x ? 1 : 0;

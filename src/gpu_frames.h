@@ -408,4 +408,61 @@ struct FocusWindow
 FocusWindow
 focus_window(float sx, float sy, uint32_t ew, uint32_t eh);
 
+// ---------------------------------------------------------------------------
+// The last GPU frame kept across a stream change.
+// ---------------------------------------------------------------------------
+
+/*!
+ * A GPU-buffer stream's frames go back to the runtime with it (spec v9
+ * §5.10.3 "Reclaim"), so the picture on screen cannot simply stay while the
+ * next stream opens (another camera, another size, shared memory for Video).
+ * Before closing such a stream for a reopen, the worker asks the render
+ * thread for a copy of the frame on screen into the app's own texture (one
+ * pass, once) and closes when the copy has completed on the GPU, or after
+ * kMaxWaitS whatever happens (the render loop is not drawing: nothing to
+ * keep). The worker waits on its wake, never on a short timer. Used under the
+ * stream's lock.
+ */
+class KeepBeforeClose
+{
+public:
+	//! Worker: about to close stream @p serial for a reopen. True = close now.
+	bool
+	may_close(uint64_t serial, double now);
+	//! Render thread: the stream whose shown frame is wanted, 0 = none.
+	uint64_t
+	asked() const
+	{
+		return answered_ ? 0 : asked_;
+	}
+	//! Render thread: the copy of @p serial's frame completed on the GPU (@p ok)
+	//! or cannot be made (!ok). Either way the worker may close.
+	void
+	kept(uint64_t serial, bool ok);
+	//! The copy made for the stream just closed (the held picture), if any.
+	bool
+	have_copy(uint64_t serial) const
+	{
+		return answered_ && ok_ && asked_ == serial;
+	}
+	//! Seconds left before the worker closes anyway (> 0 while waiting).
+	double
+	wait_left(double now) const
+	{
+		return asked_ != 0 && !answered_ ? kMaxWaitS - (now - since_) : 0.0;
+	}
+	uint32_t
+	timeouts() const
+	{
+		return timeouts_;
+	}
+	static constexpr double kMaxWaitS = 0.15; //!< a few frames: the copy is one pass
+
+private:
+	uint64_t asked_ = 0;
+	double since_ = 0;
+	bool answered_ = false, ok_ = false;
+	uint32_t timeouts_ = 0;
+};
+
 } // namespace dxrcam

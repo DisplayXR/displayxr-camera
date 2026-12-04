@@ -1459,10 +1459,13 @@ CameraStream::close_stream(double now)
 	std::lock_guard<std::mutex> lk(mutex_);
 	stats_.fps = 0;
 	stats_.source_fps = stats_.service_delivered_fps = 0;
-	// Replaced by another stream right away (the user's flip, another size):
-	// its last frame stays for the screen until the new one delivers (held()).
-	// A GPU stream's frames go back with it (spec v9 §5.10.3 "Reclaim"): nothing to hold.
-	if (latest_ != nullptr && !latest_->gpu && ctl_.will_reopen() && !quit_) {
+	// Replaced by another stream right away (the user's flip, another size,
+	// shared memory for Video): its last frame stays for the screen until the
+	// new one delivers (held()). A GPU stream's frames go back with it (spec v9
+	// §5.10.3 "Reclaim"): it is held only if the render thread copied the frame
+	// on screen into its own texture first (keep_ready_to_close).
+	if (latest_ != nullptr && (!latest_->gpu || keep_.have_copy(serial_)) && ctl_.will_reopen() &&
+	    !quit_) {
 		held_ = latest_;
 		held_since_ = now;
 	}
@@ -1470,6 +1473,40 @@ CameraStream::close_stream(double now)
 	latest_.reset();
 	latest_gpu_.reset();
 	publish_card_locked();
+}
+
+bool
+CameraStream::keep_ready_to_close(double now)
+{
+	if (!gpu_ || stream_ == XR_NULL_HANDLE) {
+		return true;
+	}
+	bool ready;
+	double left;
+	uint64_t serial;
+	{
+		std::lock_guard<std::mutex> lk(mutex_);
+		if (latest_ == nullptr || !latest_->gpu || !ctl_.will_reopen() || quit_) {
+			return true; // nothing on screen to keep, or nothing will replace the stream
+		}
+		serial = serial_; // the GpuStereoFrame::serial the render thread knows
+		const uint32_t timeouts = keep_.timeouts();
+		ready = keep_.may_close(serial, now);
+		left = keep_.wait_left(now);
+		if (ready) {
+			LOGW("camera: GPU stream #%llu closing for a reopen: its frame on screen %s",
+			     (unsigned long long)serial,
+			     keep_.have_copy(serial)       ? "copied into the app's texture, kept on screen meanwhile"
+			     : keep_.timeouts() != timeouts ? "NOT kept (the render loop did not copy it in time)"
+			                                    : "NOT kept (the copy could not be made)");
+		}
+	}
+	if (!ready) {
+		// The render thread answers with gpu_kept(), which wakes this wait; the
+		// wait never outlasts KeepBeforeClose::kMaxWaitS.
+		wait_ms(std::max(1, (int)(left * 1000.0) + 1));
+	}
+	return ready;
 }
 
 void
@@ -2094,6 +2131,9 @@ CameraStream::run()
 			want = ctl_.wanted();
 		}
 		if (close_now) {
+			if (!keep_ready_to_close(now)) {
+				continue; // waited (bounded) for the copy of the frame on screen
+			}
 			close_stream(now);
 			continue;
 		}
@@ -2169,6 +2209,9 @@ CameraStream::run()
 			}
 			const char *why = nullptr;
 			if (policy_.should_switch(transport_env(), gpu_, mono_s(), &why)) {
+				if (!keep_ready_to_close(mono_s())) {
+					continue; // waited (bounded) for the copy of the frame on screen
+				}
 				LOGW("camera: transport %s: %s; re-creating the stream", gpu_ ? "LEAVING GPU buffers" : "moving to GPU buffers",
 				     why != nullptr ? why : "");
 				close_stream(mono_s()); // reopened after the usual guard, with the new transport

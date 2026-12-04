@@ -529,6 +529,41 @@ test_focus_window()
 
 } // namespace
 
+void
+test_keep_before_close()
+{
+	KeepBeforeClose k;
+	CHECK(k.may_close(0, 1.0));       // nothing shown (no GPU stream): close at once
+	CHECK(k.asked() == 0);
+	CHECK(!k.may_close(7, 10.0));     // the first ask: wait for the copy
+	CHECK(k.asked() == 7);
+	CHECK(k.wait_left(10.0) > 0.1);
+	CHECK(!k.may_close(7, 10.05));    // still waiting (woken by something else)
+	k.kept(6, true);                  // another stream's answer: ignored
+	CHECK(!k.may_close(7, 10.06));
+	k.kept(7, true);
+	CHECK(k.asked() == 0);            // asked once: the render thread copies once
+	CHECK(k.may_close(7, 10.07));
+	CHECK(k.have_copy(7));
+	CHECK(!k.have_copy(8));
+	CHECK(k.timeouts() == 0);
+	// The render thread does not answer (not drawing): close after kMaxWaitS.
+	CHECK(!k.may_close(8, 20.0));
+	CHECK(!k.have_copy(7));           // a new ask forgets the old copy
+	CHECK(!k.may_close(8, 20.0 + KeepBeforeClose::kMaxWaitS * 0.9));
+	CHECK(k.may_close(8, 20.0 + KeepBeforeClose::kMaxWaitS + 1e-3));
+	CHECK(!k.have_copy(8));
+	CHECK(k.timeouts() == 1);
+	CHECK(KeepBeforeClose::kMaxWaitS <= 0.25); // a few frames, never a visible stall of the switch
+	k.kept(8, true);                  // too late: the stream is gone
+	CHECK(!k.have_copy(8));
+	// A copy that cannot be made: close at once, no held picture.
+	CHECK(!k.may_close(9, 30.0));
+	k.kept(9, false);
+	CHECK(k.may_close(9, 30.0));
+	CHECK(!k.have_copy(9));
+}
+
 int
 main()
 {
@@ -539,6 +574,7 @@ main()
 	test_transport_flap_limit();
 	test_transport_unusable();
 	test_held_frames();
+	test_keep_before_close();
 	test_release_scheduler();
 	test_geometry();
 	test_colour();
