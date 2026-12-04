@@ -138,6 +138,9 @@ struct CameraStats
 	//! dialog may come. False for a reopen after an allowed start (it answers
 	//! from that decision), and never set by a calibration re-read on a live stream.
 	bool consent_dialog_possible = false;
+	//! The camera is starting or switching and there is nothing for the user to
+	//! do: the UI shows a small progress mark, not a card (CameraCard::busy).
+	bool busy = false;
 	bool can_flip = true;   //!< the runtime lists cameras of both facings (flip button shown)
 	bool has_front = true;  //!< a front camera is listed (the "Use front camera" offer)
 	float fps = 0;             //!< acquired by this app, last second

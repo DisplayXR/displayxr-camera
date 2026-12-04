@@ -130,6 +130,10 @@ struct State {
 	std::string camera_message;
 	std::string camera_action;
 	bool camera_action_hidden = false;
+	// The camera is starting or switching and the user has nothing to do or
+	// read: no card. After a quarter of a second three small dots pulse in
+	// the middle of the picture (a fast switch shows nothing at all).
+	bool camera_busy = false;
 
 	// Capture
 	Mode mode = Mode::Photo;

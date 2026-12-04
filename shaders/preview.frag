@@ -23,7 +23,8 @@ layout(push_constant) uniform Push {
     vec4 rowS;    // half_s = dot(rowS.xyz, vec3(x, y, 1))
     vec4 rowT;    // half_t = dot(rowT.xyz, vec3(x, y, 1))
     vec4 rect;    // .xy = the eye's offset in its images, .zw = its scale
-    ivec4 flags;  // .x = 0 NV12 / 1 RGBA / 2 RAW NV12 (rectified here) / 3 clip NV12 (BT.709 limited), .y = 1 when the target is _SRGB
+    ivec4 flags;  // .x = 0 NV12 / 1 RGBA / 2 RAW NV12 (rectified here) / 3 clip NV12 (BT.709 limited), .y = 1 when the target is _SRGB,
+                  // .z = how much darker the picture is drawn, 0 (as it is) .. 1024 (black): a camera switch's held frame and the fade back in
 } pc;
 
 struct Eye {
@@ -88,7 +89,7 @@ void main() {
     } else {
         rgb = texture(plane0, uv0).rgb;
     }
-    rgb = clamp(rgb, 0.0, 1.0);
+    rgb = clamp(rgb, 0.0, 1.0) * (1.0 - float(pc.flags.z) / 1024.0); // display-referred, as a veil over it would be
     if (pc.flags.y != 0) {
         rgb = srgbToLinear(rgb); // the _SRGB attachment encodes on store
     }

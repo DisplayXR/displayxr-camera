@@ -436,12 +436,18 @@ RawPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 	}
 	harvest(slot);
 	auto f = camera_->latest();
+	const bool held = !f;
+	if (held) {
+		f = camera_->held(); // switching cameras: the closed stream's last frame, not black
+	}
 	if (!f || !f->rect) {
 		have_ = false;
 		uploaded_index_ = 0;
 		return false;
 	}
-	if (f->time.frame_index != uploaded_index_ && f->width >= 16 && f->height >= 8) {
+	pair_.held = held;
+	if ((f->time.frame_index != uploaded_index_ || f->stream_generation != uploaded_gen_) && f->width >= 16 &&
+	    f->height >= 8) {
 		const Rectification &rect = *f->rect;
 		const uint32_t sbs_w = f->width, h = f->height, eye_w = sbs_w / 2;
 		if (rect.width != eye_w || rect.height != h) {
@@ -562,6 +568,7 @@ RawPairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *
 		timed_[slot] = timed;
 
 		uploaded_index_ = f->time.frame_index;
+		uploaded_gen_ = f->stream_generation;
 		rectified_++;
 		pair_.kind = PixelKind::Nv12Raw;
 		rectify_uniforms(rect, &pair_.rect);

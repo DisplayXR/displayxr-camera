@@ -107,6 +107,13 @@ std::vector<Scene> scenes()
 	{
 		State s = main_state();
 		s.hint_visible = false;
+		s.camera_status = CameraStatus::Paused;
+		s.camera_busy = true;  // starting / switching: three dots, no card
+		v.push_back({"CameraSwitching", "", "Main", s});
+	}
+	{
+		State s = main_state();
+		s.hint_visible = false;
 		s.camera_status = CameraStatus::Unavailable;
 		v.push_back({"CameraUnavailable", "", "Main", s});
 	}

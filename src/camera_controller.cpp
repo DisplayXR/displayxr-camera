@@ -60,7 +60,12 @@ CameraController::set_wanted(Facing f, double now)
 	}
 	wait_ = Wait::None;
 	failures_ = 0;
-	next_open_ = std::max(now, last_close_ + kMinReopen);
+	// The user chose another camera: it opens as soon as the open one is
+	// closed. The 0.5 s after a close is for retries of the SAME camera (a
+	// source that just went away); between two cameras it was half a second
+	// of nothing on screen at every flip.
+	switching_ = true;
+	next_open_ = now;
 }
 
 void
@@ -108,7 +113,7 @@ bool
 CameraController::should_open(double now) const
 {
 	return !open_ && extension_ && permission_ && visible_ && block_ == Block::None && now >= next_open_ &&
-	       now >= last_close_ + kMinReopen;
+	       (switching_ || now >= last_close_ + kMinReopen);
 }
 
 bool
@@ -136,6 +141,7 @@ void
 CameraController::on_open_result(OpenResult r, Facing facing, double now)
 {
 	opening_ = false;
+	switching_ = false; // the one open the user's choice asked for; what follows is a retry
 	switch (r) {
 	case OpenResult::Ok:
 		consent_known_ = true;
@@ -227,7 +233,9 @@ CameraController::on_closed(double now)
 	have_frames_ = false;
 	suspended_ = false;
 	last_close_ = now;
-	next_open_ = std::max(next_open_, now + kMinReopen);
+	if (!switching_) {
+		next_open_ = std::max(next_open_, now + kMinReopen);
+	}
 }
 
 double
@@ -292,6 +300,7 @@ CameraController::card() const
 		// The runtime's dialog may be on top (first start, or after a refusal);
 		// once a start succeeded it will not ask again in this run.
 		c.message = consent_known_ ? "Starting the camera\xE2\x80\xA6" : "Waiting for camera permission.";
+		c.busy = consent_known_;
 		break;
 	case CameraPhase::Stopped:
 		c.message = "Camera sharing was stopped.";
@@ -334,9 +343,11 @@ CameraController::card() const
 		break;
 	case CameraPhase::Suspended:
 		c.message = have_frames_ ? "The camera is paused." : "Starting the camera\xE2\x80\xA6";
+		c.busy = !have_frames_;
 		break; // the runtime resumes it; nothing to tap
 	case CameraPhase::Starting:
 		c.message = "Starting the camera\xE2\x80\xA6";
+		c.busy = true;
 		break;
 	}
 	return c;

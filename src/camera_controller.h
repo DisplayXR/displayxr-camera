@@ -18,7 +18,9 @@
  *    tap, never by itself.
  *  - The source going away (SOURCE_LOST / SOURCE_BUSY, BUSY at start, other
  *    errors) is retried with exponential back-off (0.5 s .. 30 s), reset by a
- *    delivered frame. Nothing is ever reopened sooner than 0.5 s after a close.
+ *    delivered frame. A camera is never REopened sooner than 0.5 s after a
+ *    close; the camera the user just switched to opens at once (its first
+ *    open only: a failure falls back to the back-off).
  *  - A missing camera (no source at all, or none of the wanted facing) is
  *    re-checked slowly (the runtime's list is live, §3) without bothering the
  *    user.
@@ -69,6 +71,9 @@ struct CameraCard
 	bool visible = false;
 	CameraPhase phase = CameraPhase::Starting;
 	std::string message; //!< the card's sentence
+	//! Only "the camera is starting": no dialog can come and nothing to tap.
+	//! The UI draws a small progress mark instead of this card.
+	bool busy = false;
 	std::string action;  //!< the button label; empty = no button
 	CardAction on_action = CardAction::None;
 };
@@ -160,6 +165,13 @@ public:
 	{
 		return open_;
 	}
+	//! Nothing stands between the app and a camera but the opening itself: a
+	//! stream closed now is being replaced (another camera, another size).
+	bool
+	will_reopen() const
+	{
+		return extension_ && permission_ && visible_ && block_ == Block::None;
+	}
 	bool
 	streaming() const
 	{
@@ -184,6 +196,18 @@ public:
 	consent_known() const
 	{
 		return consent_known_;
+	}
+	/*!
+	 * What an earlier run learned (the host keeps it across runs): the runtime
+	 * stores the user's "Allow" for this app, so the first start of a later run
+	 * does not raise its dialog either. A refusal clears it as before. If the
+	 * decision was revoked meanwhile the dialog still comes, over whatever the
+	 * app shows; this only decides what the app shows while it waits.
+	 */
+	void
+	set_consent_known(bool known)
+	{
+		consent_known_ = known;
 	}
 	CameraCard
 	card() const;
@@ -227,6 +251,9 @@ private:
 	uint32_t failures_ = 0;
 	uint64_t generation_ = 0;
 	bool consent_known_ = false;
+	//! The user chose another camera and it has not been opened yet: the open
+	//! does not wait out kMinReopen after the close of the one it replaces.
+	bool switching_ = false;
 	bool facings_known_ = false;
 	bool has_front_ = false, has_rear_ = false;
 };

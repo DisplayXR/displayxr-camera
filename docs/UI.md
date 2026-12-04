@@ -173,6 +173,14 @@ Radii: chips 6, pills 999, segments 9-14, buttons 12-14, panel 20, thumbnail
   your eyes are found"; nothing else changes.
 - Camera paused / unavailable: centred card in the picture area, panel style,
   one sentence and one action.
+- Camera starting or switching (front <-> rear, another video size): no
+  card and never a black picture. The last frame of the camera that was
+  closed stays, at 38 % and flat (one eye in both, at the screen), and the
+  new camera's picture rises from that dim in 0.2 s; at the app's start the
+  first picture fades in from black. If the wait passes a quarter of a
+  second, three small dots pulse in the middle of the picture. A card
+  appears only when the user has something to read or do (permission,
+  refused, unavailable, stopped).
 - Front camera: same layout, mirrored preview, no focus controls.
 - Phone (portrait-natural, pair upright in portrait): rail moves to the bottom
   edge, meter stays on the left; same tokens. The screen turns to the class in

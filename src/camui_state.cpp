@@ -30,6 +30,7 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	s.camera_message = in.camera_message;
 	s.camera_action = in.camera_action;
 	s.camera_action_hidden = in.camera_action_hidden;
+	s.camera_busy = in.camera_busy;
 	s.mode = host.mode;
 	s.rec = host.rec;
 	s.rec_elapsed_s = host.rec_elapsed_s;

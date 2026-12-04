@@ -101,6 +101,7 @@ private:
 	bool timed_[kMaxSlots] = {};
 
 	uint64_t uploaded_index_ = 0;
+	uint64_t uploaded_gen_ = 0; //!< the stream of uploaded_index_ (indices restart with every stream)
 	bool have_ = false;
 	RectifiedStereoPair pair_;
 
@@ -150,6 +151,9 @@ public:
 	prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair *out) override
 	{
 		auto f = camera_->latest();
+		if (!f) {
+			f = camera_->held(); // a camera switch in progress: the source that showed it keeps it
+		}
 		using_raw_ = f && f->rect != nullptr;
 		return (using_raw_ ? raw_ : rectified_)->prepare(cmd, slot, out);
 	}

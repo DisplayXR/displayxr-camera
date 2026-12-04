@@ -1651,6 +1651,42 @@ struct Run
 	uint64_t trace_gen = 0;
 	uint32_t trace_lines = 0;
 	uint32_t trace_new_frames = 0;
+
+	// ---- the picture's brightness around a camera switch (render thread) ----
+	// The frame loop never shows black between two cameras: the closed stream's
+	// last frame stays, dimmed and flat (CameraStream::held()), and the new
+	// camera's picture rises from that dim (or from black, at the app's start).
+	static constexpr float kHeldGain = 0.38f;  //!< how bright a held frame is drawn
+	static constexpr double kDimS = 0.12;      //!< live -> held
+	static constexpr double kRiseS = 0.20;     //!< held (or black) -> live, a full 0 -> 1
+	float picture_gain = 0.0f; //!< nothing was on screen yet: the first picture fades in
+	int64_t picture_gain_ns = 0;
+	bool held_logged = false;
+	int64_t held_since_ns = 0;
+	void
+	picture_gain_step(bool have_pair, bool held)
+	{
+		const int64_t now = mono_ns();
+		const double dt = picture_gain_ns != 0 ? std::min(0.1, (double)(now - picture_gain_ns) / 1e9) : 0.0;
+		picture_gain_ns = now;
+		if (!have_pair) {
+			picture_gain = 0.0f; // nothing drawn: whatever comes next fades in
+		} else if (held) {
+			picture_gain = std::max(kHeldGain, picture_gain - (float)(dt / kDimS) * (1.0f - kHeldGain));
+		} else {
+			picture_gain = std::min(1.0f, picture_gain + (float)(dt / kRiseS));
+		}
+		// One WARN per switch: how long the held frame stood in for the camera.
+		if (held && !held_logged) {
+			held_logged = true;
+			held_since_ns = now;
+		} else if (!held && held_logged) {
+			held_logged = false;
+			LOGW("camera switch: the last frame was held for %.0f ms (dimmed, flat), then %s",
+			     (double)(now - held_since_ns) / 1e6,
+			     have_pair ? "the new camera's picture came in" : "nothing was left to show");
+		}
+	}
 	void
 	trace_flip(const RectifiedStereoPair &pair, const CameraStats &cs, bool conv_valid, float conv)
 	{
@@ -2114,6 +2150,7 @@ struct Run
 				VkCommandBuffer cmd = VK_NULL_HANDLE;
 				uint32_t slot = 0;
 				bool have_pair = false;
+				bool held_pair = false; //!< the picture is a camera switch's held frame, not a live one
 				if (XR_SUCCEEDED(r)) {
 					const int64_t tb0 = mono_ns();
 					slot = g_renderer.begin_frame(&cmd);
@@ -2126,6 +2163,7 @@ struct Run
 					const int64_t tb1 = mono_ns();
 					have_pair = review ? false : g_pairs.prepare(cmd, slot, &pair);
 					blink_observe(have_pair, pair);
+					held_pair = have_pair && pair.held;
 					if (have_pair && pair.time.frame_index != lat_shown_index && pair.time.left_ns > 0) {
 						lat_shown_index = pair.time.frame_index;
 						lat_pending_cap_ns = pair.time.left_ns;
@@ -2194,6 +2232,15 @@ struct Run
 					g_frame_conv_gen = have_pair && pair.id.valid ? pair.id.generation : 0;
 				}
 				ViewMapping mapping = compute_view_mapping(vp);
+				if (held_pair) {
+					// A held frame is a still photograph of the camera that is gone:
+					// one eye in both, at the screen, so nothing about it is 3D.
+					mapping.eye[1] = mapping.eye[0];
+				}
+				if (!review) {
+					picture_gain_step(have_pair, held_pair);
+				}
+				g_renderer.set_picture_gain(review ? 1.0f : picture_gain);
 				if (g_wrong_3d && !review) {
 					mapping.eye[1] = mapping.eye[0]; // flat: the displayed left eye in both
 				}
@@ -2255,14 +2302,14 @@ struct Run
 						const int64_t tc0 = mono_ns();
 						g_still.submit(); // its own command buffer + fence, before the frame's
 						CaptureResult res;
-						if (have_pair) {
+						if (have_pair && !held_pair) {
 							auto lf = g_camera->latest();
 							if (lf && lf->time.frame_index == pair.time.frame_index) {
 								res = lf->result;
 							}
 						}
 						VkSemaphore w = VK_NULL_HANDLE, sig = VK_NULL_HANDLE;
-						g_video.frame(cmd, slot, have_pair ? &pair : nullptr, g_frame_conv, res, &w, &sig);
+						g_video.frame(cmd, slot, have_pair && !held_pair ? &pair : nullptr, g_frame_conv, res, &w, &sig);
 						if (w != VK_NULL_HANDLE) {
 							g_renderer.add_submit_sync(w, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, sig);
 							rec_cost_ns += mono_ns() - tc0;
@@ -2571,6 +2618,7 @@ struct Run
 		g_pairs.init(g_camera, &g_source, &g_raw_source);
 		g_camera->set_connection_gate(&g_gate);
 		g_camera->set_frame_counter(&g_frames_presented);
+		g_camera->set_state_dir(g_files_dir); // what an earlier run learned (the runtime's consent)
 		// Without the extension the camera reports "no 3D camera source" (a card
 		// with no button), never a paused camera that cannot resume.
 		g_camera->init(g_has_camera ? g_instance : XR_NULL_HANDLE, g_system, g_camera_spec);

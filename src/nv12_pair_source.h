@@ -40,6 +40,7 @@ private:
 	VkBufferMem staging_[kMaxSlots];
 	VkImageMem y_, uv_;
 	uint64_t uploaded_index_ = 0;
+	uint64_t uploaded_gen_ = 0; //!< the stream of uploaded_index_ (indices restart with every stream)
 	bool have_ = false;
 	RectifiedStereoPair pair_;
 };

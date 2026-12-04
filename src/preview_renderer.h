@@ -87,6 +87,15 @@ public:
 	void
 	wait_idle();
 
+	//! How bright the stereo picture is drawn from now on, 1 = as it is .. 0 =
+	//! black (the overlays are not touched). The host animates it around a
+	//! camera switch (main.cpp picture_gain_step).
+	void
+	set_picture_gain(float gain)
+	{
+		picture_gain_ = gain;
+	}
+
 	/*!
 	 * For the NEXT render_and_submit only: also wait on @p wait (at @p stage) and
 	 * signal @p signal (VK_NULL_HANDLE = none). The capture stage records into the
@@ -190,6 +199,7 @@ private:
 	std::atomic<int> dump_workers_{0};
 	std::unordered_map<VkImage, Target> targets_;
 	VkSemaphore extra_wait_ = VK_NULL_HANDLE, extra_signal_ = VK_NULL_HANDLE;
+	float picture_gain_ = 1.0f;
 	VkPipelineStageFlags extra_stage_ = 0;
 };
 
