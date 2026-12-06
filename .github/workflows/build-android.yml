@@ -1,0 +1,201 @@
+name: Build Android
+
+# Builds the DisplayXR Camera APK (com.displayxr.camera, arm64) and runs the
+# host unit tests in tests/. On a v* tag it builds a release-SIGNED APK and
+# attaches it to that tag's GitHub Release as
+#   DisplayXR-Camera-<X.Y.Z>-android-arm64.apk
+#
+# This repo is PRIVATE, so every minute here comes out of the org's shared
+# Actions allowance. Hence: one Linux job, no push-to-main trigger (a PR has
+# already built the same tree), doc-only PRs skipped, superseded PR runs
+# cancelled.
+#
+# Signing is driven entirely by repo secrets; no keystore lives in the repo:
+#   ANDROID_KEYSTORE_BASE64  ANDROID_KEYSTORE_PASSWORD  ANDROID_KEY_ALIAS  ANDROID_KEY_PASSWORD
+# android/build.gradle signs the release build when ANDROID_KEYSTORE_FILE is set.
+# They are used on tag builds only. PR builds produce an unsigned release APK
+# (uploaded as a short-lived artifact); a tag build without all four secrets
+# FAILS rather than attach an unsigned or debug APK to a release.
+
+on:
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+      - 'branding/**'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write # gh release create/upload on a tag
+    env:
+      IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # Full history + tags: versionCode/versionName come from
+          # `git describe --tags` (android/build.gradle). A shallow clone fails
+          # the build on purpose; with no v* tag the version is 0.0.0+<commits>.
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      # The runner image ships an Android SDK; make sure the exact pieces the
+      # build pins (root build.gradle) are there. A no-op when already installed.
+      - name: Android SDK pieces (NDK, CMake, build-tools, platform)
+        run: |
+          set -euo pipefail
+          ndk=$(sed -n "s/.*ndk_version *= *'\([^']*\)'.*/\1/p" build.gradle)
+          cm=$(sed -n "s/.*cmake_version *= *'\([^']*\)'.*/\1/p" build.gradle)
+          bt=$(sed -n "s/.*buildToolsVersion *= *'\([^']*\)'.*/\1/p" build.gradle)
+          sdk=$(sed -n "s/.*sharedCompileSdk *= *\([0-9]*\).*/\1/p" build.gradle)
+          echo "ndk=$ndk cmake=$cm build-tools=$bt platform=android-$sdk"
+          [ -n "$ndk" ] && [ -n "$cm" ] && [ -n "$bt" ] && [ -n "$sdk" ]
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null || true
+          "$SDKM" --install "ndk;$ndk" "cmake;$cm" "build-tools;$bt" "platforms;android-$sdk" >/dev/null
+          echo "AAPT2=$ANDROID_HOME/build-tools/$bt/aapt2" >> "$GITHUB_ENV"
+          echo "APKSIGNER=$ANDROID_HOME/build-tools/$bt/apksigner" >> "$GITHUB_ENV"
+
+      - name: Install glslangValidator (shader compile)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends glslang-tools
+          glslangValidator --version | head -1
+
+      # Host unit tests of the viewfinder's pure code (tests/CMakeLists.txt).
+      # Pulls the public DisplayXR/displayxr-media at its pinned tag
+      # (cmake/dxrmedia.cmake), no credential needed.
+      - name: Host tests (tests/)
+        run: |
+          cmake -S tests -B build-host-tests -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host-tests -j"$(nproc)"
+          ctest --test-dir build-host-tests --output-on-failure
+
+      # The client wake library is a release asset on the PUBLIC runtime repo;
+      # the script downloads it over plain HTTPS. No credential: this job's
+      # GITHUB_TOKEN is not one for another repository anyway.
+      - name: Fetch the DisplayXR client wake library
+        run: ./android/fetch-client-aar.sh
+
+      - name: Require the signing secrets on a tag build
+        if: env.IS_TAG == 'true'
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KP: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KA: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KK: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=""
+          [ -n "$KS" ] || missing="$missing ANDROID_KEYSTORE_BASE64"
+          [ -n "$KP" ] || missing="$missing ANDROID_KEYSTORE_PASSWORD"
+          [ -n "$KA" ] || missing="$missing ANDROID_KEY_ALIAS"
+          [ -n "$KK" ] || missing="$missing ANDROID_KEY_PASSWORD"
+          if [ -n "$missing" ]; then
+            echo "::error::tag build of $GITHUB_REF_NAME but these repo secrets are not set:$missing. Refusing to release an unsigned APK."
+            exit 1
+          fi
+
+      - name: Decode release keystore (tag builds only)
+        if: env.IS_TAG == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+
+      - name: Build release APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ env.IS_TAG == 'true' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ env.IS_TAG == 'true' && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ env.IS_TAG == 'true' && secrets.ANDROID_KEY_PASSWORD || '' }}
+        run: ./gradlew :android:assembleRelease --no-daemon
+
+      # Read the stamps FROM THE ARTIFACT. A tag build must name itself exactly
+      # after the tag: a -<n>-g<sha> or -dirty suffix means the tag is not the
+      # commit that was built.
+      - name: Verify the APK (version, not debuggable, signature on a tag)
+        run: |
+          set -euo pipefail
+          if [ "$IS_TAG" = "true" ]; then
+            APK=android/build/outputs/apk/release/android-release.apk
+          else
+            APK=android/build/outputs/apk/release/android-release-unsigned.apk
+          fi
+          [ -f "$APK" ] || { echo "::error::expected $APK"; ls -la android/build/outputs/apk/release || true; exit 1; }
+          badging=$("$AAPT2" dump badging "$APK")
+          pkg=$(printf '%s\n' "$badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+          vcode=$(printf '%s\n' "$badging" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -1)
+          vname=$(printf '%s\n' "$badging" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -1)
+          echo "APK $APK: package=$pkg versionCode=$vcode versionName=$vname size=$(stat -c %s "$APK")"
+          [ "$pkg" = "com.displayxr.camera" ] || { echo "::error::package is '$pkg'"; exit 1; }
+          case "$vcode" in ''|*[!0-9]*) echo "::error::versionCode '$vcode' is not a positive integer"; exit 1 ;; esac
+          [ "$vcode" -ge 1 ] || { echo "::error::versionCode $vcode"; exit 1; }
+          if printf '%s\n' "$badging" | grep -q '^application-debuggable'; then
+            echo "::error::release APK is debuggable"; exit 1
+          fi
+          if [ "$IS_TAG" = "true" ]; then
+            if [ "$vname" != "$GITHUB_REF_NAME" ]; then
+              echo "::error::tag build of $GITHUB_REF_NAME produced versionName '$vname'; the released APK must carry exactly the tag."
+              exit 1
+            fi
+            "$APKSIGNER" verify --print-certs "$APK" | grep -E 'Signer #1 certificate (DN|SHA-256)'
+          fi
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Stage the APK
+        run: |
+          set -euo pipefail
+          if [ "$IS_TAG" = "true" ]; then VER="${GITHUB_REF_NAME#v}"; else VER="dev-${GITHUB_SHA::8}-unsigned"; fi
+          mkdir -p out
+          cp "$APK" "out/DisplayXR-Camera-${VER}-android-arm64.apk"
+          ls -la out
+
+      - name: Upload APK artifact (non-tag builds)
+        if: env.IS_TAG != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DisplayXR-Camera-apk
+          path: out/*.apk
+          retention-days: 3
+          if-no-files-found: error
+
+      # Creates the release if it does not exist yet (empty body; notes are
+      # written by hand), then attaches the signed APK.
+      - name: Attach the signed APK to the GitHub Release
+        if: env.IS_TAG == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          FILE="out/DisplayXR-Camera-${GITHUB_REF_NAME#v}-android-arm64.apk"
+          [ -f "$FILE" ]
+          if ! gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" --notes ""
+          fi
+          gh release upload "$GITHUB_REF_NAME" "$FILE" -R "$GITHUB_REPOSITORY" --clobber
+
+      - name: Remove the keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
