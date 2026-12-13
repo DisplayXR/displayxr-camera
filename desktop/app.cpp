@@ -75,9 +75,9 @@ App::~App()
 	if (camera_ != nullptr) {
 		camera_->set_frame_sink(nullptr);
 	}
-	recorder_.reset();
 	usb_.close();
 	fake_.stop();
+	recorder_.reset(); // after the cameras: their threads may still have been handing it a frame
 	if (xr_.vk().device != VK_NULL_HANDLE) {
 		vkDeviceWaitIdle(xr_.vk().device);
 	}
