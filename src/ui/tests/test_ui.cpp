@@ -1375,8 +1375,119 @@ static void test_shutter_blink()
 	NEAR(thumb_w(e.ui.update(e.st, e.t)), w0, 1e-3);
 }
 
+static void test_no_recorder()
+{
+	// No recorder: no PHOTO / VIDEO switch; the shutter sits where the group's centre is.
+	State s = scene("Main");
+	s.can_record = false;
+	s.can_flip = false;
+	Driver d(s);
+	Rect r;
+	EXPECT(!d.ui.control_rect(kCtlModePhoto, &r));
+	EXPECT(!d.ui.control_rect(kCtlModeVideo, &r));
+	Rect sh = rect_of(d.ui, kCtlShutter), pro = rect_of(d.ui, kCtlPro), th = rect_of(d.ui, kCtlThumbnail);
+	NEAR(sh.y + sh.h * 0.5f, (pro.y + pro.h + th.y) * 0.5f, 1.0);
+	EXPECT(has(d.tap_ctl(kCtlShutter), IntentKind::Shutter));
+	// The rows a host can leave out of the pro panel.
+	d.st.pro.open = true;
+	d.ui.settle();
+	d.ui.update(d.st, d.t);
+	EXPECT(d.ui.control_rect(kCtlExposureSlider, &r) && d.ui.control_rect(kCtlGrid, &r));
+	d.st.pro.show_exposure = d.st.pro.show_keep_originals = false;
+	d.ui.update(d.st, d.t);
+	EXPECT(!d.ui.control_rect(kCtlExposureSlider, &r));
+	EXPECT(!d.ui.control_rect(kCtlKeepOriginals, &r));
+	EXPECT(d.ui.control_rect(kCtlGrid, &r) && d.ui.control_rect(kCtlDepthGuide, &r));
+}
+
+static void test_source_picker()
+{
+	State s = scene("Main");
+	Rect r;
+	{
+		Driver d(s);  // the phone app: the name chip is not a button
+		EXPECT(!d.ui.control_rect(kCtlSource, &r));
+	}
+	s.source.available = true;
+	s.camera_name = "USB stereo camera";
+	s.source.items = {{"Tracking camera", "Never opened", true}, {"USB stereo camera", "3840 x 2160", false},
+	                  {"Webcam", "", false}};
+	s.source.selected = 1;
+	for (float density : {1.0f, 1.5f}) {
+		Driver d(s, (int)(1280 * density), (int)(720 * density), density);
+		EXPECT(has(d.tap_ctl(kCtlSource), IntentKind::SetSourceOpen));
+		EXPECT(!d.ui.control_rect(kCtlSourceClose, &r));
+		d.st.source.open = true;
+		d.ui.settle();
+		d.ui.update(d.st, d.t);
+		// A blocked camera is listed and is not a control, wherever it is tapped.
+		EXPECT(!d.ui.control_rect(kCtlSourceItem0, &r));
+		bool listed = false;
+		for (const Ui::TextItem &t : d.ui.layout_texts())
+			if (t.text == "Tracking camera") {
+				listed = true;
+				for (const Intent &i : d.tap(t.rect.x + 4, t.rect.y + 4)) EXPECT(i.kind != IntentKind::SelectSource);
+			}
+		EXPECT(listed);
+		auto in = d.tap_ctl(kCtlSourceItem0 + 2);
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SelectSource && in[0].value == 2.0f);
+		in = d.tap_ctl(kCtlLayoutFull);
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SetSourceLayout && in[0].value == 2.0f);
+		in = d.tap_ctl(kCtlSwapEyes);
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SetSwapEyes && in[0].value == 1.0f);
+		EXPECT(has(d.tap_ctl(kCtlSourceRescan), IntentKind::RescanSources));
+		// A tap beside the picker closes it and does not move the depth plane.
+		in = d.tap(900 * density, 400 * density);
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SetSourceOpen && in[0].value == 0.0f);
+	}
+	// The microphone: a row only for a host that records; its list takes the panel's place.
+	{
+		State m = s;
+		m.source.open = true;
+		Driver none(m);
+		EXPECT(!none.ui.control_rect(kCtlMicrophone, &r));
+		m.source.show_mic = true;
+		m.source.mic_text = "Automatic";
+		m.source.mics = {{"Automatic", "", false}, {"Off", "", false}, {"Headset", "", false}, {"Gone", "", true}};
+		m.source.mic_selected = 1;
+		Driver d(m);
+		auto in = d.tap_ctl(kCtlMicrophone);
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SetMicOpen && in[0].value == 1.0f);
+		d.st.source.mic_open = true;
+		d.ui.settle();
+		d.ui.update(d.st, d.t);
+		EXPECT(!d.ui.control_rect(kCtlSourceRescan, &r) && !d.ui.control_rect(kCtlSwapEyes, &r));
+		EXPECT(!d.ui.control_rect(kCtlSourceItem0 + 3, &r));
+		in = d.tap_ctl(kCtlSourceItem0 + 2);
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SelectMic && in[0].value == 2.0f);
+		in = d.tap_ctl(kCtlSourceClose); // back to the cameras
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SetMicOpen && in[0].value == 0.0f);
+	}
+	// A recorder that cannot pause: the stop button alone.
+	{
+		State m = scene("Main");
+		m.rec = RecState::Recording;
+		m.can_pause = false;
+		Driver d(m);
+		d.ui.settle();
+		d.ui.update(d.st, d.t);
+		EXPECT(!d.ui.control_rect(kCtlPause, &r) && !d.ui.control_rect(kCtlPhotoWhileRec, &r));
+		EXPECT(d.ui.control_rect(kCtlShutter, &r));
+	}
+	// More cameras than fit a small window: the panel stays inside, the chosen one shown.
+	s.source.items.clear();
+	for (int i = 0; i < 14; i++) s.source.items.push_back({"Camera " + std::to_string(i), "", false});
+	s.source.selected = 13;
+	s.source.open = true;
+	Driver d(s, 1100, 560);
+	EXPECT(d.ui.control_rect(kCtlSourceItem0 + 13, &r));
+	EXPECT(rect_of(d.ui, kCtlSourceRescan).y + 44 <= 560);
+}
+
 int main()
 {
+	test_no_recorder();
+	test_source_picker();
 	test_shutter_blink();
 	test_focus_relative();
 	test_review_stage();

@@ -11,7 +11,7 @@
 #pragma once
 
 #include "capture_meta.h"
-#include "camera_stream.h"
+#include "camera_feed.h"
 
 #include <cstdint>
 #include <functional>

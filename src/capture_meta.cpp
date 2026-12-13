@@ -91,9 +91,17 @@ wall_time_now()
 	const time_t now = time(nullptr);
 	w.unix_s = (int64_t)now;
 	struct tm lt = {};
+#ifdef _WIN32
+	// No tm_gmtoff: the offset is the local civil time read as if it were UTC,
+	// less the time itself (daylight saving included).
+	if (localtime_s(&lt, &now) == 0) {
+		w.utc_offset_min = (int32_t)((_mkgmtime(&lt) - now) / 60);
+	}
+#else
 	if (localtime_r(&now, &lt) != nullptr) {
 		w.utc_offset_min = (int32_t)(lt.tm_gmtoff / 60);
 	}
+#endif
 	return w;
 }
 
@@ -247,8 +255,10 @@ stereo_meta_of(const CaptureFacts &f)
 		s.eyeWidth = (int)f.eye_w;
 		s.eyeHeight = (int)f.eye_h;
 	}
-	s.rectified = true;
-	s.alignment = "parallel";
+	s.rectified = f.rectified;
+	if (f.rectified) {
+		s.alignment = "parallel";
+	}
 	if (f.conv.valid && std::isfinite(f.conv.c)) {
 		s.convergence = from_float(f.conv.c);
 		static const char *kSrc[] = {"auto", "tap", "manual"};
@@ -271,7 +281,7 @@ stereo_meta_of(const CaptureFacts &f)
 		s.cxFrac = f.stored.cx / f.stored.w;
 		s.cyFrac = f.stored.cy / f.stored.h;
 	}
-	s.facing = f.front ? "front" : "rear";
+	s.facing = f.external ? "external" : (f.front ? "front" : "rear");
 	if (f.result.has_focus_distance && f.focus_calibration != 0 && finite_pos(f.result.focus_d)) {
 		s.focusDistanceMm = 1000.0 / f.result.focus_d;
 	}

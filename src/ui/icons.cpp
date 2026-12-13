@@ -73,6 +73,8 @@ const std::vector<std::vector<Element>> &icon_sources()
 		 {Element::CircleEl, nullptr, 6.7f, 6.7f, 0, 0, 1.7f, 0, true}},
 		// Forward chevron (Review: the older capture) — the Back chevron mirrored
 		{{Element::Path, "M9 5l7 7-7 7", 0, 0, 0, 0, 0, 2.2f, false}},
+		// Down chevron (the camera chip that opens the picker): Forward turned
+		{{Element::Path, "M5 9l7 7 7-7", 0, 0, 0, 0, 0, 2.6f, false}},
 	};
 	return src;
 }
