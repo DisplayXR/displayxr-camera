@@ -4,7 +4,7 @@
  * @file
  * @brief  The seam for recording video: what the app needs of a recorder, in
  *         the terms of the recorder library (dxrcam::desktop::Recorder), which
- *         a build with one wraps call for call. The app draws no PHOTO / VIDEO
+ *         clip_recorder_ffmpeg.cpp wraps call for call. The app draws no PHOTO / VIDEO
  *         switch and no record button while make_clip_recorder() returns null,
  *         which is what clip_recorder_none.cpp does.
  *

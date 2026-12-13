@@ -81,9 +81,14 @@ off, run with `DXR_TRACKING_PROVIDERS=0 DXR_INPUT_PROVIDERS=0`**: an installed
 webcam eye- or hand-tracking provider opens it as soon as any app asks the
 runtime for the viewer. Video: the app owns the microphone (48 kHz stereo, open
 only while recording) and brings frames to the clip's size
-(`desktop/clip_session.h`); the encoder is behind `desktop/clip_recorder.h`, and
-without one the video controls stay hidden. `-DDXRCAM_STUB_RECORDER=ON` shows
-them with a recorder that writes nothing. The synthetic camera brings a
+(`desktop/clip_session.h`); the encoder is behind `desktop/clip_recorder.h`:
+the library in `src/desktop/recorder/` (its own build, tests and
+`dxr_record_test`: see its `CMakeLists.txt`; CI `build-recorder.yml`). It needs
+an encode-only LGPL FFmpeg, built once by `scripts/build-recorder-ffmpeg.sh`
+(Windows: `.ps1`, needs MSYS2) into `build-recorder-ffmpeg/install`.
+`-DDXRCAM_RECORDER=OFF` builds the app without video, its controls then stay
+hidden; `-DDXRCAM_STUB_RECORDER=ON` shows them with a recorder that writes
+nothing. Never enable a GPL or nonfree part of FFmpeg. The synthetic camera brings a
 synthetic microphone whose click falls on a flash in the picture. Linux is guarded in the code, not built.
 
 The format library is the public `DisplayXR/displayxr-media` (pinned in

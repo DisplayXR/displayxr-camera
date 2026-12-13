@@ -23,6 +23,7 @@ if(MSVC)
 endif()
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 
+option(DXRCAM_RECORDER "record videos; needs scripts/build-recorder-ffmpeg.sh to have run" ON)
 option(DXRCAM_STUB_RECORDER "for checks only: the video controls with a recorder that writes no file" OFF)
 option(DXRCAM_DEBUG_TRIGGERS "--commands=<file>: unattended checks (app.cpp poll_commands)" OFF)
 
@@ -152,12 +153,20 @@ target_link_libraries(dxrcam_desktop PUBLIC dxrcam_shared)
 
 if(DXRCAM_STUB_RECORDER)
     set(RECORDER tests/clip_recorder_stub.cpp)
+elseif(DXRCAM_RECORDER AND (APPLE OR WIN32))
+    # No FFmpeg is an error, not a quiet app without video. -DDXRCAM_RECORDER=OFF for that.
+    set(RECORDER clip_recorder_ffmpeg.cpp)
+    add_subdirectory(${REPO_ROOT}/src/desktop/recorder ${CMAKE_BINARY_DIR}/recorder)
 else()
     set(RECORDER clip_recorder_none.cpp)
 endif()
 add_executable(${APP} main.cpp app.cpp xr_app.cpp camera_usb.cpp microphone_sdl.cpp ${RECORDER}
     microphone_permission.$<IF:$<BOOL:${APPLE}>,mm,cpp>)
 target_link_libraries(${APP} PRIVATE dxrcam_desktop SDL3::SDL3)
+if(TARGET dxrcam_recorder)
+    target_link_libraries(${APP} PRIVATE dxrcam_recorder)
+    dxrcam_recorder_deploy(${APP})
+endif()
 target_compile_definitions(${APP} PRIVATE DXRCAM_VERSION="${VERSION_TEXT}")
 if(DXRCAM_DEBUG_TRIGGERS)
     target_compile_definitions(${APP} PRIVATE DXRCAM_DEBUG_TRIGGERS=1)

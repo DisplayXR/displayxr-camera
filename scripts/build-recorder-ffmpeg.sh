@@ -22,7 +22,7 @@ set -euo pipefail
 
 FFMPEG_SHA=e8031e5b9ad2def2a8ff51ca674f708812a7ec29 # 8.x: avcodec 62, avutil 60; the media player's pin
 NVCODEC_TAG=n12.2.72.0                              # drivers from 2023 on; a newer header asks for a newer driver
-AMF_TAG=v1.4.36
+AMF_TAG=v1.5.0
 VPL_TAG=v2.15.0
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

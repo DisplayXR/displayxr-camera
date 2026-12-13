@@ -60,6 +60,16 @@ jobs:
           cache: true
       - if: needs.changes.outputs.docs_only != 'true'
         uses: ilammy/msvc-dev-cmd@v1
+      # The recorder's encoders: LGPL, built from source once, the same cache as build-recorder.yml.
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v4
+        with:
+          path: build-recorder-ffmpeg/install
+          key: recorder-ffmpeg-windows-${{ hashFiles('scripts/build-recorder-ffmpeg.sh') }}
+      - name: FFmpeg
+        if: needs.changes.outputs.docs_only != 'true'
+        shell: pwsh
+        run: scripts/build-recorder-ffmpeg.ps1
       - name: Build
         if: needs.changes.outputs.docs_only != 'true'
         shell: cmd
@@ -75,12 +85,23 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force app | Out-Null
           Copy-Item build-desktop/dxr_camera_handle_vk_win.exe, build-desktop/*.dll app/
-          Copy-Item -Recurse build-desktop/displayxr app/
+          Copy-Item -Recurse build-desktop/displayxr, build-desktop/licenses app/
           Get-ChildItem -Recurse app | Select-Object FullName, Length
-          foreach ($f in 'SDL3.dll', 'openxr_loader.dll', 'displayxr/dxr_camera_handle_vk_win.displayxr.json') {
+          foreach ($f in 'SDL3.dll', 'openxr_loader.dll', 'avcodec-*.dll', 'avutil-*.dll',
+                         'licenses/FFmpeg-COPYING.LGPLv2.1.txt', 'licenses/FFmpeg-NOTICE.txt',
+                         'displayxr/dxr_camera_handle_vk_win.displayxr.json') {
             if (-not (Test-Path "app/$f")) { throw "missing $f" }
           }
           dumpbin /nologo /dependents app/dxr_camera_handle_vk_win.exe
+          # Whatever a program in the folder needs is in the folder or in Windows. (The Visual
+          # C++ redistributable is on this machine, not on every PC.)
+          foreach ($b in Get-ChildItem app/*.exe, app/*.dll) {
+            $needs = dumpbin /nologo /dependents $b.FullName | Select-String '^\s+(\S+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+            foreach ($n in $needs) {
+              if ($n -match '^(?i)(msvcp|vcruntime|concrt|vcomp)') { throw "$($b.Name) needs $n" }
+              if (-not (Test-Path "app/$n") -and -not (Test-Path "$env:SystemRoot/System32/$n") -and $n -notmatch '^(?i)(api-ms-win-|vulkan-1)') { throw "$($b.Name) needs $n, which is nowhere" }
+            }
+          }
           # The app as a user starts it, as far as a machine without a runtime goes.
           $p = Start-Process app/dxr_camera_handle_vk_win.exe -ArgumentList '--camera-list' -PassThru -Wait -NoNewWindow -RedirectStandardOutput list.txt
           Get-Content list.txt
@@ -103,6 +124,15 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+      # The recorder's encoders: LGPL, built from source once, the same cache as build-recorder.yml.
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/cache@v4
+        with:
+          path: build-recorder-ffmpeg/install
+          key: recorder-ffmpeg-macos-${{ hashFiles('scripts/build-recorder-ffmpeg.sh') }}
+      - name: FFmpeg
+        if: needs.changes.outputs.docs_only != 'true'
+        run: scripts/build-recorder-ffmpeg.sh
       - name: Build
         if: needs.changes.outputs.docs_only != 'true'
         run: |
@@ -117,6 +147,8 @@ jobs:
         if: needs.changes.outputs.docs_only != 'true'
         run: |
           mkdir -p app && cp -R build-desktop/dxr_camera_handle_vk_macos build-desktop/displayxr app/
+          cp -R build-desktop/lib{avcodec,avutil}.*.dylib build-desktop/licenses app/
+          (cd app && shasum -a 256 *.dylib && ls licenses)
           ./app/dxr_camera_handle_vk_macos --camera-list
           otool -s __TEXT __info_plist app/dxr_camera_handle_vk_macos | head -3
           tar czf DXR-Camera-macos.tar.gz app

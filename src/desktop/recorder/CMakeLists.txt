@@ -80,7 +80,8 @@ function(dxrcam_recorder_deploy T)
         COMMAND ${CMAKE_COMMAND} -E copy_directory ${DXRCAM_FFMPEG_ROOT}/licenses $<TARGET_FILE_DIR:${T}>/licenses
         COMMENT "FFmpeg libraries and licences beside ${T}")
     if(APPLE)
-        set_target_properties(${T} PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "@executable_path")
+        # Beside what the build adds (Homebrew's libraries of the desktop app), and first.
+        target_link_options(${T} PRIVATE "LINKER:-rpath,@executable_path")
     endif()
 endfunction()
 set(DXRCAM_RECORDER_RUNTIME "${DXRCAM_RECORDER_RUNTIME}" CACHE INTERNAL "")
