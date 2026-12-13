@@ -150,6 +150,13 @@ SH
         sed -i "s|^    flags=\$(\$ldflags_filter \$flags)\$|    flags=\$(\$ldflags_filter \$(filter_out '-D*' \$flags))|" "$SRC/configure"
         grep -q "filter_out '-D\*' \$flags" "$SRC/configure" || { echo "error: the configure patch did not apply" >&2; exit 1; }
     fi
+    # hevc_qsv reads parameter sets with code that refers to the SEI reader, and configure
+    # does not know: clang and gcc drop the call, cl wants the function.
+    sed -i -e 's|^hevcparse_select="golomb"$|hevcparse_select="golomb hevc_sei"|' \
+        -e 's|^hevc_sei_select="atsc_a53 golomb"$|hevc_sei_select="atsc_a53 golomb itut_t35"|' "$SRC/configure"
+    grep -q '^hevcparse_select="golomb hevc_sei"$' "$SRC/configure" &&
+        grep -q '^hevc_sei_select="atsc_a53 golomb itut_t35"$' "$SRC/configure" ||
+        { echo "error: the configure patch for hevc_sei did not apply" >&2; exit 1; }
     # No assembler: the encoding is the GPU's or Media Foundation's, and AAC does without.
     FLAGS+=(
         --toolchain=msvc --disable-x86asm
@@ -157,7 +164,6 @@ SH
         --extra-cflags="-I$DEPS_W/include"
         --enable-d3d11va --enable-mediafoundation --enable-ffnvcodec --enable-nvenc --enable-amf --enable-libvpl
         --enable-encoder=aac,hevc_mf,h264_mf,hevc_nvenc,h264_nvenc,hevc_qsv,h264_qsv,hevc_amf,h264_amf
-        --enable-parser=hevc # brings the one function hevc_qsv's parameter sets need and forget
     )
     for e in MF NVENC QSV AMF; do WANT+=("CONFIG_HEVC_${e}_ENCODER" "CONFIG_H264_${e}_ENCODER"); done
 fi
