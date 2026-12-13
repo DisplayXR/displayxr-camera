@@ -157,6 +157,7 @@ SH
         --extra-cflags="-I$DEPS_W/include"
         --enable-d3d11va --enable-mediafoundation --enable-ffnvcodec --enable-nvenc --enable-amf --enable-libvpl
         --enable-encoder=aac,hevc_mf,h264_mf,hevc_nvenc,h264_nvenc,hevc_qsv,h264_qsv,hevc_amf,h264_amf
+        --enable-parser=hevc # brings the one function hevc_qsv's parameter sets need and forget
     )
     for e in MF NVENC QSV AMF; do WANT+=("CONFIG_HEVC_${e}_ENCODER" "CONFIG_H264_${e}_ENCODER"); done
 fi

@@ -115,6 +115,7 @@ main(int argc, char **argv)
 	c.stereo.cameraName = "Synthetic camera";
 	Recorder rec;
 	std::string why;
+	const auto pressed = std::chrono::steady_clock::now();
 	if (!rec.start(c, &why)) {
 		std::printf("FAILED: %s\n", why.c_str());
 		return 1;
@@ -122,6 +123,8 @@ main(int argc, char **argv)
 	while (rec.stats().state == RecorderState::Starting) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(2));
 	}
+	std::printf("the encoder was ready after %.2f s\n",
+	            std::chrono::duration<double>(std::chrono::steady_clock::now() - pressed).count());
 	SynthPicture picture(c.eye_width, c.eye_height);
 	const auto t0 = std::chrono::steady_clock::now();
 	const int64_t epoch = 1000000000000LL; // any clock

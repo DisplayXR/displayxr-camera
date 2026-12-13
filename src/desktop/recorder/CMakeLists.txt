@@ -72,17 +72,22 @@ else()
     set_source_files_properties(color_convert.cpp audio_align.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 endif()
 
-# dxrcam_recorder_deploy(<target>): the FFmpeg libraries beside the program, their
-# licences in licenses/.
-function(dxrcam_recorder_deploy T)
-    add_custom_command(TARGET ${T} POST_BUILD
+# dxrcam_recorder_deploy(<target>...): the FFmpeg libraries beside the programs, their
+# licences in licenses/. One copy step for all that share a folder: several at the
+# same time get in each other's way.
+function(dxrcam_recorder_deploy)
+    list(GET ARGV 0 T)
+    add_custom_target(${T}_ffmpeg
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${DXRCAM_RECORDER_RUNTIME} $<TARGET_FILE_DIR:${T}>
         COMMAND ${CMAKE_COMMAND} -E copy_directory ${DXRCAM_FFMPEG_ROOT}/licenses $<TARGET_FILE_DIR:${T}>/licenses
         COMMENT "FFmpeg libraries and licences beside ${T}")
-    if(APPLE)
-        # Beside what the build adds (Homebrew's libraries of the desktop app), and first.
-        target_link_options(${T} PRIVATE "LINKER:-rpath,@executable_path")
-    endif()
+    foreach(P ${ARGV})
+        add_dependencies(${P} ${T}_ffmpeg)
+        if(APPLE)
+            # Beside what the build adds (Homebrew's libraries of the desktop app), and first.
+            target_link_options(${P} PRIVATE "LINKER:-rpath,@executable_path")
+        endif()
+    endforeach()
 endfunction()
 set(DXRCAM_RECORDER_RUNTIME "${DXRCAM_RECORDER_RUNTIME}" CACHE INTERNAL "")
 
@@ -107,6 +112,6 @@ if(DXRCAM_RECORDER_TESTS)
         else()
             target_compile_options(${T} PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
         endif()
-        dxrcam_recorder_deploy(${T})
     endforeach()
+    dxrcam_recorder_deploy(${_programs})
 endif()
