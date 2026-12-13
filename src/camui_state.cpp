@@ -48,7 +48,9 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 		uint32_t w = 0, h = 0;
 		next_capture_size(photo_mode, host.sizes, in.sizes, &w, &h,
 		                  capture_crop_aspect(host.sizes, photo_mode, canvas_aspect));
-		if (w > 0) {
+		if (!host.capture_text.empty()) {
+			s.capture_text = host.capture_text;
+		} else if (w > 0) {
 			s.capture_text = format_per_eye(w, h);
 		}
 	}
@@ -137,6 +139,11 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 		s.pro.video_full_w = in.sizes.full.w, s.pro.video_full_h = in.sizes.full.h;
 		s.pro.video_smooth_w = in.sizes.smooth.w, s.pro.video_smooth_h = in.sizes.smooth.h;
 	}
+	s.source = host.source;
+	s.can_record = host.can_record;
+	s.can_pause = host.can_pause;
+	s.pro.show_keep_originals = host.show_keep_originals;
+	s.pro.show_exposure = in.has_ev || !host.hide_exposure_without_ev;
 	// The approved Pro mock-up hides the meter and reticle while the panel is open.
 	if (host.pro_open) {
 		s.meter.visible = false;

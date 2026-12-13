@@ -39,7 +39,7 @@
 
 #pragma once
 
-#include "camera_stream.h"
+#include "camera_feed.h"
 #include "capture_host.h"
 #include "capture_pass.h"
 #include "still_logic.h"
@@ -59,7 +59,7 @@ class StillCapture
 {
 public:
 	bool
-	init(const VkCtx &ctx, CameraStream *camera, const CaptureHost *host, uint32_t slots);
+	init(const VkCtx &ctx, CameraFeed *camera, const CaptureHost *host, uint32_t slots);
 	//! Render thread, after the device went idle. Waits for a still in progress.
 	void
 	destroy();
@@ -123,7 +123,7 @@ private:
 	free_gpu();
 
 	VkCtx ctx_;
-	CameraStream *camera_ = nullptr;
+	CameraFeed *camera_ = nullptr;
 	const CaptureHost *host_ = nullptr;
 	CapturePass pass_;
 	bool pass_ok_ = false;

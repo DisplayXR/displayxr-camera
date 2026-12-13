@@ -125,6 +125,11 @@ const char *kAdjusted = "Adjusted", *kLoading = "Loading\xE2\x80\xA6";
 const char *kDeletePhoto = "Delete this photo?", *kDeleteClip = "Delete this clip?";
 const char *kDeleteWhere = "It is removed from the camera and from the gallery.";
 const char *kDelete = "Delete", *kCancel = "Cancel";
+const char *kSourceTitle = "Cameras", *kRescan = "Look again", *kNoSources = "No camera found";
+const char *kMicTitle = "Microphone", *kMicNote = "Open only while you record a video";
+const char *kLayoutTitle = "LEFT AND RIGHT", *kLayoutAuto = "Auto", *kLayoutHalf = "Half", *kLayoutFull = "Full";
+const char *kLayoutCaption = "Half: each eye is squeezed to half its width";
+const char *kSwapEyes = "Swap left and right";
 }  // namespace str
 
 // ─── Text styles (docs/UI.md "Type") ───────────────────────────────────────
@@ -253,6 +258,7 @@ struct Ui::Impl {
 	float pro_scroll = 0, pro_scroll_max = 0;  // dp
 
 	// motion
+	Anim source_open;
 	Anim pro_open, rec_on, video, warn_on, reticle_on, reticle_pop, hint_on, review_hint_on, card_on, thumb_pop, busy_on;
 	uint32_t thumb_serial = 0;
 	bool thumb_serial_seen = false;
@@ -280,6 +286,7 @@ struct Ui::Impl {
 	Impl()
 	{
 		pro_open.dur = 0.18f;
+		source_open.dur = 0.16f;
 		rec_on.dur = 0.18f;
 		video.dur = 0.15f;
 		warn_on.dur = 0.16f;
@@ -364,6 +371,7 @@ struct Ui::Impl {
 	void rail(Painter &p, const State &st, double t);
 	void pro_panel(Painter &p, const State &st, double t);
 	float pro_content(Painter &p, const State &st, float x, float y, float w, bool live);
+	void source_panel(Painter &p, const State &st, double t);
 	float slider_ui(Painter &p, int id, Rect r, float value, bool fill, float mark, Color mark_color, bool enabled = true);
 	void segmented(Painter &p, Rect r, const char *const *labels, const int *ids, int n, int selected,
 	               float radius_outer, float radius_inner, Color bg);
@@ -420,7 +428,19 @@ void Ui::Impl::fire(int id, const State &st)
 	case kCtlPlayPause: emit(IntentKind::PlayPause); break;
 	case kCtlDeleteConfirm: emit(IntentKind::ConfirmDelete); break;
 	case kCtlDeleteCancel: emit(IntentKind::CancelDelete); break;
-	default: break;
+	case kCtlSource: emit(IntentKind::SetSourceOpen, st.source.open ? 0.0f : 1.0f); break;
+	case kCtlSourceClose: emit(st.source.mic_open ? IntentKind::SetMicOpen : IntentKind::SetSourceOpen, 0); break;
+	case kCtlMicrophone: emit(IntentKind::SetMicOpen, 1); break;
+	case kCtlSourceRescan: emit(IntentKind::RescanSources); break;
+	case kCtlLayoutAuto: emit(IntentKind::SetSourceLayout, 0); break;
+	case kCtlLayoutHalf: emit(IntentKind::SetSourceLayout, 1); break;
+	case kCtlLayoutFull: emit(IntentKind::SetSourceLayout, 2); break;
+	case kCtlSwapEyes: emit(IntentKind::SetSwapEyes, st.source.swap_eyes ? 0.0f : 1.0f); break;
+	default:
+		if (const auto &items = st.source.mic_open ? st.source.mics : st.source.items;
+		    id >= kCtlSourceItem0 && id < kCtlSourceItem0 + (int)items.size() && !items[(size_t)(id - kCtlSourceItem0)].blocked)
+			emit(st.source.mic_open ? IntentKind::SelectMic : IntentKind::SelectSource, (float)(id - kCtlSourceItem0));
+		break;
 	}
 }
 
@@ -575,6 +595,8 @@ void Ui::Impl::process_touch(const TouchEvent &e, const State &st)
 		// (right to left = the older one, as in a gallery).
 		if (dx < 0 && st.review.has_next) emit(IntentKind::ReviewNext, 1);
 		if (dx > 0 && st.review.has_prev) emit(IntentKind::ReviewPrev, 1);
+	} else if (g_target == -1 && !g_moved && st.screen == Screen::Viewfinder && st.source.available && st.source.open) {
+		emit(IntentKind::SetSourceOpen, 0);  // a tap beside the open picker closes it, and does nothing else
 	} else if (g_target == -1 && !g_moved && e.t - g_t0 <= lay::kTapMax && picture.w > 0 && picture.h > 0) {
 		float nx = (e.x - picture.x) / picture.w, ny = (e.y - picture.y) / picture.h;
 		double dt = e.t - last_tap_t;  // negative: the clock went back, "long ago"
@@ -601,6 +623,7 @@ void Ui::Impl::animate(const State &st, double t)
 	bool open = vf && st.pro.open && st.rec == RecState::Idle;
 	if (!open && pro_open.to > 0) pro_scroll = 0;  // a re-opened panel starts at the top
 	pro_open.set(open ? 1.0f : 0.0f, t);
+	source_open.set(vf && st.source.available && st.source.open && st.rec == RecState::Idle ? 1.0f : 0.0f, t);
 	rec_on.set(st.rec != RecState::Idle ? 1.0f : 0.0f, t);
 	video.set(st.mode == Mode::Video ? 1.0f : 0.0f, t);
 	if (st.warning.kind != Warning::None) last_warning = st.warning.kind;
@@ -655,7 +678,7 @@ void Ui::Impl::animate(const State &st, double t)
 	}
 
 	if (settle_next) {
-		for (Anim *a : {&pro_open, &rec_on, &video, &warn_on, &reticle_on, &reticle_pop, &hint_on, &review_hint_on,
+		for (Anim *a : {&source_open, &pro_open, &rec_on, &video, &warn_on, &reticle_on, &reticle_pop, &hint_on, &review_hint_on,
 		                &card_on, &thumb_pop, &busy_on})
 			a->snap(a->to);
 		for (auto &kv : press) kv.second.snap(kv.second.to);
@@ -682,6 +705,9 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 	// the mode switch's length along the rail: vertical in landscape,
 	// horizontal in portrait
 	float seg_len = r.portrait ? 4 + r.seg_bw + 4 + r.seg_bw + 4 : 4 + 44 + 4 + 44 + 4;
+	// No mode switch (a host that cannot record): the group starts at the shutter.
+	const bool seg = st.can_record;
+	if (!seg) seg_len = 0;
 
 	struct Stage {
 		float pad, gap, thumb;
@@ -691,7 +717,7 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 	               {12, 12, 48, false, false, true}, {12, 12, 48, false, false, false}};
 	for (int i = 0; i < 6; i++) {
 		const Stage &sg = stages[i];
-		float group = std::max(seg_len + sg.gap + lay::kShutter + (st.can_flip ? sg.gap + flip_len : 0.0f),
+		float group = std::max(seg_len + (seg ? sg.gap : 0.0f) + lay::kShutter + (st.can_flip ? sg.gap + flip_len : 0.0f),
 		                       lay::kRound + sg.gap + lay::kShutter + sg.gap + lay::kRound);
 		float need = 2 * sg.pad + (sg.pro_in ? lay::kRound + sg.gap : 0) + (r.has_shape && sg.shape_in ? lay::kRound + sg.gap : 0) +
 		             group + (sg.thumb_in ? sg.gap + sg.thumb : 0);
@@ -712,7 +738,8 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 	};
 	float a = r.pad + (r.pro_in_rail ? lay::kRound + r.gap : 0);
 	float b = len - r.pad - (r.thumb_in_rail ? r.thumb + r.gap : 0);
-	float g_idle = seg_len + r.gap + lay::kShutter + (st.can_flip ? r.gap + flip_len : 0.0f);
+	const float seg_gap = seg ? r.gap : 0.0f;
+	float g_idle = seg_len + seg_gap + lay::kShutter + (st.can_flip ? r.gap + flip_len : 0.0f);
 	float g_rec = lay::kRound + r.gap + lay::kShutter + r.gap + lay::kRound;
 	// Stage 0 is the mock-up's space-between: the group centred between the
 	// pro button and the thumbnail.
@@ -733,8 +760,8 @@ RailLayout Ui::Impl::rail_layout(const State &st) const
 		float sw = r.seg_bw + 8;
 		r.seg = {cross - sw * 0.5f, s_idle, sw, seg_len};
 	}
-	r.shutter_idle = at(s_idle + seg_len + r.gap + lay::kShutter * 0.5f);
-	r.flip = at(s_idle + seg_len + r.gap + lay::kShutter + r.gap + lay::kRound * 0.5f);
+	r.shutter_idle = at(s_idle + seg_len + seg_gap + lay::kShutter * 0.5f);
+	r.flip = at(s_idle + seg_len + seg_gap + lay::kShutter + r.gap + lay::kRound * 0.5f);
 	r.pwr = at(s_rec + lay::kRound * 0.5f);
 	r.shutter_rec = at(s_rec + lay::kRound + r.gap + lay::kShutter * 0.5f);
 	r.pause = at(s_rec + lay::kRound + r.gap + lay::kShutter + r.gap + lay::kRound * 0.5f);
@@ -776,8 +803,11 @@ void Ui::Impl::chips(Painter &p, const State &st, float x, float y, float limit)
 	p.text(x + 9, y + 5, dim, s3);
 	chip_rects.push_back({x, y, w3, ch});
 	x += w3 + lay::kChipGap;
+	// The picker's button is the name chip itself, with a chevron after the name.
+	const bool pick = st.source.available && st.rec == RecState::Idle;
+	const float chev = pick ? 16.0f : 0.0f;
 	const std::string &name = st.camera_name, &cap = st.capture_text;
-	float nw = name.empty() ? 0 : text.measure(name, ts::chip) + 20;
+	float nw = name.empty() ? 0 : text.measure(name, ts::chip) + 20 + chev;
 	float cw = cap.empty() ? 0 : text.measure(cap, ts::chip) + 20;
 	float avail = limit - x;
 	const float kMinChip = 20 + 36;  // padding + a few characters
@@ -789,7 +819,7 @@ void Ui::Impl::chips(Painter &p, const State &st, float x, float y, float limit)
 			cw = std::min(cw, avail - nw - lay::kChipGap);
 			if (cw < kMinChip) {
 				cw = 0;
-				nw = std::min(text.measure(name, ts::chip) + 20, avail);
+				nw = std::min(text.measure(name, ts::chip) + 20 + chev, avail);
 			}
 		} else {
 			nw = std::min(nw, avail);
@@ -801,11 +831,20 @@ void Ui::Impl::chips(Painter &p, const State &st, float x, float y, float limit)
 	} list[2] = {{&name, nw}, {&cap, cw}};
 	for (const C &c : list) {
 		if (c.w < kMinChip || c.s->empty()) continue;
-		std::string t = fit(*c.s, ts::chip, c.w - 20);
+		const bool button = pick && c.s == &name;
+		std::string t = fit(*c.s, ts::chip, c.w - 20 - (button ? chev : 0));
 		if (t.empty()) continue;
-		float ww = text.measure(t, ts::chip) + 20;
+		float ww = text.measure(t, ts::chip) + 20 + (button ? chev : 0);
 		p.rrect({x, y, ww, ch}, 6, tok::scrim_light);
+		if (button) {
+			float pr = std::max(press_anim(kCtlSource).value(now), source_open.value(now));
+			if (pr > 0) p.rrect({x, y, ww, ch}, 6, rgb(0xFFFFFF, 0.16f * pr));
+			p.owner = kCtlSource;
+			p.icon(Icon::Down, x + ww - 10 - 10, y + (ch - 10) * 0.5f, 10, tok::ink);
+		}
 		p.text(x + 10, y + 5, t, ts::chip);
+		p.owner = 0;
+		if (button) p.hit(kCtlSource, {x, y, ww, ch});
 		chip_rects.push_back({x, y, ww, ch});
 		x += ww + lay::kChipGap;
 	}
@@ -1392,7 +1431,7 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 	}
 	// Mode switch: rgba(.1) r14 pad 4 gap 4; buttons 44 r10; PHOTO/VIDEO 12
 	// caps +.06em, 700 on white / 600 off. Vertical in landscape.
-	{
+	if (st.can_record) {
 		p.alpha = pa * (1 - rec);
 		Rect r = R.seg;
 		p.rrect(r, 14, tok::segment_bg_rail);
@@ -1439,7 +1478,7 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 		p.icon(Icon::Flip, R.flip.x - 11, R.flip.y - 11, 22, tok::ink);
 		if (idle) p.hit(kCtlFlip, {R.flip.x - 24, R.flip.y - 24, 48, 48});
 	}
-	if (rec > 0) {
+	if (rec > 0 && st.can_pause) {
 		p.alpha = pa * rec;
 		float pr = press_anim(kCtlPhotoWhileRec).value(t);
 		p.circle(R.pwr.x, R.pwr.y, lay::kRound, tok::clear, tok::ink, 2);
@@ -1497,7 +1536,7 @@ float Ui::Impl::pro_content(Painter &p, const State &st, float x, float y0, floa
 		segmented(p, {x, y, w, 52}, labels, ids, 2, (int)st.pro.depth_plane, 12, 9, tok::segment_bg_panel);
 		y += 52 + 22;
 	}
-	{
+	if (st.pro.show_exposure) {
 		float range = std::max(1e-6f, st.pro.ev_max - st.pro.ev_min);
 		float ev = st.pro.ev;
 		if (drag_ctl == kCtlExposureSlider) ev = st.pro.ev_min + drag_value * range;
@@ -1550,6 +1589,7 @@ float Ui::Impl::pro_content(Painter &p, const State &st, float x, float y0, floa
 		             {kCtlDepthGuide, str::kGuide, nullptr, st.pro.depth_guide}};
 		for (int i = 0; i < 3; i++) {
 			const Row &r = rows[i];
+			if (r.id == kCtlKeepOriginals && !st.pro.show_keep_originals) continue;
 			float rh = 52, cy = y + rh * 0.5f;
 			float pr = press_anim(r.id).value(now);
 			if (pr > 0) p.rrect({x - 8, y, w + 16, rh}, 8, rgb(0xFFFFFF, 0.05f * pr));
@@ -1645,6 +1685,121 @@ void Ui::Impl::pro_panel(Painter &p, const State &st, double t)
 	p.ox = pox;
 }
 
+// The camera picker, under the camera chip: the list (one row each, the open
+// one marked, a blocked one dimmed and dead), how the eyes lie in the frame,
+// and the button that looks for cameras again.
+void Ui::Impl::source_panel(Painter &p, const State &st, double t)
+{
+	float a = source_open.value(t);
+	if (a <= 0) return;
+	const SourceState &so = st.source;
+	const bool mics = so.show_mic && so.mic_open, layout = so.show_layout && !mics, mic_row = so.show_mic && !mics;
+	const std::vector<SourceState::Item> &items = mics ? so.mics : so.items;
+	const int selected = mics ? so.mic_selected : so.selected;
+	const Rect pic = L.pic;
+	const bool live = a >= 1;
+	const float pw = std::min(lay::kPanelW + 20, pic.w - 32), pad = lay::kPanelPad;
+	const float inner = pw - 2 - 2 * pad, row_h = 52, header = 24 + 14;
+	const float tail = mics ? 14 + lh(11)
+	                        : 14 + 44 + (layout ? lh(15) + 10 + 52 + 10 + lh(11) + 14 + row_h + 14 : 0) + (mic_row ? row_h + 14 : 0);
+	const float top = chips_bottom + 10, room = pic.y + pic.h - 16 - top;
+	// As many rows as fit, the selected one always among them.
+	const int n = std::min(kMaxSourceItems, (int)items.size());
+	int fit_n = std::max(1, (int)((room - 2 - 2 * pad - header - tail) / row_h));
+	const int shown = std::min(n, fit_n);
+	const int first = std::min(std::max(0, selected - shown + 1), n - shown);
+	const float h_ = 2 + 2 * pad + header + row_h * (float)std::max(1, shown) + tail;
+	float pa = p.alpha, poy = p.oy;
+	p.alpha *= a;
+	p.oy -= (1 - a) * 12;
+	Rect panel{pic.x + 16, top, pw, h_};
+	p.rrect(panel, 20, tok::panel, tok::panel_border, 1);
+	p.absorb(panel);
+	const float x = panel.x + 1 + pad;
+	float y = panel.y + 1 + pad;
+	{
+		p.text(x, y + (24 - lh(17)) * 0.5f, fit(mics ? str::kMicTitle : str::kSourceTitle, ts::panel_title, inner - 44), ts::panel_title);
+		Rect b{x + inner + 10 - 44, y - 10, 44, 44};
+		float pr = press_anim(kCtlSourceClose).value(t);
+		if (pr > 0) p.circle(b.x + 22, b.y + 22, 36, rgb(0xFFFFFF, 0.10f * pr));
+		p.icon(Icon::Close, b.x + 12, b.y + 12, 20, tok::ink);
+		if (live) p.hit(kCtlSourceClose, b);
+		y += header;
+	}
+	if (n == 0) {
+		TextStyle none = ts::row_label;
+		none.color = tok::ink_dim;
+		p.text(x, y + (row_h - lh(15)) * 0.5f, fit(str::kNoSources, none, inner), none);
+		y += row_h;
+	}
+	for (int i = first; i < first + shown; i++) {
+		const SourceState::Item &it = items[(size_t)i];
+		const int id = kCtlSourceItem0 + i;
+		const bool sel = i == selected;
+		float pr = press_anim(id).value(t);
+		if (sel || pr > 0) p.rrect({x - 10, y + 2, inner + 20, row_h - 4}, 10, rgb(0xFFFFFF, sel ? 0.12f : 0.06f * pr));
+		TextStyle ls = ts::row_label, ds = ts::row_sub;
+		if (it.blocked) {
+			ls.color = tok::ink.with_alpha(0.45f);
+			ds.color = tok::ink_label.with_alpha(0.7f);
+		}
+		const float tw = inner - 22;
+		const float th = it.detail.empty() ? lh(15) : lh(15) + 2 + lh(12);
+		p.owner = id;
+		p.text(x, y + (row_h - th) * 0.5f, fit(it.name, ls, tw), ls);
+		if (!it.detail.empty()) p.text(x, y + (row_h - th) * 0.5f + lh(15) + 2, fit(it.detail, ds, tw), ds);
+		p.owner = 0;
+		if (sel) p.circle(x + inner - 5, y + row_h * 0.5f, 8, tok::accent);
+		if (live && !it.blocked) p.hit(id, {x - 10, y, inner + 20, row_h});
+		y += row_h;
+	}
+	y += 14;
+	if (layout) {
+		slider_header(p, x, y, inner, str::kLayoutTitle, so.layout_text, ts::section, ts::section_value);
+		y += lh(15) + 10;
+		const char *labels[3] = {str::kLayoutAuto, str::kLayoutHalf, str::kLayoutFull};
+		int ids[3] = {kCtlLayoutAuto, kCtlLayoutHalf, kCtlLayoutFull};
+		segmented(p, {x, y, inner, 52}, labels, ids, 3, std::min(2, std::max(0, so.layout)), 12, 9, tok::segment_bg_panel);
+		y += 52 + 10;
+		p.text(x, y, fit(str::kLayoutCaption, ts::caption, inner), ts::caption);
+		y += lh(11) + 14;
+		float pr = press_anim(kCtlSwapEyes).value(t);
+		if (pr > 0) p.rrect({x - 8, y, inner + 16, row_h}, 8, rgb(0xFFFFFF, 0.05f * pr));
+		p.owner = kCtlSwapEyes;
+		p.text(x, y + (row_h - lh(15)) * 0.5f, fit(str::kSwapEyes, ts::row_label, inner - 62), ts::row_label);
+		p.owner = 0;
+		toggle(p, kCtlSwapEyes, x + inner - 50, y + row_h * 0.5f - 15, so.swap_eyes);
+		if (live) p.hit(kCtlSwapEyes, {x, y, inner, row_h});
+		y += row_h + 14;
+	}
+	if (mic_row) {
+		float pr = press_anim(kCtlMicrophone).value(t);
+		p.rrect({x - 10, y, inner + 20, row_h}, 10, rgb(0xFFFFFF, 0.06f + 0.08f * pr));
+		p.owner = kCtlMicrophone;
+		const float th = lh(15) + 2 + lh(12);
+		p.text(x, y + (row_h - th) * 0.5f, fit(str::kMicTitle, ts::row_label, inner - 30), ts::row_label);
+		p.text(x, y + (row_h - th) * 0.5f + lh(15) + 2, fit(so.mic_text, ts::row_sub, inner - 30), ts::row_sub);
+		p.owner = 0;
+		p.icon(Icon::Forward, x + inner - 20, y + row_h * 0.5f - 10, 20, tok::ink);
+		if (live) p.hit(kCtlMicrophone, {x - 10, y, inner + 20, row_h});
+		y += row_h + 14;
+	}
+	if (mics) {
+		p.text(x, y, fit(str::kMicNote, ts::caption, inner), ts::caption);
+	} else {
+		Rect b{x, y, inner, 44};
+		float pr = press_anim(kCtlSourceRescan).value(t);
+		p.rrect(b, 12, rgb(0xFFFFFF, 0.12f + 0.12f * pr));
+		float tw = text.measure(str::kRescan, ts::small_button);
+		p.owner = kCtlSourceRescan;
+		p.text(b.x + (b.w - tw) * 0.5f, b.y + (44 - lh(13)) * 0.5f, str::kRescan, ts::small_button);
+		p.owner = 0;
+		if (live) p.hit(kCtlSourceRescan, b);
+	}
+	p.alpha = pa;
+	p.oy = poy;
+}
+
 void Ui::Impl::paint_viewfinder(Painter &p, const State &st, double t)
 {
 	L = rail_layout(st);
@@ -1724,6 +1879,7 @@ void Ui::Impl::paint_viewfinder(Painter &p, const State &st, double t)
 	}
 	rail(p, st, t);
 	pro_panel(p, st, t);
+	source_panel(p, st, t);
 }
 
 void Ui::Impl::paint_review(Painter &p, const State &st, double t)

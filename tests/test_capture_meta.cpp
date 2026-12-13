@@ -298,6 +298,32 @@ test_round_trip()
 	}
 }
 
+static void
+test_external_camera()
+{
+	std::printf("a camera plugged into the computer, uncalibrated: nothing invented\n");
+	CaptureFacts f;
+	f.eye_w = 3840;
+	f.eye_h = 2160;
+	f.external = true;
+	f.rectified = false;
+	f.camera_name = "USB stereo camera";
+	f.pixel_source = "stream";
+	f.conv.valid = true;
+	f.conv.c = 0.02f;
+	const dxrmedia::StereoMeta m = stereo_meta_of(f);
+	CHECK(m.facing == "external");
+	CHECK(m.rectified && !*m.rectified);
+	CHECK(m.alignment.empty());
+	CHECK(m.calibrationSource == "none");
+	CHECK(!m.baselineMm && !m.focalFrac && !m.convergenceDistanceMm && !m.calibration);
+	CHECK(m.convergence && std::fabs(*m.convergence - 0.02) < 1e-9);
+	// Unchanged for the runtime's cameras.
+	CaptureFacts r;
+	const dxrmedia::StereoMeta k = stereo_meta_of(r);
+	CHECK(k.facing == "rear" && k.rectified && *k.rectified && k.alignment == "parallel");
+}
+
 int
 main()
 {
@@ -307,5 +333,6 @@ main()
 	test_frame_meta();
 	test_median();
 	test_round_trip();
+	test_external_camera();
 	return CHECK_DONE();
 }

@@ -9,16 +9,17 @@
 
 #include "capture_geometry.h"
 #include "capture_meta.h"
+#include "file_util.h"
 #include "jpeg_encode.h"
 #include "log.h"
+#include "mono_clock.h"
+#include "pixel_aspect.h"
 #include "thumbnail.h"
 
 #include "dxrmedia/stills.h"
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
+#include <openxr/openxr.h>
+#include <openxr/XR_DXR_stereo_camera.h>
 
 #include <algorithm>
 #include <chrono>
@@ -36,9 +37,7 @@ namespace {
 int64_t
 now_ns()
 {
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (int64_t)t.tv_sec * 1000000000LL + t.tv_nsec;
+	return mono_now_ns();
 }
 
 bool
@@ -74,35 +73,10 @@ create_target(const VkCtx &c, uint32_t w, uint32_t h, VkImage *img, VkDeviceMemo
 	return vkCreateImageView(c.device, &vi, nullptr, view) == VK_SUCCESS;
 }
 
-bool
-write_file(const std::string &path, const std::vector<uint8_t> &bytes)
-{
-	const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
-	if (fd < 0) {
-		return false;
-	}
-	size_t done = 0;
-	while (done < bytes.size()) {
-		const ssize_t n = write(fd, bytes.data() + done, bytes.size() - done);
-		if (n <= 0) {
-			close(fd);
-			unlink(path.c_str());
-			return false;
-		}
-		done += (size_t)n;
-	}
-	const bool ok = fsync(fd) == 0;
-	close(fd);
-	if (!ok) {
-		unlink(path.c_str());
-	}
-	return ok;
-}
-
 } // namespace
 
 bool
-StillCapture::init(const VkCtx &ctx, CameraStream *camera, const CaptureHost *host, uint32_t slots)
+StillCapture::init(const VkCtx &ctx, CameraFeed *camera, const CaptureHost *host, uint32_t slots)
 {
 	ctx_ = ctx;
 	camera_ = camera;
@@ -593,6 +567,17 @@ StillCapture::take(const ShotContext &ctx)
 			LOGW("still: Fast: the stream frame on screen");
 		}
 		frame = ctx.frame;
+		if (frame->pixel_aspect != 1.0f && frame->rect == nullptr) {
+			// A half side-by-side camera: the file needs square pixels (pixel_aspect.h).
+			if (auto sq = square_pixels(*frame)) {
+				LOGW("still: half side by side: each eye stretched from %ux%u to %ux%u, every row kept",
+				     frame->width / 2, frame->height, sq->width / 2, sq->height);
+				frame = sq;
+			} else {
+				fail("the camera's pixels are not square and could not be made so");
+				return;
+			}
+		}
 		result = frame->result;
 		runtime_cal = frame->calib;
 		app_rect = frame->rect != nullptr;
@@ -661,6 +646,8 @@ StillCapture::take(const ShotContext &ctx)
 	f.software = host_->software;
 	f.time = ctx.time;
 	f.front = ctx.frame->id.facing == Facing::Front; // the frame on screen's own stream
+	f.external = ctx.frame->external;
+	f.rectified = !f.external || ctx.frame->rectified;
 	f.camera_name = ctx.cs_matches ? ctx.cs.camera.name : std::string();
 	f.eye_w = W;
 	f.eye_h = H;
@@ -693,15 +680,20 @@ StillCapture::take(const ShotContext &ctx)
 	}
 
 	// 6. App-private file first; the gallery only gets a finished one.
+	//    The file is created new or not at all: a name another capture took
+	//    (another window of the app included) moves on to the next one.
 	std::string name, path;
-	for (uint32_t n = 0; n < 100; n++) {
+	bool written = false;
+	for (uint32_t n = 0; n < 1000 && !written; n++) {
 		name = capture_file_name(ctx.time, false, n);
 		path = host_->dir + "/" + name;
-		if (access(path.c_str(), F_OK) != 0) {
+		bool exists = false;
+		written = write_new_file(path, file, &exists);
+		if (!written && !exists) {
 			break;
 		}
 	}
-	if (!write_file(path, file)) {
+	if (!written) {
 		fail("cannot write " + path);
 		return;
 	}

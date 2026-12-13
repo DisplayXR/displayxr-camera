@@ -29,6 +29,9 @@ struct HostUiState
 	float ev = 0;            //!< exposure compensation the user set
 	bool focus_dragging = false;
 	float focus_drag_m = 0;  //!< the slider's value while dragging (before the lens reports it)
+	//! The size chip as the host words it, in place of "W x H per eye" (empty: that one).
+	//! The desktop app names the camera's frame: one eye of it may have been stretched.
+	std::string capture_text;
 	// Capture (the capture stage sets these every frame from its own state).
 	camui::RecState rec = camui::RecState::Idle;
 	double rec_elapsed_s = 0;
@@ -43,6 +46,12 @@ struct HostUiState
 	uint32_t canvas_w = 0, canvas_h = 0; //!< the window the viewfinder fills, pixels (0 = unknown)
 	bool framed = false;                 //!< the whole picture is shown inside @c frame (the Whole shape, Photo mode)
 	CanvasRect frame;                    //!< whole_picture_frame(), fractions of the canvas
+	// The desktop app (the defaults are the phone app's UI, unchanged).
+	camui::SourceState source;           //!< the camera picker (the camera chip is a button when available)
+	bool can_pause = true;               //!< recording: a pause and a photo button beside the stop button
+	bool can_record = true;              //!< false: no recorder in this build, no PHOTO / VIDEO switch
+	bool show_keep_originals = true;
+	bool hide_exposure_without_ev = false; //!< leave the exposure row out when the camera has no EV control
 };
 
 //! FORMAT/DESIGN: the DisplayXR Gallery takes clips up to this long; the

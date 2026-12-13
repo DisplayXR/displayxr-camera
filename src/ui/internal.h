@@ -175,7 +175,7 @@ private:
 // ─── Icons (vector strokes from the mock-ups' SVG, rasterized to the atlas) ─
 
 enum class Icon {
-	Sliders, Flip, Close, Warning, Lock, Pause, Play, Back, Trash, Player, Upload, Missing, Forward, Count
+	Sliders, Flip, Close, Warning, Lock, Pause, Play, Back, Trash, Player, Upload, Missing, Forward, Down, Count
 };
 
 class Icons {

@@ -138,6 +138,10 @@ main()
 		CHECK(to_camui_state(ti, th, pic).capture_text == "1920 \xC3\x97 1200 per eye");
 		th.mode = camui::Mode::Photo;
 		CHECK(to_camui_state(ti, th, pic).capture_text == "1920 \xC3\x97 1440 per eye");
+		// A host that names the camera's frame itself.
+		th.capture_text = "3840 \xC3\x97 2160 \xC2\xB7 60 fps";
+		CHECK(to_camui_state(ti, th, pic).capture_text == th.capture_text);
+		th.capture_text.clear();
 		// A screen of the camera's own shape: one picture, no button.
 		th.canvas_w = 1600, th.canvas_h = 1200;
 		CHECK(to_camui_state(ti, th, pic).shape_label.empty());

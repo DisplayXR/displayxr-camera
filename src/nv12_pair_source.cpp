@@ -14,7 +14,7 @@
 namespace dxrcam {
 
 bool
-Nv12PairSource::init(const VkCtx &ctx, CameraStream *camera, uint32_t slots)
+Nv12PairSource::init(const VkCtx &ctx, CameraFeed *camera, uint32_t slots)
 {
 	ctx_ = ctx;
 	camera_ = camera;
@@ -79,7 +79,9 @@ Nv12PairSource::prepare(VkCommandBuffer cmd, uint32_t slot, RectifiedStereoPair 
 		uploaded_gen_ = f->stream_generation;
 
 		pair_.kind = PixelKind::Nv12;
-		pair_.eye_w = w / 2;
+		// A half side-by-side camera's eye is shown twice as wide as it is stored
+		// (the picture's SHAPE is all eye_w x eye_h says downstream).
+		pair_.eye_w = (uint32_t)((float)(w / 2) * f->pixel_aspect + 0.5f);
 		pair_.eye_h = h;
 		pair_.calib = f->calib; // this frame's stream, not the camera's current one
 		pair_.calib.generation = f->calib_generation;

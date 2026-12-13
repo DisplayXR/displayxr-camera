@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "id": "dxr-camera",
+  "name": "DXR Camera",
+  "type": "3d",
+  "category": "app",
+  "display_mode": "auto",
+  "description": "Take 3D photos with a USB stereo camera",
+  "icon": "icon.png"
+}

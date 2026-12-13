@@ -5,10 +5,10 @@
  * @brief  The 3D viewfinder renderer, see preview_renderer.h.
  */
 
-#include <ctime>
 #include "preview_renderer.h"
 
 #include "log.h"
+#include "mono_clock.h"
 
 // SPIR-V headers generated at build time (android/src/main/cpp/CMakeLists.txt).
 #include "fullscreen.vert.h"
@@ -29,9 +29,7 @@ namespace {
 int64_t
 os_now_ns()
 {
-	struct timespec t;
-	clock_gettime(CLOCK_MONOTONIC, &t);
-	return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+	return mono_now_ns();
 }
 } // namespace
 

@@ -188,6 +188,41 @@ apply_intents(const std::vector<camui::Intent> &intents,
 			host->mode = it.value > 0.5f ? camui::Mode::Video : camui::Mode::Photo;
 			c.log.push_back(host->mode == camui::Mode::Video ? "ui: mode video" : "ui: mode photo");
 			break;
+		case camui::IntentKind::SetSourceOpen:
+			host->source.open = it.value > 0.5f;
+			host->source.mic_open = false;
+			break;
+		case camui::IntentKind::SetMicOpen:
+			host->source.mic_open = it.value > 0.5f;
+			break;
+		case camui::IntentKind::SelectMic:
+			c.select_mic = (int)it.value;
+			host->source.mic_open = false;
+			std::snprintf(b, sizeof(b), "ui: microphone %d chosen", c.select_mic);
+			c.log.push_back(b);
+			break;
+		case camui::IntentKind::SelectSource:
+			c.select_source = (int)it.value;
+			c.clear_hold = true;
+			host->depth_plane = camui::DepthPlaneMode::FollowSubject;
+			host->depth_plane_m = 0;
+			std::snprintf(b, sizeof(b), "ui: camera %d chosen", c.select_source);
+			c.log.push_back(b);
+			break;
+		case camui::IntentKind::SetSourceLayout:
+			c.source_layout = (int)it.value;
+			c.log.push_back(c.source_layout == 1   ? "ui: layout: half side by side"
+			                : c.source_layout == 2 ? "ui: layout: full side by side"
+			                                       : "ui: layout: automatic");
+			break;
+		case camui::IntentKind::SetSwapEyes:
+			c.swap_eyes = it.value > 0.5f ? 1 : 0;
+			c.log.push_back(c.swap_eyes == 1 ? "ui: eyes swapped" : "ui: eyes as delivered");
+			break;
+		case camui::IntentKind::RescanSources:
+			c.rescan_sources = true;
+			c.log.push_back("ui: look for cameras again");
+			break;
 		default:
 			std::snprintf(b, sizeof(b), "ui: intent %d (value %.3f, phase %d): not handled on this screen",
 			              (int)it.kind, it.value, (int)it.phase);
