@@ -30,6 +30,10 @@ jobs:
           cmake --build build --config Release --parallel
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure --verbose
+      - name: Needs no Visual C++ redistributable
+        run: |
+          $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("build/Release/uvc_probe.exe"))
+          if ($t -match "(?i)(msvcp|vcruntime)140[_0-9]*\.dll") { throw "dynamic C++ runtime: $($Matches[0])" }
       - uses: actions/upload-artifact@v4
         with:
           name: uvc_probe-windows-x64
@@ -53,6 +57,8 @@ jobs:
           cmake --build build --parallel
       - name: Test
         run: ctest --test-dir build --output-on-failure --verbose
+      - name: Runs on macOS 13 and later
+        run: test "$(vtool -show-build build/uvc_probe | grep -c 'minos 13.0')" = 2
       - name: Pack
         run: tar -C build -czf uvc_probe-macos.tar.gz uvc_probe # tar keeps the executable bit
       - uses: actions/upload-artifact@v4

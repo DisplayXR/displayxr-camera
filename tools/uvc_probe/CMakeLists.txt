@@ -1,14 +1,10 @@
 # Copyright 2026, DisplayXR contributors
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.20)
-if(APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
-	set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0)
-endif()
-if(MSVC)
-	# One exe that runs on a PC without the Visual C++ redistributable.
-	set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-	cmake_policy(SET CMP0091 NEW)
-endif()
+# Both before project(), where APPLE and MSVC are not defined yet; each is ignored elsewhere.
+set(CMAKE_OSX_DEPLOYMENT_TARGET 13.0 CACHE STRING "Oldest macOS the binary runs on")
+# One exe that runs on a PC without the Visual C++ redistributable.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 project(uvc_probe CXX)
 if(APPLE)
 	enable_language(OBJCXX)
