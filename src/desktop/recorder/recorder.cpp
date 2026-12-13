@@ -573,7 +573,7 @@ Recorder::Impl::run()
 	bool empty = false;
 	RecorderResult r = complete_recording(&file, recording, cfg.path, &meta, &empty);
 	file.close();
-	if (!r.ok && empty) {
+	if (!r.ok && empty && st.bytes_written == 0) { // not one second reached the disk
 		rec_remove(recording);
 		rec_remove(sidecar_of(recording));
 		r.path.clear();
