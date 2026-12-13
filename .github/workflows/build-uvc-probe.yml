@@ -1,0 +1,62 @@
+name: Build uvc_probe
+
+# tools/uvc_probe: a command-line USB camera probe. Windows + macOS build, the
+# decoder tests, and both binaries as artifacts (unsigned, for bench use).
+
+on:
+  pull_request:
+    paths:
+      - 'tools/uvc_probe/**'
+      - '.github/workflows/build-uvc-probe.yml'
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: uvc_probe Windows
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: |
+          cmake -S tools/uvc_probe -B build -A x64
+          cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure --verbose
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uvc_probe-windows-x64
+          path: build/Release/uvc_probe.exe
+          if-no-files-found: error
+
+  macos:
+    name: uvc_probe macOS
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - name: Test with sanitizers
+        run: |
+          cmake -S tools/uvc_probe -B build-san -DUVC_PROBE_SANITIZE=ON
+          cmake --build build-san --parallel
+          ctest --test-dir build-san --output-on-failure
+      - name: Build
+        run: |
+          cmake -S tools/uvc_probe -B build "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --verbose
+      - name: Pack
+        run: tar -C build -czf uvc_probe-macos.tar.gz uvc_probe # tar keeps the executable bit
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uvc_probe-macos-universal
+          path: uvc_probe-macos.tar.gz
+          if-no-files-found: error
