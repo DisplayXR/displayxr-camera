@@ -193,6 +193,14 @@ XrApp::init_instance()
 bool
 XrApp::create_device()
 {
+#ifdef _WIN32
+	// Delay-loaded (CMakeLists.txt): say what is missing instead of failing at the first call.
+	if (LoadLibraryExW(L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) == nullptr) {
+		error_ = "This PC's graphics driver has no Vulkan. Install the latest graphics driver, then start DXR Camera "
+		         "again.";
+		return false;
+	}
+#endif
 	PFN_xrGetVulkanGraphicsRequirements2KHR get_req = nullptr;
 	PFN_xrCreateVulkanInstanceKHR create_instance = nullptr;
 	PFN_xrGetVulkanGraphicsDevice2KHR get_device = nullptr;

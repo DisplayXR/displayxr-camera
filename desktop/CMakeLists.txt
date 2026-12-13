@@ -15,6 +15,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
+# The C++ runtime is linked in: the app folder runs on a PC without the
+# Visual C++ redistributable. Only C interfaces cross a DLL boundary here.
+if(MSVC)
+    set(CMAKE_POLICY_DEFAULT_CMP0091 NEW)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 
 option(DXRCAM_DEBUG_TRIGGERS "--commands=<file>: unattended checks (app.cpp poll_commands)" OFF)
@@ -161,6 +167,12 @@ endif()
 if(WIN32)
     set_target_properties(${APP} PROPERTIES WIN32_EXECUTABLE TRUE)
     target_sources(${APP} PRIVATE windows/resource.rc windows/utf8.manifest)
+    if(MSVC)
+        # vulkan-1.dll comes with the graphics driver. Loaded at first use, so that
+        # --camera-list, --help and the error messages work on a PC without one.
+        target_link_options(${APP} PRIVATE /DELAYLOAD:vulkan-1.dll)
+        target_link_libraries(${APP} PRIVATE delayimp)
+    endif()
     foreach(L SDL3::SDL3 OpenXR::openxr_loader)
         add_custom_command(TARGET ${APP} POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:${L}> $<TARGET_FILE_DIR:${APP}>)
