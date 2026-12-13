@@ -29,6 +29,9 @@ struct HostUiState
 	float ev = 0;            //!< exposure compensation the user set
 	bool focus_dragging = false;
 	float focus_drag_m = 0;  //!< the slider's value while dragging (before the lens reports it)
+	//! The size chip as the host words it, in place of "W x H per eye" (empty: that one).
+	//! The desktop app names the camera's frame: one eye of it may have been stretched.
+	std::string capture_text;
 	// Capture (the capture stage sets these every frame from its own state).
 	camui::RecState rec = camui::RecState::Idle;
 	double rec_elapsed_s = 0;

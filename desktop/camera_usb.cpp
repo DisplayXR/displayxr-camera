@@ -222,7 +222,11 @@ UsbCamera::run(uint32_t id, CameraFormat f)
 	bool first = true, bad_format = false;
 	while (!quit_) {
 		if (removed_) {
-			set_state(DesktopCameraState::Lost);
+#if defined(_WIN32)
+			set_state(state_after_removal(!first, true));
+#else
+			set_state(state_after_removal(!first, false));
+#endif
 			break; // the same camera plugged in again is another device to SDL
 		}
 		// The newest picture: an older one in the queue would only add delay.

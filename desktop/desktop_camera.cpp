@@ -7,6 +7,9 @@
 
 #include "desktop_camera.h"
 
+#include <cmath>
+#include <cstdio>
+
 #include "log.h"
 
 namespace dxrcam {
@@ -27,6 +30,35 @@ desktop_state_name(DesktopCameraState s)
 	case DesktopCameraState::Failed: return "failed";
 	}
 	return "?";
+}
+
+std::string
+stream_text(uint32_t frame_w, uint32_t frame_h, float fps)
+{
+	if (frame_w == 0 || frame_h == 0) {
+		return std::string();
+	}
+	char b[64];
+	int n = std::snprintf(b, sizeof(b), "%u \xC3\x97 %u", frame_w, frame_h);
+	if (fps >= 0.5f) {
+		std::snprintf(b + n, sizeof(b) - (size_t)n, " \xC2\xB7 %d fps", (int)(fps + 0.5f));
+	}
+	return b;
+}
+
+float
+shown_rate(float mode_fps, float measured_fps)
+{
+	if (measured_fps <= 0 || (mode_fps > 0 && std::fabs(measured_fps - mode_fps) <= 0.1f * mode_fps)) {
+		return mode_fps;
+	}
+	return measured_fps;
+}
+
+DesktopCameraState
+state_after_removal(bool had_picture, bool windows)
+{
+	return windows && !had_picture ? DesktopCameraState::InUse : DesktopCameraState::Lost;
 }
 
 DesktopCard
@@ -58,7 +90,7 @@ desktop_card(DesktopCameraState s, const std::string &camera)
 		c.action = DesktopCardAction::Choose;
 		break;
 	case DesktopCameraState::Stalled:
-		c.message = name + " is open but sends no picture. Another app may be using it.";
+		c.message = name + " is open but sends no picture. Another app, or webcam eye or hand tracking, may be using it.";
 		c.button = "Try again";
 		c.action = DesktopCardAction::Retry;
 		break;
@@ -78,7 +110,7 @@ desktop_card(DesktopCameraState s, const std::string &camera)
 		c.phase = CameraPhase::Refused;
 		break;
 	case DesktopCameraState::InUse:
-		c.message = name + " is in use by another app. Close that app, then try again.";
+		c.message = name + " is in use by another app, or by webcam eye or hand tracking. Close that app, then try again.";
 		c.button = "Try again";
 		c.action = DesktopCardAction::Retry;
 		break;

@@ -60,6 +60,24 @@ desktop_card(DesktopCameraState s, const std::string &camera_name);
 const char *
 desktop_state_name(DesktopCameraState s);
 
+//! The camera's frame as it arrives, both eyes in it: "3840 × 2160 · 60 fps".
+//! Never a size one eye was stretched to.
+std::string
+stream_text(uint32_t frame_w, uint32_t frame_h, float fps);
+
+//! The rate to show: the mode's, or the measured one (0 = not yet) when the
+//! camera clearly delivers another (a webcam in the dark).
+float
+shown_rate(float mode_fps, float measured_fps);
+
+/*!
+ * Why SDL took an open camera away. On Windows it does so whenever reading
+ * fails, and a camera another program streams from fails at the first read:
+ * a camera that has not given one picture is in use, not unplugged.
+ */
+DesktopCameraState
+state_after_removal(bool had_picture, bool windows);
+
 class DesktopCamera : public CameraFeed
 {
 public:

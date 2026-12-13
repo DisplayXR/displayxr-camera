@@ -61,14 +61,6 @@ file_url(const std::string &path)
 	return u;
 }
 
-std::string
-size_text(int w, int h, int fps)
-{
-	char b[64];
-	std::snprintf(b, sizeof(b), "%d \xC3\x97 %d, %d fps", w, h, fps);
-	return b;
-}
-
 } // namespace
 
 App::~App()
@@ -487,7 +479,7 @@ App::camera_step()
 	next_scan_ns_ = now + kScanPeriodNs;
 	const DesktopCameraState s = usb_.state();
 	if (s == DesktopCameraState::NoCamera || s == DesktopCameraState::NotChosen || s == DesktopCameraState::Lost ||
-	    s == DesktopCameraState::Stalled) {
+	    s == DesktopCameraState::Stalled || s == DesktopCameraState::InUse) {
 		const std::string name = usb_.name();
 		const size_t before = devices_.size();
 		usb_.close();
@@ -536,9 +528,9 @@ App::update_source_ui()
 			uint32_t w, h;
 			float fps;
 			fake_.frame_size(&w, &h, &fps);
-			it.detail = size_text((int)w, (int)h, (int)(fps + 0.5f));
+			it.detail = stream_text(w, h, fps);
 		} else if (choose_format(d, 0, &f)) {
-			it.detail = size_text(f.w, f.h, format_fps(f));
+			it.detail = stream_text((uint32_t)f.w, (uint32_t)f.h, (float)format_fps(f));
 		} else {
 			it.detail = "No format this app can use";
 		}
@@ -741,6 +733,8 @@ App::frame()
 			in.capture_text.clear(); // no picture: no size to name
 			in.sizes = SizeOffer();
 		}
+		// What the camera delivers, not what one eye becomes in square pixels.
+		host_ui_.capture_text = have ? stream_text(cs.extent_w, cs.extent_h, shown_rate(cs.camera.max_rate, cs.fps)) : "";
 		update_capture_ui();
 		update_source_ui();
 		inputs_ = in;

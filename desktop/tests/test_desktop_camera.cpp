@@ -94,5 +94,16 @@ main()
 		cam.set_state(DesktopCameraState::Lost);
 		CHECK(!cam.latest());
 	}
+	// What is said about the stream, and about a camera that went away.
+	{
+		CHECK(stream_text(3840, 2160, 60) == "3840 \xC3\x97 2160 \xC2\xB7 60 fps");
+		CHECK(stream_text(3840, 2160, 0) == "3840 \xC3\x97 2160");
+		CHECK(stream_text(0, 0, 60).empty());
+		CHECK(shown_rate(60, 0) == 60 && shown_rate(60, 57.5f) == 60); // not measured yet; jitter
+		CHECK(shown_rate(60, 30) == 30 && shown_rate(0, 25) == 25);
+		CHECK(state_after_removal(false, true) == DesktopCameraState::InUse);
+		CHECK(state_after_removal(true, true) == DesktopCameraState::Lost);
+		CHECK(state_after_removal(false, false) == DesktopCameraState::Lost);
+	}
 	return CHECK_DONE();
 }
