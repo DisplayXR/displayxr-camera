@@ -10,6 +10,7 @@
 #include "clip_frame.h"
 #include "file_util.h"
 #include "log.h"
+#include "mono_clock.h"
 
 #include <vector>
 
@@ -312,6 +313,8 @@ void
 ClipSession::worker()
 {
 	std::vector<uint8_t> buffer;
+	int64_t resize_ns = 0, hand_over_ns = 0;
+	uint64_t n = 0;
 	for (;;) {
 		Item it;
 		{
@@ -323,10 +326,12 @@ ClipSession::worker()
 			it = std::move(queue_.front());
 			queue_.pop_front();
 		}
+		const int64_t t0 = mono_now_ns();
 		Nv12Planes p;
 		if (!clip_planes(*it.frame, &buffer, &p)) {
 			continue;
 		}
+		const int64_t t1 = mono_now_ns();
 		ClipFrame v;
 		v.y = p.y;
 		v.y_pitch = p.y_pitch;
@@ -335,6 +340,14 @@ ClipSession::worker()
 		v.timestamp_ns = it.frame->time.left_ns;
 		v.meta = frame_meta_of(it.conv, it.frame->result, 0, Pinhole(), 0);
 		rec_->push_video(v);
+		resize_ns += t1 - t0;
+		hand_over_ns += mono_now_ns() - t1;
+		n++;
+	}
+	if (n > 0) {
+		// Where the time goes when a computer cannot keep up.
+		LOGW("video: %llu frames prepared, mean %.2f ms to size and %.2f ms to hand over", (unsigned long long)n,
+		     (double)resize_ns / 1e6 / (double)n, (double)hand_over_ns / 1e6 / (double)n);
 	}
 	rec_->request_stop();
 	drained_ = true;
