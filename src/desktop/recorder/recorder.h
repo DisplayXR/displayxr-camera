@@ -246,7 +246,9 @@ probe_encoders(uint32_t eye_width, uint32_t eye_height, double fps, bool first_o
 // ------------------------------------------------------------- crash recovery
 
 //! The interrupted recordings (`*.recording.mp4`) in @p folder (UTF-8), without
-//! the ones that are being recorded right now by this or another process.
+//! the ones that are being recorded right now by this or another process. A file
+//! without a single byte (the interruption came before the first second was
+//! written) is removed and not listed.
 std::vector<std::string>
 find_interrupted(const std::string &folder);
 
