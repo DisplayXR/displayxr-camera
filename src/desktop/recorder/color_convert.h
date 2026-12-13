@@ -23,5 +23,14 @@ to_bt709_limited(ColorSpace from,
                  uint8_t *out_uv, size_t out_uv_pitch,
                  uint32_t width, uint32_t height);
 
+//! The same, one value at a time: what the fast one is checked against.
+void
+to_bt709_limited_plain(ColorSpace from,
+                       const uint8_t *y, size_t y_pitch,
+                       const uint8_t *uv, size_t uv_pitch,
+                       uint8_t *out_y, size_t out_y_pitch,
+                       uint8_t *out_uv, size_t out_uv_pitch,
+                       uint32_t width, uint32_t height);
+
 } // namespace desktop
 } // namespace dxrcam

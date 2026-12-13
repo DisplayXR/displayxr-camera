@@ -488,6 +488,83 @@ test_queue_full()
 }
 
 static void
+test_stall()
+{
+	// A busy GPU holds up the encoder for 400 ms, in real time at 60 a second: nothing is lost.
+	const auto real_time = [](Take *t, double t0) {
+		t->patient = false;
+		t->before_picture = [t, t0](Recorder &, size_t i) {
+			while (seconds_now() < t0 + t->times[i]) {
+				std::this_thread::sleep_for(std::chrono::microseconds(500));
+			}
+		};
+	};
+	Take t(folder("stall") + "/DXR_1_sbs.mp4", 2, 60);
+	test_hooks().encode_stall_ms = 400;
+	real_time(&t, seconds_now() + 1); // the encoder is open by then
+	RecorderResult r = t.record();
+	test_hooks().encode_stall_ms = 0;
+	good(r);
+	std::printf("  encoder held up: longest queue %u of %u, longest frame %.0f ms\n", r.timings.queue_longest,
+	            r.timings.queue_limit, r.timings.encode.max_ms);
+	CHECK(r.frames == 120 && r.frames_dropped == 0);
+	CHECK(r.timings.queue_limit == 45 && r.timings.queue_longest >= 15 && r.timings.encode.max_ms >= 400);
+	CHECK(t.slowest_push < 0.1);
+
+	// A disk that needs 700 ms for every second: the encoder does not notice.
+	Take d(folder("stall") + "/DXR_2_sbs.mp4", 4, 60);
+	test_hooks().disk_delay_ms = 700;
+	real_time(&d, seconds_now() + 1);
+	r = d.record();
+	test_hooks().disk_delay_ms = 0;
+	good(r);
+	std::printf("  slow disk: %.0f ms a fragment, longest wait for it %.1f ms\n", r.timings.disk.mean_ms,
+	            r.timings.hand_to_disk.max_ms);
+	CHECK(r.frames == 240 && r.frames_dropped == 0 && r.timings.disk.mean_ms >= 700 && r.timings.hand_to_disk.max_ms < 300);
+
+	// An encoder that is always too slow: the queue fills to its limit and no further.
+	Take s(folder("stall") + "/DXR_3_sbs.mp4", 3, 60);
+	test_hooks().encode_delay_ms = 50;
+	real_time(&s, seconds_now() + 1);
+	r = s.record();
+	test_hooks().encode_delay_ms = 0;
+	good(r);
+	std::printf("  always too slow: %llu kept, %llu dropped, longest queue %u\n", (unsigned long long)r.frames,
+	            (unsigned long long)r.frames_dropped, r.timings.queue_longest);
+	CHECK(r.frames + r.frames_dropped == 180 && r.frames_dropped > 30 && r.timings.queue_longest == 45);
+	CHECK(s.slowest_push < 0.1);
+
+	// Large pictures: the limit is memory, not time.
+	Take big(folder("stall") + "/DXR_4_sbs.mp4", 0.2, 60);
+	big.cfg.eye_width = 2560;
+	big.cfg.eye_height = 1600;
+	r = big.record();
+	CHECK(r.timings.queue_limit == (320u << 20) / (2560 * 1600 * 3));
+}
+
+static void
+test_options()
+{
+	// What the tester can force.
+	const EncoderInfo last = probe_encoders(320, 240, 30).back();
+	Take t(folder("options") + "/DXR_1_sbs.mp4", 1);
+	t.cfg.encoder = last.name;
+	t.cfg.encoder_options = "g=10";
+	RecorderResult r = t.record();
+	good(r);
+	CHECK(r.encoder == last.name);
+	if (g_ffmpeg && r.ok) {
+		const std::string flags = output_of("ffprobe -v error -select_streams v:0 -show_entries packet=flags -of csv=p=0 \"" + r.path + "\"");
+		CHECK(std::count(flags.begin(), flags.end(), 'K') >= 3);
+	}
+	Take bad(folder("options") + "/DXR_2_sbs.mp4", 1);
+	bad.cfg.encoder = last.name;
+	bad.cfg.encoder_options = "no-such-option=1";
+	r = bad.record();
+	CHECK(!r.ok && r.error.find("no-such-option") != std::string::npos);
+}
+
+static void
 test_disk_full()
 {
 	// The index has its place already: what was recorded is a clip, without a free byte.
@@ -694,10 +771,16 @@ test_crash()
 	const std::vector<std::string> found = find_interrupted(dir);
 	CHECK(found.size() == 1);
 	if (!found.empty()) {
-		const RecorderResult r = recover(found[0]);
-		good(r);
+		run(program + " --recover=\"" + found[0] + "\" > \"" + g_dir + "/recover.txt\""); // one file, by the tool
+		std::string said;
+		CHECK(rec_read_all(g_dir + "/recover.txt", &said) && said.find("saved: ") != std::string::npos);
+		const dxrmedia::Mp4Info info = probe(dir + "/DXR_9_sbs.mp4");
+		CHECK(info.tracks.size() == 3);
+		RecorderResult r;
+		r.path = dir + "/DXR_9_sbs.mp4";
+		r.duration_s = info.tracks.empty() ? 0 : (double)info.tracks[0].sampleCount / 30;
 		std::printf("  the program died at 3.5 s: %.2f s are saved\n", r.duration_s);
-		CHECK(r.duration_s >= 2.0 && r.duration_s <= 3.6 && r.has_audio && r.codec.size() == 4);
+		CHECK(r.duration_s >= 2.0 && r.duration_s <= 3.6);
 		CHECK(r.path == dir + "/DXR_9_sbs.mp4" && files_in(dir) == 1);
 		decodes(r.path);
 		if (g_ffmpeg) {
@@ -798,6 +881,8 @@ main(int argc, char **argv)
 	    {"drift", test_drift},
 	    {"no_sound", test_no_sound},
 	    {"queue_full", test_queue_full},
+	    {"stall", test_stall},
+	    {"options", test_options},
 	    {"disk_full", test_disk_full},
 	    {"nothing", test_nothing},
 	    {"refuses", test_refuses},

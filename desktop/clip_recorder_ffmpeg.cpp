@@ -10,6 +10,8 @@
 #include "log.h"
 #include "recorder.h"
 
+#include <cstdlib>
+
 namespace dxrcam {
 
 namespace {
@@ -41,6 +43,17 @@ public:
 		r.color = desktop::ColorSpace::Bt601Full;
 		r.audio = c.audio;
 		r.stereo = c.stereo;
+		// For comparing encoders on one computer: DXRCAM_ENCODER=hevc_qsv, and its options.
+		if (const char *e = std::getenv("DXRCAM_ENCODER")) {
+			r.encoder = e;
+		}
+		if (const char *e = std::getenv("DXRCAM_ENCODER_OPTIONS")) {
+			r.encoder_options = e;
+		}
+		if (!r.encoder.empty() || !r.encoder_options.empty()) {
+			LOGW("video: encoder \"%s\" with options \"%s\", as the environment asks", r.encoder.c_str(),
+			     r.encoder_options.c_str());
+		}
 		return rec_.start(r, why);
 	}
 	void
@@ -84,6 +97,12 @@ public:
 		LOGW("video: %s (%s), %llu bytes; sound %s, %.3f s late, %.3f s of gaps, clock %+.0f ppm",
 		     r.encoder.empty() ? "no encoder" : r.encoder.c_str(), r.codec.c_str(), (unsigned long long)r.file_bytes,
 		     r.has_audio ? "yes" : "no", r.audio_start_s, r.audio_gap_s, r.audio_drift_ppm);
+		const desktop::RecorderTimings &t = r.timings;
+		LOGW("video: %llu of %llu frames left out by the recorder; ms mean/max: colour %.1f/%.1f, encoder %.1f/%.1f, "
+		     "to the disk thread %.1f/%.1f, disk %.0f/%.0f; longest queue %u of %u",
+		     (unsigned long long)r.frames_dropped, (unsigned long long)(r.frames + r.frames_dropped), t.convert.mean_ms,
+		     t.convert.max_ms, t.encode.mean_ms, t.encode.max_ms, t.hand_to_disk.mean_ms, t.hand_to_disk.max_ms,
+		     t.disk.mean_ms, t.disk.max_ms, t.queue_longest, t.queue_limit);
 		return result_of(r);
 	}
 	ClipStats

@@ -19,6 +19,10 @@ struct TestHooks
 	std::atomic<uint64_t> file_limit{0};
 	//! The encoder takes this much longer for every frame.
 	std::atomic<uint32_t> encode_delay_ms{0};
+	//! ... and once, at the start of frame 30, this much.
+	std::atomic<uint32_t> encode_stall_ms{0};
+	//! The disk takes this much longer for every fragment.
+	std::atomic<uint32_t> disk_delay_ms{0};
 	//! Opening the encoder takes this much longer.
 	std::atomic<uint32_t> open_delay_ms{0};
 	//! The room kept in front for the index; 0 = the recorder's own choice.

@@ -49,7 +49,47 @@ namespace desktop {
 namespace {
 
 constexpr size_t kAudioWaiting = 48000 * 30; // samples push_audio() may be ahead of the worker
+constexpr double kQueueSeconds = 0.75;        // a busy GPU can hold up the encoder this long
+constexpr size_t kQueueBytes = 320u << 20;
+constexpr size_t kSpare = 4;                 // pictures kept for the next frames, not given back
 constexpr size_t kDiskWaiting = 128u << 20;  // bytes the disk may be behind
+
+//! Sums up one step.
+struct Step
+{
+	int64_t sum = 0, max = 0, n = 0;
+	void
+	add(int64_t ns)
+	{
+		sum += ns;
+		max = std::max(max, ns);
+		n++;
+	}
+	StepTime
+	time() const
+	{
+		return {n > 0 ? (double)sum / 1e6 / (double)n : 0.0, (double)max / 1e6};
+	}
+};
+
+int64_t
+now_ns()
+{
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+//! A little before the threads that draw, for the encoding thread: it mostly waits,
+//! and late it loses pictures. Back to normal for completing the file.
+void
+set_urgent(bool on)
+{
+#ifdef _WIN32
+	SetThreadPriority(GetCurrentThread(), on ? THREAD_PRIORITY_ABOVE_NORMAL : THREAD_PRIORITY_NORMAL);
+#else
+	(void)on; // macOS: the GPU's frameworks set it
+#endif
+}
 
 //! Media Foundation wants COM on the threads that use it.
 struct ComScope
@@ -154,6 +194,12 @@ public:
 		std::lock_guard<std::mutex> lk(m_);
 		return trouble_;
 	}
+	//! After finish().
+	StepTime
+	time() const
+	{
+		return step_.time();
+	}
 	uint64_t
 	written() const
 	{
@@ -176,7 +222,10 @@ private:
 				q_.pop_front();
 			}
 			std::string why;
+			const int64_t t0 = now_ns();
+			std::this_thread::sleep_for(std::chrono::milliseconds(test_hooks().disk_delay_ms.load()));
 			const bool ok = f_->write_at(at_, d.data(), d.size(), &why) && (f_->sync(), true);
+			step_.add(now_ns() - t0);
 			const bool low = ok && rec_free_space(path_) < min_free_;
 			std::lock_guard<std::mutex> lk(m_);
 			waiting_ -= d.size();
@@ -199,6 +248,7 @@ private:
 	RecFile *f_ = nullptr;
 	std::string path_;
 	uint64_t min_free_ = 0;
+	Step step_;
 	std::thread thread_;
 	mutable std::mutex m_;
 	std::condition_variable cv_;
@@ -211,7 +261,7 @@ private:
 
 struct Picture
 {
-	std::vector<uint8_t> y, uv; //!< tight
+	std::unique_ptr<uint8_t[]> y, uv; //!< tight
 	int64_t t = 0;
 	dxrmedia::FrameMeta meta;
 };
@@ -253,6 +303,7 @@ struct Recorder::Impl
 	std::vector<std::unique_ptr<Picture>> spare;
 	std::deque<Sound> sounds;
 	size_t sound_waiting = 0;
+	RecorderTimings timings;
 	int64_t first_t = 0, last_t = 0;
 	ClipCadence cadence;
 	RecorderResult result;
@@ -294,6 +345,7 @@ Recorder::Impl::open_encoder(std::string *problem)
 	v.height = cfg.eye_height;
 	v.fps = cfg.fps;
 	v.bitrate = cfg.video_bitrate;
+	v.options = cfg.encoder_options;
 	std::this_thread::sleep_for(std::chrono::milliseconds(test_hooks().open_delay_ms.load()));
 	std::string why;
 	const auto use = [&](size_t i) {
@@ -305,7 +357,8 @@ Recorder::Impl::open_encoder(std::string *problem)
 		st.encoder = encoder_label(choice);
 		return true;
 	};
-	if (cfg.encoder.empty()) {
+	const bool usual = cfg.encoder.empty() && cfg.encoder_options.empty();
+	if (usual) {
 		const int i = known(v);
 		if (i >= 0 && use((size_t)i)) {
 			return true;
@@ -318,7 +371,7 @@ Recorder::Impl::open_encoder(std::string *problem)
 			continue;
 		}
 		if (!refused(i, &why) && try_encoder(all[i], v, &why) && use(i)) {
-			if (cfg.encoder.empty()) {
+			if (usual) {
 				remember(v, (int)i);
 			}
 			return true;
@@ -363,6 +416,7 @@ Recorder::Impl::work(std::string *problem, AudioAlign *align)
 	uint64_t sound_fed = 0;
 	std::vector<std::vector<uint8_t>> blocks;
 	std::vector<float> pcm;
+	Step convert, encode, hand;
 
 	const auto take_blocks = [&] {
 		for (std::vector<uint8_t> &b : blocks) {
@@ -393,9 +447,11 @@ Recorder::Impl::work(std::string *problem, AudioAlign *align)
 			head.clear();
 		}
 		part = Mp4Fragment();
+		const int64_t t0 = now_ns();
 		if (!disk.write(std::move(d))) {
 			broken = true;
 		}
+		hand.add(now_ns() - t0);
 	};
 	const auto close_held = [&](uint32_t duration) {
 		held.duration = held_meta.duration = duration;
@@ -484,13 +540,17 @@ Recorder::Impl::work(std::string *problem, AudioAlign *align)
 			const int64_t pts = ticks(p->t - first_t);
 			metas.push(pts, p->meta);
 			const size_t w = cfg.eye_width * 2;
-			if (!video.encode(p->y.data(), w, p->uv.data(), w, cfg.color, pts, &frames, &why)) {
+			if (!video.encode(p->y.get(), w, p->uv.get(), w, cfg.color, pts, &frames, &why)) {
 				*problem = "the video encoder failed: " + why;
 			}
+			convert.add(video.convert_ns);
+			encode.add(video.encode_ns);
 			fed_pts = pts;
 			take_frames(&frames);
 			std::lock_guard<std::mutex> lk(m);
-			spare.push_back(std::move(p));
+			if (spare.size() < kSpare) {
+				spare.push_back(std::move(p));
+			}
 		}
 		if (cfg.audio && !first) {
 			encode_sound((uint64_t)fed_pts * 48000 / 90000); // never past the picture: that is where the clip may end
@@ -548,6 +608,10 @@ Recorder::Impl::work(std::string *problem, AudioAlign *align)
 	std::lock_guard<std::mutex> lk(m);
 	taking_sound = false;
 	st.bytes_written = disk.written();
+	timings.convert = convert.time();
+	timings.encode = encode.time();
+	timings.hand_to_disk = hand.time();
+	timings.disk = disk.time();
 }
 
 void
@@ -556,7 +620,9 @@ Recorder::Impl::run()
 	const ComScope com;
 	std::string problem;
 	AudioAlign align;
+	set_urgent(true);
 	work(&problem, &align);
+	set_urgent(false);
 	{
 		std::lock_guard<std::mutex> lk(m);
 		state = RecorderState::Finishing;
@@ -593,6 +659,7 @@ Recorder::Impl::run()
 	}
 	std::lock_guard<std::mutex> lk(m);
 	r.encoder = st.encoder;
+	r.timings = timings;
 	r.frames_dropped = st.frames_dropped;
 	r.frames_skipped = st.frames_skipped;
 	r.audio_start_s = align.start_silence_s();
@@ -663,7 +730,12 @@ Recorder::start(const RecorderConfig &config, std::string *why)
 	}
 	std::lock_guard<std::mutex> lk(d.m);
 	d.cfg = config;
-	d.cfg.queue_frames = std::max<uint32_t>(1, config.queue_frames);
+	if (config.queue_frames == 0) {
+		const size_t fit = kQueueBytes / ((size_t)ew * eh * 3);
+		d.cfg.queue_frames = (uint32_t)std::max<size_t>(4, std::min(fit, (size_t)std::ceil(config.fps * kQueueSeconds)));
+	}
+	d.timings = RecorderTimings();
+	d.timings.queue_limit = d.cfg.queue_frames;
 	d.st = RecorderStats();
 	d.result = RecorderResult();
 	d.stopping = false;
@@ -709,8 +781,8 @@ Recorder::push_video(const VideoFrame &f)
 	}
 	if (!p) {
 		p.reset(new Picture);
-		p->y.resize(w * h);
-		p->uv.resize(w * h / 2);
+		p->y.reset(new uint8_t[w * h]);
+		p->uv.reset(new uint8_t[w * h / 2]);
 	}
 	for (size_t r = 0; r < h; r++) {
 		std::memcpy(&p->y[r * w], f.y + r * f.y_pitch, w);
@@ -731,6 +803,7 @@ Recorder::push_video(const VideoFrame &f)
 		d.last_t = f.timestamp_ns;
 		d.st.duration_s = (double)(d.last_t - d.first_t) * 1e-9;
 		d.pictures.push_back(std::move(p));
+		d.timings.queue_longest = std::max(d.timings.queue_longest, (uint32_t)d.pictures.size());
 	}
 	d.cv.notify_all();
 	return PushResult::Queued;

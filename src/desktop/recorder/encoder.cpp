@@ -19,6 +19,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/dict.h>
 #include <libavutil/log.h>
 #include <libavutil/opt.h>
 }
@@ -157,14 +158,24 @@ VideoEncoder::open(const EncoderChoice &choice, const VideoParams &v, std::strin
 		set(c, "realtime", "1");
 		set(c, choice.hardware ? "allow_sw" : "require_sw", choice.hardware ? "0" : "1");
 	} else if (is(choice, "nvenc")) {
+		// The preview is drawn by the same GPU. The encoder is a unit of its own, but
+		// adaptive quantisation, look-ahead and a second pass run on the part that
+		// draws (NVIDIA's programming guide), and would wait there for the picture. At
+		// this bit rate they bring next to nothing.
 		set(c, "preset", "p4");
 		set(c, "tune", "hq");
 		set(c, "rc", "vbr");
 		set(c, "forced-idr", "1");
-		set(c, "spatial-aq", "1");
+		set(c, "multipass", "disabled");
+		set(c, "rc-lookahead", "0");
+		set(c, "spatial-aq", "0");
+		set(c, "temporal-aq", "0");
+		// Frames in the encoder before one is waited for: 4, its default, is one late
+		// frame away from a stall. One is kept on the GPU for each.
+		set(c, "surfaces", "12");
 	} else if (is(choice, "qsv")) {
 		set(c, "preset", "medium");
-		set(c, "async_depth", "4");
+		set(c, "async_depth", "8"); // as NVENC's surfaces
 		set(c, "forced_idr", "1");
 	} else if (is(choice, "amf")) {
 		set(c, "usage", "transcoding");
@@ -176,12 +187,26 @@ VideoEncoder::open(const EncoderChoice &choice, const VideoParams &v, std::strin
 		set(c, "scenario", "camera_record");
 		set(c, "rate_control", "u_vbr");
 	}
+	if (!v.options.empty()) {
+		AVDictionary *d = nullptr;
+		int bad = av_dict_parse_string(&d, v.options.c_str(), "=", ":", 0);
+		const AVDictionaryEntry *o = nullptr;
+		while (bad >= 0 && (o = av_dict_iterate(d, o)) != nullptr) {
+			bad = av_opt_set(c, o->key, o->value, AV_OPT_SEARCH_CHILDREN);
+		}
+		*why = bad < 0 ? "the option " + (o != nullptr ? std::string(o->key) + "=" + o->value : v.options) + ": " + words(bad) : "";
+		av_dict_free(&d);
+		if (bad < 0) {
+			return false;
+		}
+	}
 	const int e = avcodec_open2(c, codec, nullptr);
 	if (e < 0) {
 		*why = words(e);
 		return false;
 	}
 	p_ = std::move(p);
+	frames_ = 0;
 	return true;
 }
 
@@ -210,6 +235,11 @@ bool
 VideoEncoder::encode(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t uv_pitch, ColorSpace color,
                      int64_t pts, std::vector<EncodedFrame> *done, std::string *why)
 {
+	const auto now = [] {
+		return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+		    .count();
+	};
+	const int64_t t0 = now();
 	AVFrame *f = p_->frame;
 	av_frame_unref(f);
 	f->format = AV_PIX_FMT_NV12;
@@ -230,7 +260,9 @@ VideoEncoder::encode(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t
 	f->color_trc = p_->c->color_trc;
 	f->colorspace = p_->c->colorspace;
 	f->sample_aspect_ratio = {1, 1};
-	const uint32_t delay = test_hooks().encode_delay_ms;
+	const int64_t t1 = now();
+	convert_ns = t1 - t0;
+	const uint32_t delay = test_hooks().encode_delay_ms + (frames_++ == 30 ? test_hooks().encode_stall_ms.load() : 0);
 	if (delay > 0) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 	}
@@ -239,14 +271,17 @@ VideoEncoder::encode(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t
 		e = avcodec_send_frame(p_->c, f);
 		EncodedFrame out;
 		Next n;
+		bool moved = false;
 		while ((n = receive(&out, why)) == Next::Got) {
 			done->push_back(std::move(out));
+			moved = true;
 		}
 		if (n == Next::Failed) {
 			return false;
 		}
 		if (e == 0) {
 			av_frame_unref(f);
+			encode_ns = now() - t1;
 			return true;
 		}
 		if (e != AVERROR(EAGAIN)) {
@@ -256,6 +291,9 @@ VideoEncoder::encode(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t
 		if (std::chrono::steady_clock::now() > give_up) {
 			*why = "the encoder does not answer";
 			return false;
+		}
+		if (moved) {
+			continue; // there is room now; a short sleep can last a whole frame on Windows
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}

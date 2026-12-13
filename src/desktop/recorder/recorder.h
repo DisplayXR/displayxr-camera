@@ -93,10 +93,14 @@ struct RecorderConfig
 	//! 0 = chosen from the size and rate.
 	int64_t video_bitrate = 0;
 	int64_t audio_bitrate = 192000;
-	//! Frames that may wait for the encoder before new ones are dropped.
-	uint32_t queue_frames = 8;
+	//! Frames that may wait for the encoder before new ones are dropped. 0 = three
+	//! quarters of a second, in at most 320 MB. Memory is taken as they come.
+	uint32_t queue_frames = 0;
 	//! Use only this encoder (FFmpeg name, e.g. "hevc_nvenc"); empty = best that opens.
 	std::string encoder;
+	//! For comparing: options of that encoder on top of the recorder's own,
+	//! "preset=p2:spatial-aq=1". An option or value it does not know is an error.
+	std::string encoder_options;
 	//! Stop and finish the clip when the disk has less than this left.
 	uint64_t min_free_bytes = 256ull << 20;
 };
@@ -144,6 +148,23 @@ enum class RecorderState
 	Finished,  //!< stop() returns at once
 };
 
+//! Milliseconds that one step took, over the clip.
+struct StepTime
+{
+	double mean_ms = 0, max_ms = 0;
+};
+
+//! Where the time goes when a computer cannot keep up. The first three are of the
+//! encoding thread and one frame each; together they have to stay below 1/fps.
+struct RecorderTimings
+{
+	StepTime convert;         //!< to BT.709
+	StepTime encode;          //!< the encoder takes a frame and gives finished ones
+	StepTime hand_to_disk;    //!< a fragment given to the disk thread: waits only when that is far behind
+	StepTime disk;            //!< the disk thread: one fragment written and flushed
+	uint32_t queue_longest = 0, queue_limit = 0; //!< frames
+};
+
 struct RecorderStats
 {
 	RecorderState state = RecorderState::Idle;
@@ -176,6 +197,7 @@ struct RecorderResult
 	double audio_drift_ppm = 0;    //!< measured: sound device clock against the video clock
 	bool fast_start = false; //!< moov in front (FORMAT.md 3.2)
 	uint64_t file_bytes = 0;
+	RecorderTimings timings;
 };
 
 class Recorder

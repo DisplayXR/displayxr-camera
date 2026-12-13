@@ -12,6 +12,7 @@
 #include "dxrmedia/video.h"
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <random>
 
@@ -63,6 +64,40 @@ test_color()
 	}
 	std::printf("colour: at most %.2f off\n", worst);
 	CHECK(worst <= 1.6); // the rounding of the input, then of the output
+}
+
+static void
+test_color_fast()
+{
+	// Every byte as the plain sums have it: all spaces, odd widths and pitches.
+	std::mt19937 rng(7);
+	for (const ColorSpace from :
+	     {ColorSpace::Bt601Full, ColorSpace::Bt601Limited, ColorSpace::Bt709Full, ColorSpace::Bt709Limited}) {
+		for (const uint32_t w : {2u, 14u, 16u, 18u, 34u, 642u}) {
+			const uint32_t h = 64, pitch = w + 5;
+			std::vector<uint8_t> y(pitch * h), uv(pitch * h / 2), a(pitch * h, 9), b(a), c(uv.size(), 9), d(c);
+			for (uint8_t &v : y) {
+				v = (uint8_t)rng();
+			}
+			for (uint8_t &v : uv) {
+				v = rng() % 8 == 0 ? (rng() % 2 ? 255 : 0) : (uint8_t)rng();
+			}
+			to_bt709_limited(from, y.data(), pitch, uv.data(), pitch, a.data(), pitch, c.data(), pitch, w, h);
+			to_bt709_limited_plain(from, y.data(), pitch, uv.data(), pitch, b.data(), pitch, d.data(), pitch, w, h);
+			CHECK(a == b && c == d);
+		}
+	}
+	const uint32_t w = 3840, h = 1080;
+	std::vector<uint8_t> y(w * h, 100), uv(w * h / 2, 90), oy(y), ouv(uv);
+	for (const bool fast : {true, false}) {
+		const auto t0 = std::chrono::steady_clock::now();
+		for (int i = 0; i < 20; i++) {
+			(fast ? to_bt709_limited : to_bt709_limited_plain)(ColorSpace::Bt601Full, y.data(), w, uv.data(), w, oy.data(), w,
+			                                                   ouv.data(), w, w, h);
+		}
+		std::printf("colour, %s: %.2f ms a frame\n", fast ? "fast" : "plain",
+		            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 50);
+	}
 }
 
 // -------------------------------------------------------------------- sound
@@ -396,6 +431,7 @@ int
 main()
 {
 	test_color();
+	test_color_fast();
 	test_sound();
 	test_nal();
 	test_cut_anywhere();

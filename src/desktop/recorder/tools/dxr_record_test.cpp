@@ -6,14 +6,7 @@
  *         and says which encoder it used. Needs no camera, no microphone, no
  *         display.
  *
- *     dxr_record_test [options] <file>_sbs.mp4
- *       --seconds=5 --fps=60 --eye=1920x1080
- *       --encoder=<FFmpeg name>   only this one ("h264_mf (software)" for that variant)
- *       --silent                  no sound track
- *       --fast                    as fast as the encoder goes, not in real time
- *       --crash-after=<s>         the program dies after so many seconds, unsaved
- *     dxr_record_test --probe [--eye= --fps=]    what encoders work here
- *     dxr_record_test --recover=<folder>         completes interrupted recordings
+ * dxr_record_test --help lists what it does.
  */
 
 #include "synth.h"
@@ -28,6 +21,18 @@ using namespace dxrcam::desktop;
 
 namespace {
 
+const char kHelp[] =
+    "dxr_record_test [options] <file>_sbs.mp4      records a synthetic clip\n"
+    "  --seconds=5 --fps=60 --eye=1920x1080\n"
+    "  --encoder=<name>        only this one, as --probe names it (hevc_nvenc, \"h264_mf (software)\")\n"
+    "  --options=<a=b:c=d>     options of that encoder, on top of the recorder's own\n"
+    "  --queue=<frames>        that may wait for the encoder (0 = chosen)\n"
+    "  --silent                no sound track\n"
+    "  --fast                  as fast as the encoder goes, not in real time\n"
+    "  --crash-after=<s>       the program dies after so many seconds, unsaved\n"
+    "dxr_record_test --probe [--eye= --fps=]       which encoders work here\n"
+    "dxr_record_test --recover=<folder or file>    completes interrupted recordings\n";
+
 void
 print(const RecorderResult &r)
 {
@@ -41,6 +46,13 @@ print(const RecorderResult &r)
 	            (unsigned long long)r.frames_dropped, (unsigned long long)r.frames_skipped);
 	std::printf("sound: %s (late %.3f s, gaps %.3f s, clock %+.0f ppm)\n", r.has_audio ? "yes" : "no", r.audio_start_s,
 	            r.audio_gap_s, r.audio_drift_ppm);
+	const RecorderTimings &t = r.timings;
+	if (t.queue_limit > 0) {
+		std::printf("ms, mean / max: colour %.1f / %.1f, encoder %.1f / %.1f, to the disk thread %.1f / %.1f, disk %.0f / %.0f\n",
+		            t.convert.mean_ms, t.convert.max_ms, t.encode.mean_ms, t.encode.max_ms, t.hand_to_disk.mean_ms,
+		            t.hand_to_disk.max_ms, t.disk.mean_ms, t.disk.max_ms);
+		std::printf("longest queue: %u of %u frames\n", t.queue_longest, t.queue_limit);
+	}
 	std::printf("fast start: %s\nsize: %llu bytes\n", r.fast_start ? "yes" : "no", (unsigned long long)r.file_bytes);
 	if (!r.warning.empty()) {
 		std::printf("note: %s\n", r.warning.c_str());
@@ -73,6 +85,13 @@ main(int argc, char **argv)
 			}
 		} else if (key == "--encoder") {
 			c.encoder = v;
+		} else if (key == "--options") {
+			c.encoder_options = v;
+		} else if (key == "--queue") {
+			c.queue_frames = (uint32_t)std::atoi(v.c_str());
+		} else if (key == "--help" || key == "-h") {
+			std::printf("%s", kHelp);
+			return 0;
 		} else if (key == "--silent") {
 			silent = true;
 		} else if (key == "--fast") {
@@ -86,7 +105,7 @@ main(int argc, char **argv)
 		} else if (a[0] != '-' && c.path.empty()) {
 			c.path = a;
 		} else {
-			std::fprintf(stderr, "what is %s?\n", a.c_str());
+			std::fprintf(stderr, "what is %s?\n%s", a.c_str(), kHelp);
 			return 2;
 		}
 	}
@@ -98,7 +117,13 @@ main(int argc, char **argv)
 	}
 	if (!folder.empty()) {
 		bool ok = true;
-		for (const std::string &p : find_interrupted(folder)) {
+		const std::string end = ".recording.mp4";
+		const bool file = folder.size() > end.size() && folder.compare(folder.size() - end.size(), end.size(), end) == 0;
+		const std::vector<std::string> found = file ? std::vector<std::string>{folder} : find_interrupted(folder);
+		if (found.empty()) {
+			std::printf("nothing was interrupted there\n");
+		}
+		for (const std::string &p : found) {
 			std::printf("interrupted: %s\n", p.c_str());
 			const RecorderResult r = recover(p);
 			print(r);
@@ -107,7 +132,7 @@ main(int argc, char **argv)
 		return ok ? 0 : 1;
 	}
 	if (c.path.empty()) {
-		std::fprintf(stderr, "usage: dxr_record_test [options] <file>_sbs.mp4 | --probe | --recover=<folder>\n");
+		std::fprintf(stderr, "%s", kHelp);
 		return 2;
 	}
 	c.audio = !silent;

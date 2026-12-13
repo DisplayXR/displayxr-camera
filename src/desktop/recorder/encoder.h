@@ -40,6 +40,7 @@ struct VideoParams
 	uint32_t width = 0, height = 0; //!< the whole frame
 	double fps = 30;
 	int64_t bitrate = 0; //!< 0 = chosen
+	std::string options; //!< RecorderConfig::encoder_options
 };
 
 struct EncodedFrame
@@ -71,6 +72,8 @@ public:
 	bool
 	encode(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t uv_pitch, ColorSpace color, int64_t pts,
 	       std::vector<EncodedFrame> *done, std::string *why);
+	//! What the last encode() spent on the colour, and on the encoder.
+	int64_t convert_ns = 0, encode_ns = 0;
 	//! Everything still inside.
 	bool
 	flush(std::vector<EncodedFrame> *done, std::string *why);
@@ -81,6 +84,7 @@ public:
 private:
 	struct Impl;
 	std::unique_ptr<Impl> p_;
+	uint64_t frames_ = 0;
 	Next
 	receive(EncodedFrame *out, std::string *why);
 };
