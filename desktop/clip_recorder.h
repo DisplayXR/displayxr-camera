@@ -2,66 +2,108 @@
 // SPDX-License-Identifier: Apache-2.0
 /*!
  * @file
- * @brief  The seam for recording video. The app draws no PHOTO / VIDEO switch
- *         and no record button while make_clip_recorder() returns null, which is
- *         what clip_recorder_none.cpp does. A build with a recorder compiles
- *         another file in its place that wraps the recorder library (one clip at
- *         a time, encoding on its own threads); nothing else has to change here.
+ * @brief  The seam for recording video: what the app needs of a recorder, in
+ *         the terms of the recorder library (dxrcam::desktop::Recorder), which
+ *         a build with one wraps call for call. The app draws no PHOTO / VIDEO
+ *         switch and no record button while make_clip_recorder() returns null,
+ *         which is what clip_recorder_none.cpp does.
  *
- * Frames come straight from the camera's thread (DesktopCamera::set_frame_sink),
- * every one of them, whatever the viewfinder draws.
+ * The app does everything around it (clip_session.h): it gives frames of the
+ * size and the square pixels the file has, and it owns the microphone and
+ * pushes the sound.
+ *
+ * Threads, as in the library: push_video() and push_audio() may each come from
+ * their own thread, copy what they are given and never wait for the encoder or
+ * the disk. start(), request_stop(), finished(), stop() and stats() may be
+ * called from any thread. Both timestamps are of one clock (mono_now_ns()).
  */
 
 #pragma once
 
-#include "camera_feed.h"
-#include "capture_meta.h"
+#include "dxrmedia/metadata.h"
+#include "dxrmedia/video.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace dxrcam {
 
-struct ClipRequest
+struct ClipConfig
 {
-	std::string path; //!< UTF-8, a name nobody has yet (capture_file_name(time, true, n) in the pictures folder)
-	//! One eye AS DELIVERED. With pixel_aspect 2 (a half side-by-side camera) the
-	//! picture is twice as wide as its samples: the recorder makes the pixels
-	//! square (the file has no field for anything else, displayxr-media
-	//! docs/FORMAT.md), e.g. 1920x2160 samples -> 1920x1080 or 3840x2160.
-	uint32_t eye_w = 0, eye_h = 0;
-	float pixel_aspect = 1;
-	float fps = 30;
-	bool audio = true;       //!< the recorder opens the microphone
-	std::string camera_name; //!< dxr:Camera
+	std::string path;                //!< UTF-8, ends in "_sbs.mp4", a name nobody has yet
+	uint32_t eye_w = 0, eye_h = 0;   //!< one eye in the file: even, square pixels
+	double fps = 30;                 //!< nominal; frames keep their capture times
+	bool audio = false;              //!< push_audio() will be called
+	dxrmedia::StereoMeta stereo;     //!< the clip's static metadata, as for a photo
 };
 
-struct ClipStatus
+//! Full side-by-side NV12, left | right, BT.601 full range. Only read during push_video().
+struct ClipFrame
 {
-	bool recording = false; //!< from start() until the file is complete or failed
-	double elapsed_s = 0;
-	bool done = false; //!< the last clip ended; @ref saved_path (or @ref error) is its outcome, until start()
-	std::string saved_path;
-	std::string error; //!< readable
+	const uint8_t *y = nullptr;
+	size_t y_pitch = 0;
+	const uint8_t *uv = nullptr;
+	size_t uv_pitch = 0;
+	int64_t timestamp_ns = 0; //!< its capture
+	dxrmedia::FrameMeta meta; //!< the convergence the preview suggests at that moment
+};
+
+//! Interleaved stereo at 48 kHz. Only read during push_audio().
+struct ClipSound
+{
+	const float *data = nullptr;
+	size_t frames = 0;        //!< samples per channel
+	int64_t timestamp_ns = 0; //!< capture of the first one
+};
+
+struct ClipStats
+{
+	double duration_s = 0;
+	std::string problem; //!< the clip ended by itself (disk full, encoder): stop() has the outcome
+};
+
+struct ClipResult
+{
+	bool ok = false;     //!< @ref path is a finished clip
+	std::string path;    //!< the clip; when !ok, the interrupted recording that was kept, if any
+	std::string error;   //!< why there is no clip (readable)
+	std::string warning; //!< the clip is fine, but ended early, has no sound...
+	uint64_t frames = 0, frames_dropped = 0;
 };
 
 class ClipRecorder
 {
 public:
 	virtual ~ClipRecorder() = default;
-	//! Main thread. false: @p why.
+	//! false: @p why.
 	virtual bool
-	start(const ClipRequest &request, std::string *why) = 0;
-	//! Camera thread; must not wait. @p conv: the suggested convergence of the moment.
+	start(const ClipConfig &config, std::string *why) = 0;
 	virtual void
-	push(const std::shared_ptr<const CpuStereoFrame> &frame, const ConvergenceSnapshot &conv) = 0;
-	//! Main thread; returns at once, status() says when the file is complete.
+	push_video(const ClipFrame &frame) = 0;
+	//! Accepted from start() on.
 	virtual void
+	push_audio(const ClipSound &sound) = 0;
+	//! Ends the clip without waiting.
+	virtual void
+	request_stop() = 0;
+	//! stop() would return at once.
+	virtual bool
+	finished() const = 0;
+	//! Ends the clip if it still runs and waits until the file is complete.
+	virtual ClipResult
 	stop() = 0;
-	//! Main thread, every frame.
-	virtual ClipStatus
-	status() = 0;
+	virtual ClipStats
+	stats() const = 0;
+
+	//! Recordings in @p folder that a crash or a power cut interrupted.
+	virtual std::vector<std::string>
+	find_interrupted(const std::string &folder) = 0;
+	//! Completes one; on failure the file is left as it was. Takes its time; any thread.
+	virtual ClipResult
+	recover(const std::string &recording) = 0;
 };
 
 //! Null: this build cannot record.

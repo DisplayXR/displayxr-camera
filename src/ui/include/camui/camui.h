@@ -105,6 +105,13 @@ struct SourceState {
 	int layout = 0;                // 0 automatic, 1 half side by side, 2 full side by side
 	std::string layout_text;       // what is in force ("Half side by side"), beside the section title
 	bool swap_eyes = false;
+	// The microphone (a host that records sound): a row under the cameras that
+	// opens the list of microphones in the panel's place.
+	bool show_mic = false;
+	bool mic_open = false;
+	std::string mic_text;          // the one in force, under the row's title
+	std::vector<Item> mics;
+	int mic_selected = -1;
 };
 
 struct ReviewState {
@@ -200,6 +207,7 @@ struct State {
 	ReviewState review;
 	// Appended: false hides the PHOTO / VIDEO switch (a host that cannot
 	// record); the shutter re-centres in the rail.
+	bool can_pause = true;               // false: no pause and no photo button beside the stop button
 	bool can_record = true;
 	SourceState source;
 };
@@ -244,6 +252,8 @@ enum class IntentKind {
 	SetSourceLayout,    // value: 0 automatic, 1 half, 2 full side by side
 	SetSwapEyes,        // value: 0 / 1
 	RescanSources,      // look for cameras again
+	SetMicOpen,         // value: 1 the microphone list, 0 back to the cameras
+	SelectMic,          // value: index into SourceState::mics
 };
 
 // Slider gestures: Begin, Change..., then End (commit) or Cancel (the touch
@@ -403,7 +413,8 @@ enum ControlId : int {
 	kCtlShape,
 	kCtlSource, kCtlSourceClose, kCtlSourceRescan,
 	kCtlLayoutAuto, kCtlLayoutHalf, kCtlLayoutFull, kCtlSwapEyes,
-	kCtlSourceItem0,  // ... kCtlSourceItem0 + kMaxSourceItems - 1: SourceState::items[i]
+	kCtlMicrophone,
+	kCtlSourceItem0,  // ... kCtlSourceItem0 + kMaxSourceItems - 1: SourceState::items[i] (or mics[i], while the microphone list is open)
 	kCtlCount = kCtlSourceItem0 + 16
 };
 

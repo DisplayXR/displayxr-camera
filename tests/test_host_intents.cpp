@@ -149,5 +149,17 @@ main()
 		CHECK_NEAR(c.tap_u, 0.5, 1e-5);
 		CHECK_NEAR(c.tap_v, 0.5, 1e-5);
 	}
+	std::printf("the microphone list: opened, chosen, closed with the picker\n");
+	{
+		HostUiState h;
+		h.source.open = true;
+		apply_intents({intent(camui::IntentKind::SetMicOpen, 1)}, vp, pic, &h);
+		CHECK(h.source.mic_open);
+		const HostCommands c = apply_intents({intent(camui::IntentKind::SelectMic, 2)}, vp, pic, &h);
+		CHECK(c.select_mic == 2 && c.select_source == -1 && !h.source.mic_open && h.source.open);
+		h.source.mic_open = true;
+		apply_intents({intent(camui::IntentKind::SetSourceOpen, 0)}, vp, pic, &h);
+		CHECK(!h.source.open && !h.source.mic_open);
+	}
 	return CHECK_DONE();
 }

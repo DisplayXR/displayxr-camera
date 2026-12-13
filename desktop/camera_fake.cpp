@@ -242,6 +242,14 @@ parse_fake_selector(const std::string &sel, FakeOptions *out, std::string *why)
 			out->swapped = true;
 		} else if (o == "unplug") {
 			out->unplug = true;
+		} else if (o == "nomic") {
+			out->mic = FakeMicrophone::Mode::None;
+		} else if (o == "micdenied") {
+			out->mic = FakeMicrophone::Mode::Denied;
+		} else if (o == "micask") {
+			out->mic = FakeMicrophone::Mode::Ask;
+		} else if (o == "micdrop") {
+			out->mic = FakeMicrophone::Mode::Drop;
 		} else if (o == "none") {
 			stay(DesktopCameraState::NoCamera);
 		} else if (o == "opening") {
@@ -290,13 +298,18 @@ draw_fake_scene(uint32_t w, uint32_t h, bool half, std::vector<uint8_t> *nv12)
 }
 
 void
-draw_fake_motion(uint32_t w, uint32_t h, bool half, uint64_t index, double t_s, uint8_t *nv12)
+draw_fake_motion(uint32_t w, uint32_t h, bool half, uint64_t index, double t_s, bool flash, uint8_t *nv12)
 {
 	(void)half;
 	const float bx = kAspect * (0.5f + 0.36f * (float)std::sin(t_s * 1.1)), by = 0.72f + 0.06f * (float)std::sin(t_s * 2.3);
 	const float br = 0.075f;
 	for (uint32_t e = 0; e < 2; e++) {
 		const Eye eye{nv12, w, h, w / 2, e};
+		eye.paint(kFakeFlashX, kFakeFlashY, kFakeFlashX + kFakeFlashSize, kFakeFlashY + kFakeFlashSize, 0.0f,
+		          [&](float, float, Rgb *c) {
+			          *c = flash ? Rgb{255, 255, 255} : Rgb{15, 15, 15};
+			          return true;
+		          });
 		// The frame counter: six digits under the disc.
 		uint64_t v = index % 1000000;
 		const float dh = 0.07f, dw = 0.04f, th = 0.011f, gap = 0.018f;
@@ -370,16 +383,20 @@ void
 FakeCamera::run()
 {
 	std::vector<uint8_t> buf;
-	const int64_t t0 = mono_now_ns();
+	const int64_t start = mono_now_ns();
+	const int64_t t0 = start / kFakeFlashPeriodNs * kFakeFlashPeriodNs; // a frame on every flash
 	const double period = 1e9 / (double)std::max(1.0f, opt_.fps);
+	const uint64_t first = (uint64_t)((double)(start - t0) / period);
 	bool gone = false;
-	for (uint64_t n = 1; !quit_; n++) {
-		const int64_t due = t0 + (int64_t)((double)n * period);
+	for (uint64_t at = first + 1; !quit_; at++) {
 		const int64_t now = mono_now_ns();
+		at = std::max(at, (uint64_t)((double)(now - t0) / period)); // too slow for the rate: leave some out
+		const int64_t due = t0 + (int64_t)std::llround((double)at * period);
 		if (due > now) {
 			std::this_thread::sleep_for(std::chrono::nanoseconds(due - now));
 		}
-		const double t = (double)(mono_now_ns() - t0) / 1e9;
+		const uint64_t n = at - first;
+		const double t = (double)(due - start) / 1e9;
 		if (opt_.unplug && (std::fmod(t, 12.0) >= 8.0) != gone) {
 			gone = !gone;
 			set_state(gone ? DesktopCameraState::Lost : DesktopCameraState::Opening);
@@ -395,7 +412,7 @@ FakeCamera::run()
 		std::vector<uint8_t> swapped;
 		if (opt_.file.empty()) {
 			buf = base_;
-			draw_fake_motion(opt_.w, opt_.h, opt_.h == 2160, n, t, buf.data());
+			draw_fake_motion(opt_.w, opt_.h, opt_.h == 2160, n, t, due % kFakeFlashPeriodNs < kFakeFlashNs, buf.data());
 			v.y = buf.data();
 		}
 		if (opt_.swapped) {
@@ -407,7 +424,7 @@ FakeCamera::run()
 			v.y = swapped.data();
 		}
 		v.uv = v.y + (size_t)opt_.w * opt_.h;
-		publish(v, mono_now_ns());
+		publish(v, due);
 	}
 }
 

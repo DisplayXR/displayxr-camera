@@ -141,6 +141,7 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 	}
 	s.source = host.source;
 	s.can_record = host.can_record;
+	s.can_pause = host.can_pause;
 	s.pro.show_keep_originals = host.show_keep_originals;
 	s.pro.show_exposure = in.has_ev || !host.hide_exposure_without_ev;
 	// The approved Pro mock-up hides the meter and reticle while the panel is open.

@@ -1440,6 +1440,40 @@ static void test_source_picker()
 		in = d.tap(900 * density, 400 * density);
 		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SetSourceOpen && in[0].value == 0.0f);
 	}
+	// The microphone: a row only for a host that records; its list takes the panel's place.
+	{
+		State m = s;
+		m.source.open = true;
+		Driver none(m);
+		EXPECT(!none.ui.control_rect(kCtlMicrophone, &r));
+		m.source.show_mic = true;
+		m.source.mic_text = "Automatic";
+		m.source.mics = {{"Automatic", "", false}, {"Off", "", false}, {"Headset", "", false}, {"Gone", "", true}};
+		m.source.mic_selected = 1;
+		Driver d(m);
+		auto in = d.tap_ctl(kCtlMicrophone);
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SetMicOpen && in[0].value == 1.0f);
+		d.st.source.mic_open = true;
+		d.ui.settle();
+		d.ui.update(d.st, d.t);
+		EXPECT(!d.ui.control_rect(kCtlSourceRescan, &r) && !d.ui.control_rect(kCtlSwapEyes, &r));
+		EXPECT(!d.ui.control_rect(kCtlSourceItem0 + 3, &r));
+		in = d.tap_ctl(kCtlSourceItem0 + 2);
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SelectMic && in[0].value == 2.0f);
+		in = d.tap_ctl(kCtlSourceClose); // back to the cameras
+		EXPECT(in.size() == 1 && in[0].kind == IntentKind::SetMicOpen && in[0].value == 0.0f);
+	}
+	// A recorder that cannot pause: the stop button alone.
+	{
+		State m = scene("Main");
+		m.rec = RecState::Recording;
+		m.can_pause = false;
+		Driver d(m);
+		d.ui.settle();
+		d.ui.update(d.st, d.t);
+		EXPECT(!d.ui.control_rect(kCtlPause, &r) && !d.ui.control_rect(kCtlPhotoWhileRec, &r));
+		EXPECT(d.ui.control_rect(kCtlShutter, &r));
+	}
 	// More cameras than fit a small window: the panel stays inside, the chosen one shown.
 	s.source.items.clear();
 	for (int i = 0; i < 14; i++) s.source.items.push_back({"Camera " + std::to_string(i), "", false});

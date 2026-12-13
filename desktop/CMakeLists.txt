@@ -23,10 +23,13 @@ if(MSVC)
 endif()
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 
+option(DXRCAM_STUB_RECORDER "for checks only: the video controls with a recorder that writes no file" OFF)
 option(DXRCAM_DEBUG_TRIGGERS "--commands=<file>: unattended checks (app.cpp poll_commands)" OFF)
 
 if(APPLE)
     set(PLATFORM macos)
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 17)
 elseif(WIN32)
     set(PLATFORM win)
 else()
@@ -142,11 +145,18 @@ target_link_libraries(dxrcam_shared PUBLIC dxr_autoconv camui camui_vk dxrmedia 
 
 # ── The desktop's own code ──
 add_library(dxrcam_desktop STATIC
-    camera_fake.cpp camera_select.cpp desktop_camera.cpp desktop_settings.cpp sbs_frame.cpp)
+    camera_fake.cpp camera_select.cpp clip_frame.cpp clip_session.cpp desktop_camera.cpp desktop_settings.cpp
+    microphone.cpp sbs_frame.cpp)
 target_include_directories(dxrcam_desktop PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(dxrcam_desktop PUBLIC dxrcam_shared)
 
-add_executable(${APP} main.cpp app.cpp xr_app.cpp camera_usb.cpp clip_recorder_none.cpp)
+if(DXRCAM_STUB_RECORDER)
+    set(RECORDER tests/clip_recorder_stub.cpp)
+else()
+    set(RECORDER clip_recorder_none.cpp)
+endif()
+add_executable(${APP} main.cpp app.cpp xr_app.cpp camera_usb.cpp microphone_sdl.cpp ${RECORDER}
+    microphone_permission.$<IF:$<BOOL:${APPLE}>,mm,cpp>)
 target_link_libraries(${APP} PRIVATE dxrcam_desktop SDL3::SDL3)
 target_compile_definitions(${APP} PRIVATE DXRCAM_VERSION="${VERSION_TEXT}")
 if(DXRCAM_DEBUG_TRIGGERS)
@@ -179,6 +189,7 @@ if(WIN32)
     endforeach()
 elseif(APPLE)
     # A bare executable: the camera permission's sentence travels inside it.
+    target_link_libraries(${APP} PRIVATE "-framework AVFoundation" "-framework Foundation")
     target_link_options(${APP} PRIVATE
         "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_SOURCE_DIR}/macos/Info.plist")
 endif()
@@ -194,7 +205,8 @@ add_custom_command(TARGET ${APP} POST_BUILD
 
 # ── Tests ──
 enable_testing()
-foreach(T test_camera_select test_sbs_frame test_desktop_camera test_desktop_settings)
+foreach(T test_camera_select test_sbs_frame test_desktop_camera test_desktop_settings
+          test_clip_frame test_clip_session test_microphone)
     add_executable(${T} tests/${T}.cpp)
     target_link_libraries(${T} PRIVATE dxrcam_desktop)
     add_test(NAME ${T} COMMAND ${T})

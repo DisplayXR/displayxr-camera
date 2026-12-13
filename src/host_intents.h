@@ -46,6 +46,7 @@ struct HostCommands
 	int source_layout = -1;      //!< 0 automatic, 1 half, 2 full side by side
 	int swap_eyes = -1;          //!< 0 / 1
 	bool rescan_sources = false; //!< look for cameras again
+	int select_mic = -1;         //!< use this microphone of host->source.mics
 	std::vector<std::string> log; //!< one line per intent (WARN: user actions are rare)
 };
 

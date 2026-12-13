@@ -8,8 +8,11 @@
 #include "app.h"
 
 #include "capture_settings.h"
+#include "clip_frame.h"
 #include "log.h"
+#include "microphone_sdl.h"
 #include "mono_clock.h"
+#include "thumbnail.h"
 #include "view_math.h"
 
 #include <algorithm>
@@ -77,7 +80,7 @@ App::~App()
 	}
 	usb_.close();
 	fake_.stop();
-	recorder_.reset(); // after the cameras: their threads may still have been handing it a frame
+	clip_.reset(); // a clip still running is finished and saved; after the cameras, whose threads feed it
 	if (xr_.vk().device != VK_NULL_HANDLE) {
 		vkDeviceWaitIdle(xr_.vk().device);
 	}
@@ -208,9 +211,20 @@ App::init(const AppOptions &options)
 	};
 	capture_ready_ = still_.init(xr_.vk(), camera_, &host_, kFramesInFlight);
 	LOGW("capture: %s into %s", capture_ready_ ? "photos" : "OFF:", host_.dir.c_str());
-	recorder_ = make_clip_recorder();
+	if (std::unique_ptr<ClipRecorder> recorder = make_clip_recorder()) {
+		// A synthetic camera goes with a synthetic microphone.
+		std::unique_ptr<Microphone> mic;
+		if (is_fake) {
+			mic = std::make_unique<FakeMicrophone>(fake.mic);
+		} else {
+			mic = std::make_unique<SdlMicrophone>();
+		}
+		clip_ = std::make_unique<ClipSession>(std::move(recorder), std::move(mic));
+		clip_->repair_interrupted(host_.dir);
+	}
 
-	host_ui_.can_record = recorder_ != nullptr;
+	host_ui_.can_record = host_ui_.source.show_mic = clip_ != nullptr;
+	host_ui_.can_pause = false;
 	host_ui_.show_keep_originals = false;
 	host_ui_.hide_exposure_without_ev = true;
 	host_ui_.sizes = load_settings(sizes_path_);
@@ -237,14 +251,14 @@ App::init(const AppOptions &options)
 			}
 		}
 	}
-	if (recorder_ != nullptr) {
+	if (clip_ != nullptr) {
 		camera_->set_frame_sink([this](const std::shared_ptr<const CpuStereoFrame> &f) {
 			ConvergenceSnapshot c;
 			{
 				std::lock_guard<std::mutex> lk(conv_snapshot_mutex_);
 				c = conv_generation_ == f->stream_generation ? conv_snapshot_ : ConvergenceSnapshot();
 			}
-			recorder_->push(f, c);
+			clip_->push(f, c);
 		});
 	}
 	conv_thread_ = std::thread(&App::convergence_worker, this);
@@ -737,6 +751,7 @@ App::frame()
 		host_ui_.capture_text = have ? stream_text(cs.extent_w, cs.extent_h, shown_rate(cs.camera.max_rate, cs.fps)) : "";
 		update_capture_ui();
 		update_source_ui();
+		update_mic_ui();
 		inputs_ = in;
 		run_ui(in, tl);
 
@@ -819,6 +834,19 @@ App::carry_out(const HostCommands &c)
 			open_device(c.select_source, true);
 		}
 	}
+	if (c.select_mic >= 0 && c.select_mic < (int)host_ui_.source.mics.size()) {
+		MicChoice m;
+		if (c.select_mic == 1) {
+			m.kind = MicChoice::Kind::Off;
+		} else if (c.select_mic > 1) {
+			m.kind = MicChoice::Kind::Named;
+			m.name = host_ui_.source.mics[(size_t)c.select_mic].name;
+		}
+		settings_.mic = m;
+		if (!save_desktop_settings(settings_path_, settings_)) {
+			LOGW("settings: could not be saved to %s", settings_path_.c_str());
+		}
+	}
 	if (c.source_layout >= 0 || c.swap_eyes >= 0) {
 		if (c.source_layout >= 0) {
 			host_ui_.source.layout = c.source_layout;
@@ -872,7 +900,7 @@ App::make_shot(ShotContext *ctx)
 void
 App::shutter()
 {
-	if (host_ui_.mode == camui::Mode::Video && recorder_ != nullptr) {
+	if (host_ui_.mode == camui::Mode::Video && clip_ != nullptr) {
 		toggle_recording();
 		return;
 	}
@@ -895,35 +923,90 @@ App::shutter()
 void
 App::toggle_recording()
 {
-	if (recorder_->status().recording) {
-		recorder_->stop();
+	if (clip_->phase() == ClipPhase::Recording || clip_->phase() == ClipPhase::WaitingMic) {
+		clip_->stop();
 		return;
 	}
+	ClipSetup c;
+	c.folder = host_.dir;
+	c.camera = camera_->name();
+	c.software = host_.software;
+	c.mic = settings_.mic;
+	uint32_t w, h;
+	float fps = 0;
+	camera_->frame_size(&w, &h, &fps);
+	c.fps = shown_rate(fps, camera_->stats().fps);
 	const std::shared_ptr<const CpuStereoFrame> f = camera_->latest();
+	std::string why;
 	if (!f) {
 		notice("No picture to record yet", 2);
-		return;
+	} else if (!clip_->start(c, f, &why)) {
+		notice("Not recording: " + why, 4);
+	} else {
+		clip_frame_ = f;
 	}
-	ClipRequest r;
-	const WallTime t = wall_time_now();
-	for (int n = 0; n < 1000; n++) {
-		r.path = host_.dir + "/" + capture_file_name(t, true, n);
-		if (!SDL_GetPathInfo(r.path.c_str(), nullptr)) {
-			break;
+}
+
+void
+App::show_clip(const std::string &path)
+{
+	std::vector<uint8_t> buffer, px;
+	Nv12Planes p;
+	Nv12Image img;
+	uint32_t h = 0;
+	if (clip_frame_ && clip_planes(*clip_frame_, &buffer, &p)) {
+		clip_eye_size(*clip_frame_, &img.eye_w, &img.eye_h);
+		img.y = p.y;
+		img.uv = p.uv;
+		img.y_pitch = (uint32_t)p.y_pitch;
+		img.uv_pitch = (uint32_t)p.uv_pitch;
+		if (make_thumbnail(img, nullptr, false, 256, &px, &h)) {
+			ui_.set_thumbnail(std::move(px), 256, h);
+			thumb_serial_++;
 		}
 	}
-	uint32_t w, h;
-	camera_->frame_size(&w, &h, &r.fps);
-	r.eye_w = f->width / 2;
-	r.eye_h = f->height;
-	r.pixel_aspect = f->pixel_aspect;
-	r.camera_name = camera_->name();
-	std::string why;
-	if (!recorder_->start(r, &why)) {
-		notice("Not recording: " + why, 4);
+	clip_frame_.reset();
+	std::lock_guard<std::mutex> lk(result_mutex_);
+	last_file_ = path;
+}
+
+void
+App::update_mic_ui()
+{
+	camui::SourceState &s = host_ui_.source;
+	if (clip_ == nullptr || !s.open) {
+		s.mic_open = false;
+		next_mics_ns_ = 0;
 		return;
 	}
-	clip_reported_ = false;
+	const int64_t now = mono_now_ns();
+	if (now >= next_mics_ns_) { // listing them opens none
+		next_mics_ns_ = now + 2000000000LL;
+		mics_ = clip_->microphone().names();
+	}
+	const MicChoice &c = settings_.mic;
+	const int used = choose_microphone(mics_, c, camera_->name());
+	const std::string used_name = mics_.empty()        ? "No microphone found"
+	                              : used == kMicSystem ? "The system's microphone"
+	                                                   : mics_[(size_t)used];
+	s.mics.clear();
+	s.mics.push_back({"Automatic", "The camera's own, or the system's", false});
+	s.mics.push_back({"Off", "Videos without sound", false});
+	s.mic_selected = c.kind == MicChoice::Kind::Off ? 1 : 0;
+	for (const std::string &name : mics_) {
+		if (c.kind == MicChoice::Kind::Named && name == c.name) {
+			s.mic_selected = (int)s.mics.size();
+		}
+		s.mics.push_back({name, "", false});
+	}
+	if (c.kind == MicChoice::Kind::Named && s.mic_selected == 0) {
+		s.mic_selected = (int)s.mics.size();
+		s.mics.push_back({c.name, "Not connected. Automatic until it is back", true});
+	}
+	s.mic_text = c.kind == MicChoice::Kind::Off ? "Off" : used_name;
+	if (c.kind != MicChoice::Kind::Off && clip_->microphone().permission() == MicPermission::Denied) {
+		s.mic_text = "Access is off in the system's settings";
+	}
 }
 
 void
@@ -935,20 +1018,23 @@ App::update_capture_ui()
 	float aspect = 1.0f;
 	host_ui_.thumbnail = ui_.thumbnail(&aspect);
 	host_ui_.thumbnail_aspect = aspect;
-	if (recorder_ != nullptr) {
-		const ClipStatus s = recorder_->status();
-		host_ui_.rec = s.recording ? camui::RecState::Recording : camui::RecState::Idle;
-		host_ui_.rec_elapsed_s = s.elapsed_s;
+	if (clip_ != nullptr) {
+		clip_->poll(camera_->state() == DesktopCameraState::Streaming);
+		const ClipPhase phase = clip_->phase();
+		host_ui_.rec = phase == ClipPhase::Recording ? camui::RecState::Recording : camui::RecState::Idle;
+		host_ui_.rec_elapsed_s = clip_->elapsed_s();
 		host_ui_.clip_target_s = kGalleryClipSeconds;
-		if (s.done && !clip_reported_) {
-			clip_reported_ = true;
-			if (s.error.empty()) {
-				std::lock_guard<std::mutex> lk(result_mutex_);
-				last_file_ = s.saved_path;
-				notice("Video saved", 2);
-			} else {
-				notice("The video stopped: " + s.error, 5);
-			}
+		std::string path;
+		if (clip_->take_saved(&path)) {
+			show_clip(path);
+		}
+		ClipNotice n;
+		if (clip_->take_notice(&n)) {
+			notice(n.text, n.seconds);
+		} else if (phase == ClipPhase::WaitingMic) {
+			notice("The video starts when you have answered about the microphone", 0.5);
+		} else if (phase == ClipPhase::Saving) {
+			notice("Saving the video", 0.5);
 		}
 	}
 	if (capture_failed_.exchange(false)) {
@@ -1007,6 +1093,8 @@ App::poll_commands()
 			xr_.request_3d(line[0] == '3');
 		} else if (std::strcmp(line, "picker") == 0) {
 			host_ui_.source.open = !host_ui_.source.open;
+		} else if (std::strcmp(line, "video") == 0 && clip_ != nullptr) {
+			host_ui_.mode = host_ui_.mode == camui::Mode::Video ? camui::Mode::Photo : camui::Mode::Video;
 		} else if (std::sscanf(line, "click %f %f", &x, &y) == 2) { // fractions of the window
 			const float u = (float)win_w_ / px_per_unit_, v = (float)win_h_ / px_per_unit_;
 			pointer(camui::TouchType::Down, x * u, y * v);

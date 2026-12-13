@@ -3,12 +3,13 @@
 /*!
  * @file
  * @brief  What the desktop app remembers between runs: the last camera the user
- *         chose, and for each camera how its eyes lie in the frame. One small
- *         text file beside the capture settings; tests/test_desktop_settings.cpp.
+ *         chose, for each camera how its eyes lie in the frame, and the
+ *         microphone. One small text file beside the capture settings; tests/test_desktop_settings.cpp.
  */
 
 #pragma once
 
+#include "microphone.h"
 #include "sbs_frame.h"
 
 #include <map>
@@ -26,10 +27,12 @@ struct DesktopSettings
 {
 	std::string last_camera;
 	std::map<std::string, CameraPrefs> cameras; //!< by name
+	MicChoice mic;
 };
 
-//! "camera <layout> <swap> <name>" and "last <name>", one a line; a line it does
-//! not understand is skipped.
+//! "camera <layout> <swap> <name>", "last <name>" and "microphone off" or
+//! "microphone name <name>" (none: automatic), one a line; a line it does not
+//! understand is skipped.
 std::string
 format_desktop_settings(const DesktopSettings &s);
 DesktopSettings

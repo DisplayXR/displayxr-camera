@@ -37,6 +37,11 @@ format_desktop_settings(const DesktopSettings &s)
 		t += std::string("camera ") + kLayout[(int)c.second.layout] + (c.second.swap_eyes ? " swap " : " normal ") +
 		     one_line(c.first) + "\n";
 	}
+	if (s.mic.kind == MicChoice::Kind::Off) {
+		t += "microphone off\n";
+	} else if (s.mic.kind == MicChoice::Kind::Named) {
+		t += "microphone name " + one_line(s.mic.name) + "\n";
+	}
 	return t;
 }
 
@@ -51,6 +56,15 @@ parse_desktop_settings(const std::string &text)
 		}
 		if (line.compare(0, 5, "last ") == 0) {
 			s.last_camera = line.substr(5);
+			continue;
+		}
+		if (line == "microphone off") {
+			s.mic.kind = MicChoice::Kind::Off;
+			continue;
+		}
+		if (line.compare(0, 16, "microphone name ") == 0 && line.size() > 16) {
+			s.mic.kind = MicChoice::Kind::Named;
+			s.mic.name = line.substr(16);
 			continue;
 		}
 		std::istringstream l(line);

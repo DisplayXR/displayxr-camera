@@ -48,6 +48,7 @@ struct HostUiState
 	CanvasRect frame;                    //!< whole_picture_frame(), fractions of the canvas
 	// The desktop app (the defaults are the phone app's UI, unchanged).
 	camui::SourceState source;           //!< the camera picker (the camera chip is a button when available)
+	bool can_pause = true;               //!< recording: a pause and a photo button beside the stop button
 	bool can_record = true;              //!< false: no recorder in this build, no PHOTO / VIDEO switch
 	bool show_keep_originals = true;
 	bool hide_exposure_without_ev = false; //!< leave the exposure row out when the camera has no EV control

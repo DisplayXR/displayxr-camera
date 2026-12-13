@@ -26,12 +26,13 @@ const char kUsage[] =
     "DXR Camera\n"
     "  --camera=<name or number>   open this camera (see --camera-list)\n"
     "  --camera=fake[:options]     a synthetic 3D camera: 30, 60, full, swap, unplug, none, opening,\n"
-    "                              permission, denied, busy, stalled, failed (comma separated)\n"
+    "                              permission, denied, busy, stalled, failed; its microphone:\n"
+    "                              nomic, micdenied, micask, micdrop (comma separated)\n"
     "  --camera=file:<path>        a side-by-side JPEG or PNG, or raw ..._<w>x<h>.nv12\n"
     "  --camera-list               print the cameras and their formats, and leave\n"
     "  --output=<folder>           save photos here instead of Pictures/DisplayXR\n"
     "  --fullscreen\n"
-    "Keys: Space or Enter = photo, V = 2D / 3D, F = full screen, Esc = back\n";
+    "Keys: Space or Enter = the shutter, V = 2D / 3D, F = full screen, Esc = back\n";
 
 //! A windowed Windows program has no console: print into the one it was
 //! started from, and keep the log in a file.

@@ -19,7 +19,7 @@
 
 #include "camera_fake.h"
 #include "camera_usb.h"
-#include "clip_recorder.h"
+#include "clip_session.h"
 #include "desktop_settings.h"
 #include "xr_app.h"
 
@@ -121,6 +121,11 @@ private:
 	make_shot(ShotContext *ctx);
 	void
 	toggle_recording();
+	//! The thumbnail shows, and opens, the clip at @p path.
+	void
+	show_clip(const std::string &path);
+	void
+	update_mic_ui();
 	void
 	notice(const std::string &text, double seconds);
 	void
@@ -154,11 +159,13 @@ private:
 	DesktopSettings settings_;
 	std::string settings_path_, sizes_path_;
 
-	std::unique_ptr<ClipRecorder> recorder_;
+	std::unique_ptr<ClipSession> clip_; //!< null: this build cannot record
+	std::shared_ptr<const CpuStereoFrame> clip_frame_; //!< the clip's first, for its thumbnail
+	std::vector<std::string> mics_;
+	int64_t next_mics_ns_ = 0;
 	std::mutex conv_snapshot_mutex_;
 	ConvergenceSnapshot conv_snapshot_; //!< of the picture on screen
 	uint64_t conv_generation_ = 0;
-	bool clip_reported_ = true;
 
 	HostUiState host_ui_;
 	UiInputs inputs_;

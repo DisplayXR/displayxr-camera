@@ -6,5 +6,6 @@
 	<key>CFBundleName</key><string>DXR Camera</string>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSCameraUsageDescription</key><string>DXR Camera shows your 3D camera's live picture and takes photos with it.</string>
+	<key>NSMicrophoneUsageDescription</key><string>DXR Camera records sound with your videos. It listens only while you record.</string>
 </dict>
 </plist>

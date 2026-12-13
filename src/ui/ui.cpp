@@ -126,6 +126,7 @@ const char *kDeletePhoto = "Delete this photo?", *kDeleteClip = "Delete this cli
 const char *kDeleteWhere = "It is removed from the camera and from the gallery.";
 const char *kDelete = "Delete", *kCancel = "Cancel";
 const char *kSourceTitle = "Cameras", *kRescan = "Look again", *kNoSources = "No camera found";
+const char *kMicTitle = "Microphone", *kMicNote = "Open only while you record a video";
 const char *kLayoutTitle = "LEFT AND RIGHT", *kLayoutAuto = "Auto", *kLayoutHalf = "Half", *kLayoutFull = "Full";
 const char *kLayoutCaption = "Half: each eye is squeezed to half its width";
 const char *kSwapEyes = "Swap left and right";
@@ -428,16 +429,17 @@ void Ui::Impl::fire(int id, const State &st)
 	case kCtlDeleteConfirm: emit(IntentKind::ConfirmDelete); break;
 	case kCtlDeleteCancel: emit(IntentKind::CancelDelete); break;
 	case kCtlSource: emit(IntentKind::SetSourceOpen, st.source.open ? 0.0f : 1.0f); break;
-	case kCtlSourceClose: emit(IntentKind::SetSourceOpen, 0); break;
+	case kCtlSourceClose: emit(st.source.mic_open ? IntentKind::SetMicOpen : IntentKind::SetSourceOpen, 0); break;
+	case kCtlMicrophone: emit(IntentKind::SetMicOpen, 1); break;
 	case kCtlSourceRescan: emit(IntentKind::RescanSources); break;
 	case kCtlLayoutAuto: emit(IntentKind::SetSourceLayout, 0); break;
 	case kCtlLayoutHalf: emit(IntentKind::SetSourceLayout, 1); break;
 	case kCtlLayoutFull: emit(IntentKind::SetSourceLayout, 2); break;
 	case kCtlSwapEyes: emit(IntentKind::SetSwapEyes, st.source.swap_eyes ? 0.0f : 1.0f); break;
 	default:
-		if (id >= kCtlSourceItem0 && id < kCtlSourceItem0 + (int)st.source.items.size() &&
-		    !st.source.items[(size_t)(id - kCtlSourceItem0)].blocked)
-			emit(IntentKind::SelectSource, (float)(id - kCtlSourceItem0));
+		if (const auto &items = st.source.mic_open ? st.source.mics : st.source.items;
+		    id >= kCtlSourceItem0 && id < kCtlSourceItem0 + (int)items.size() && !items[(size_t)(id - kCtlSourceItem0)].blocked)
+			emit(st.source.mic_open ? IntentKind::SelectMic : IntentKind::SelectSource, (float)(id - kCtlSourceItem0));
 		break;
 	}
 }
@@ -1476,7 +1478,7 @@ void Ui::Impl::rail(Painter &p, const State &st, double t)
 		p.icon(Icon::Flip, R.flip.x - 11, R.flip.y - 11, 22, tok::ink);
 		if (idle) p.hit(kCtlFlip, {R.flip.x - 24, R.flip.y - 24, 48, 48});
 	}
-	if (rec > 0) {
+	if (rec > 0 && st.can_pause) {
 		p.alpha = pa * rec;
 		float pr = press_anim(kCtlPhotoWhileRec).value(t);
 		p.circle(R.pwr.x, R.pwr.y, lay::kRound, tok::clear, tok::ink, 2);
@@ -1691,17 +1693,21 @@ void Ui::Impl::source_panel(Painter &p, const State &st, double t)
 	float a = source_open.value(t);
 	if (a <= 0) return;
 	const SourceState &so = st.source;
+	const bool mics = so.show_mic && so.mic_open, layout = so.show_layout && !mics, mic_row = so.show_mic && !mics;
+	const std::vector<SourceState::Item> &items = mics ? so.mics : so.items;
+	const int selected = mics ? so.mic_selected : so.selected;
 	const Rect pic = L.pic;
 	const bool live = a >= 1;
 	const float pw = std::min(lay::kPanelW + 20, pic.w - 32), pad = lay::kPanelPad;
 	const float inner = pw - 2 - 2 * pad, row_h = 52, header = 24 + 14;
-	const float tail = 14 + 44 + (so.show_layout ? lh(15) + 10 + 52 + 10 + lh(11) + 14 + row_h + 14 : 0);
+	const float tail = mics ? 14 + lh(11)
+	                        : 14 + 44 + (layout ? lh(15) + 10 + 52 + 10 + lh(11) + 14 + row_h + 14 : 0) + (mic_row ? row_h + 14 : 0);
 	const float top = chips_bottom + 10, room = pic.y + pic.h - 16 - top;
 	// As many rows as fit, the selected one always among them.
-	const int n = std::min(kMaxSourceItems, (int)so.items.size());
+	const int n = std::min(kMaxSourceItems, (int)items.size());
 	int fit_n = std::max(1, (int)((room - 2 - 2 * pad - header - tail) / row_h));
 	const int shown = std::min(n, fit_n);
-	const int first = std::min(std::max(0, so.selected - shown + 1), n - shown);
+	const int first = std::min(std::max(0, selected - shown + 1), n - shown);
 	const float h_ = 2 + 2 * pad + header + row_h * (float)std::max(1, shown) + tail;
 	float pa = p.alpha, poy = p.oy;
 	p.alpha *= a;
@@ -1712,7 +1718,7 @@ void Ui::Impl::source_panel(Painter &p, const State &st, double t)
 	const float x = panel.x + 1 + pad;
 	float y = panel.y + 1 + pad;
 	{
-		p.text(x, y + (24 - lh(17)) * 0.5f, fit(str::kSourceTitle, ts::panel_title, inner - 44), ts::panel_title);
+		p.text(x, y + (24 - lh(17)) * 0.5f, fit(mics ? str::kMicTitle : str::kSourceTitle, ts::panel_title, inner - 44), ts::panel_title);
 		Rect b{x + inner + 10 - 44, y - 10, 44, 44};
 		float pr = press_anim(kCtlSourceClose).value(t);
 		if (pr > 0) p.circle(b.x + 22, b.y + 22, 36, rgb(0xFFFFFF, 0.10f * pr));
@@ -1727,9 +1733,9 @@ void Ui::Impl::source_panel(Painter &p, const State &st, double t)
 		y += row_h;
 	}
 	for (int i = first; i < first + shown; i++) {
-		const SourceState::Item &it = so.items[(size_t)i];
+		const SourceState::Item &it = items[(size_t)i];
 		const int id = kCtlSourceItem0 + i;
-		const bool sel = i == so.selected;
+		const bool sel = i == selected;
 		float pr = press_anim(id).value(t);
 		if (sel || pr > 0) p.rrect({x - 10, y + 2, inner + 20, row_h - 4}, 10, rgb(0xFFFFFF, sel ? 0.12f : 0.06f * pr));
 		TextStyle ls = ts::row_label, ds = ts::row_sub;
@@ -1748,7 +1754,7 @@ void Ui::Impl::source_panel(Painter &p, const State &st, double t)
 		y += row_h;
 	}
 	y += 14;
-	if (so.show_layout) {
+	if (layout) {
 		slider_header(p, x, y, inner, str::kLayoutTitle, so.layout_text, ts::section, ts::section_value);
 		y += lh(15) + 10;
 		const char *labels[3] = {str::kLayoutAuto, str::kLayoutHalf, str::kLayoutFull};
@@ -1766,7 +1772,21 @@ void Ui::Impl::source_panel(Painter &p, const State &st, double t)
 		if (live) p.hit(kCtlSwapEyes, {x, y, inner, row_h});
 		y += row_h + 14;
 	}
-	{
+	if (mic_row) {
+		float pr = press_anim(kCtlMicrophone).value(t);
+		p.rrect({x - 10, y, inner + 20, row_h}, 10, rgb(0xFFFFFF, 0.06f + 0.08f * pr));
+		p.owner = kCtlMicrophone;
+		const float th = lh(15) + 2 + lh(12);
+		p.text(x, y + (row_h - th) * 0.5f, fit(str::kMicTitle, ts::row_label, inner - 30), ts::row_label);
+		p.text(x, y + (row_h - th) * 0.5f + lh(15) + 2, fit(so.mic_text, ts::row_sub, inner - 30), ts::row_sub);
+		p.owner = 0;
+		p.icon(Icon::Forward, x + inner - 20, y + row_h * 0.5f - 10, 20, tok::ink);
+		if (live) p.hit(kCtlMicrophone, {x - 10, y, inner + 20, row_h});
+		y += row_h + 14;
+	}
+	if (mics) {
+		p.text(x, y, fit(str::kMicNote, ts::caption, inner), ts::caption);
+	} else {
 		Rect b{x, y, inner, 44};
 		float pr = press_anim(kCtlSourceRescan).value(t);
 		p.rrect(b, 12, rgb(0xFFFFFF, 0.12f + 0.12f * pr));

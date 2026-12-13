@@ -79,7 +79,12 @@ unattended checks add `-DDXRCAM_DEBUG_TRIGGERS=ON` and `--commands=<file>`
 (`desktop/app.cpp` `poll_commands`). **On a computer whose own camera must stay
 off, run with `DXR_TRACKING_PROVIDERS=0 DXR_INPUT_PROVIDERS=0`**: an installed
 webcam eye- or hand-tracking provider opens it as soon as any app asks the
-runtime for the viewer. Linux is guarded in the code, not built.
+runtime for the viewer. Video: the app owns the microphone (48 kHz stereo, open
+only while recording) and brings frames to the clip's size
+(`desktop/clip_session.h`); the encoder is behind `desktop/clip_recorder.h`, and
+without one the video controls stay hidden. `-DDXRCAM_STUB_RECORDER=ON` shows
+them with a recorder that writes nothing. The synthetic camera brings a
+synthetic microphone whose click falls on a flash in the picture. Linux is guarded in the code, not built.
 
 The format library is the public `DisplayXR/displayxr-media` (pinned in
 `cmake/dxrmedia.cmake`; `-DDXRMEDIA_SOURCE_DIR=<checkout>` for local work); it

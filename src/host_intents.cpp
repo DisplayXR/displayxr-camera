@@ -190,6 +190,16 @@ apply_intents(const std::vector<camui::Intent> &intents,
 			break;
 		case camui::IntentKind::SetSourceOpen:
 			host->source.open = it.value > 0.5f;
+			host->source.mic_open = false;
+			break;
+		case camui::IntentKind::SetMicOpen:
+			host->source.mic_open = it.value > 0.5f;
+			break;
+		case camui::IntentKind::SelectMic:
+			c.select_mic = (int)it.value;
+			host->source.mic_open = false;
+			std::snprintf(b, sizeof(b), "ui: microphone %d chosen", c.select_mic);
+			c.log.push_back(b);
 			break;
 		case camui::IntentKind::SelectSource:
 			c.select_source = (int)it.value;

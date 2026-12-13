@@ -23,6 +23,13 @@ main()
 	const DesktopSettings bad = parse_desktop_settings("camera\ncamera odd swap X\nnonsense\r\ncamera half swap A b\r\n");
 	CHECK(bad.cameras.size() == 1 && bad.cameras.count("A b") == 1);
 
+	CHECK(r.mic.kind == MicChoice::Kind::Auto);
+	s.mic.kind = MicChoice::Kind::Off;
+	CHECK(parse_desktop_settings(format_desktop_settings(s)).mic.kind == MicChoice::Kind::Off);
+	s.mic = {MicChoice::Kind::Named, "Microphone (Foo 3D)"};
+	const MicChoice m = parse_desktop_settings(format_desktop_settings(s)).mic;
+	CHECK(m.kind == MicChoice::Kind::Named && m.name == s.mic.name);
+
 	const std::string p = (std::filesystem::temp_directory_path() / "dxrcam_test_settings.txt").u8string();
 	CHECK(save_desktop_settings(p, s) && save_desktop_settings(p, s));
 	CHECK(load_desktop_settings(p).cameras.size() == 3);
