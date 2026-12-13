@@ -206,7 +206,7 @@ add_custom_command(TARGET ${APP} POST_BUILD
 # ── Tests ──
 enable_testing()
 foreach(T test_camera_select test_sbs_frame test_desktop_camera test_desktop_settings
-          test_clip_frame test_clip_session test_microphone)
+          test_clip_frame test_clip_session test_microphone test_mode_keys)
     add_executable(${T} tests/${T}.cpp)
     target_link_libraries(${T} PRIVATE dxrcam_desktop)
     add_test(NAME ${T} COMMAND ${T})

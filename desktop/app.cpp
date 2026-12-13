@@ -11,6 +11,7 @@
 #include "clip_frame.h"
 #include "log.h"
 #include "microphone_sdl.h"
+#include "mode_keys.h"
 #include "mono_clock.h"
 #include "thumbnail.h"
 #include "view_math.h"
@@ -329,7 +330,14 @@ App::key(const SDL_KeyboardEvent &k)
 	if (k.repeat) {
 		return;
 	}
-	const bool ctrl = (k.mod & SDL_KMOD_CTRL) != 0, shift = (k.mod & SDL_KMOD_SHIFT) != 0;
+	const int digit = k.scancode >= SDL_SCANCODE_1 && k.scancode <= SDL_SCANCODE_9 ? k.scancode - SDL_SCANCODE_1 + 1 : 0;
+	switch (classify_mode_key(digit, (k.mod & SDL_KMOD_CTRL) != 0, (k.mod & SDL_KMOD_SHIFT) != 0,
+	                          (k.mod & SDL_KMOD_ALT) != 0, (k.mod & SDL_KMOD_GUI) != 0)) {
+	case ModeKey::Toggle: xr_.request_3d(!xr_.in_3d()); return;
+	case ModeKey::Go2D: xr_.request_3d(false); return;
+	case ModeKey::Go3D: xr_.request_3d(true); return;
+	case ModeKey::Pass: break;
+	}
 	switch (k.key) {
 	case SDLK_SPACE:
 	case SDLK_RETURN:
@@ -343,11 +351,7 @@ App::key(const SDL_KeyboardEvent &k)
 		return;
 	case SDLK_F:
 	case SDLK_F11: SDL_SetWindowFullscreen(window_, (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) == 0); return;
-	case SDLK_V: xr_.request_3d(!xr_.in_3d()); return;
 	default: break;
-	}
-	if (k.scancode == SDL_SCANCODE_3 && ctrl && shift) {
-		xr_.request_3d(!xr_.in_3d());
 	}
 }
 
@@ -1044,7 +1048,7 @@ App::update_capture_ui()
 		return;
 	}
 	// For as long as it holds: 2D is the user's choice here, not a lost viewer.
-	host_ui_.notice = xr_.in_3d() ? "" : "Showing 2D. Press V for 3D";
+	host_ui_.notice = xr_.in_3d() ? "" : "Showing 2D. Press Ctrl+Shift+3 for 3D";
 }
 
 void

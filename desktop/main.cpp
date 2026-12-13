@@ -32,7 +32,7 @@ const char kUsage[] =
     "  --camera-list               print the cameras and their formats, and leave\n"
     "  --output=<folder>           save photos here instead of Pictures/DisplayXR\n"
     "  --fullscreen\n"
-    "Keys: Space or Enter = the shutter, V = 2D / 3D, F = full screen, Esc = back\n";
+    "Keys: Space or Enter = the shutter, Ctrl+Shift+3 = 2D / 3D (Ctrl+Shift+2 = 2D, Ctrl+Shift+1 = 3D), F = full screen, Esc = back\n";
 
 //! A windowed Windows program has no console: print into the one it was
 //! started from, and keep the log in a file.
