@@ -1,0 +1,128 @@
+name: Build Desktop
+
+# DXR Camera for Windows and macOS (desktop/): builds the app, runs the unit
+# tests and --camera-list (the one thing the app does without a runtime), and
+# keeps the app folder as an artifact. A doc-only change reports success at once.
+
+on:
+  pull_request: {}
+  push:
+    branches: [ main ]
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    name: Desktop changes
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.filter.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: filter
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          docs_only=false
+          if [ -n "$BASE" ] && git cat-file -e "$BASE" 2>/dev/null; then
+            changed=$(git diff --name-only "$BASE" HEAD)
+            other=$(echo "$changed" | grep -vE '^(docs/|branding/|.*\.md$|LICENSE$)' || true)
+            if [ -n "$changed" ] && [ -z "$other" ]; then docs_only=true; fi
+          fi
+          echo "docs_only=$docs_only" | tee -a "$GITHUB_OUTPUT"
+
+  windows:
+    name: Desktop Windows
+    needs: changes
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # the version comes from `git describe`
+          fetch-tags: true
+      - name: Vulkan SDK
+        if: needs.changes.outputs.docs_only != 'true'
+        uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          # The newest version this action still unpacks completely (Include/ + Lib/);
+          # LunarG removes old ones, see DisplayXR/displayxr-runtime#1029.
+          version: 1.4.309.0
+          cache: true
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Build
+        if: needs.changes.outputs.docs_only != 'true'
+        shell: cmd
+        run: |
+          cmake -S desktop -B build-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
+          cmake --build build-desktop || exit /b 1
+      - name: Unit tests
+        if: needs.changes.outputs.docs_only != 'true'
+        run: ctest --test-dir build-desktop --output-on-failure
+      - name: App folder
+        if: needs.changes.outputs.docs_only != 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force app | Out-Null
+          Copy-Item build-desktop/dxr_camera_handle_vk_win.exe, build-desktop/*.dll app/
+          Copy-Item -Recurse build-desktop/displayxr app/
+          Get-ChildItem -Recurse app | Select-Object FullName, Length
+          foreach ($f in 'SDL3.dll', 'openxr_loader.dll', 'displayxr/dxr_camera_handle_vk_win.displayxr.json') {
+            if (-not (Test-Path "app/$f")) { throw "missing $f" }
+          }
+          dumpbin /nologo /dependents app/dxr_camera_handle_vk_win.exe
+          # The app as a user starts it, as far as a machine without a runtime goes.
+          $p = Start-Process app/dxr_camera_handle_vk_win.exe -ArgumentList '--camera-list' -PassThru -Wait -NoNewWindow -RedirectStandardOutput list.txt
+          Get-Content list.txt
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Quiet 'cameras \(SDL driver' list.txt)) { throw "--camera-list failed ($($p.ExitCode))" }
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DXR-Camera-windows-x64
+          path: app
+          retention-days: 14
+
+  macos:
+    name: Desktop macOS
+    needs: changes
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Build
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          brew install ninja sdl3 jsoncpp vulkan-headers vulkan-loader molten-vk glslang
+          cmake -S desktop -B build-desktop -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+          cmake --build build-desktop
+      - name: Unit tests
+        if: needs.changes.outputs.docs_only != 'true'
+        run: ctest --test-dir build-desktop --output-on-failure
+      # The shared code's whole host suite (tests/) is run by the Android workflow.
+      - name: App folder
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          mkdir -p app && cp -R build-desktop/dxr_camera_handle_vk_macos build-desktop/displayxr app/
+          ./app/dxr_camera_handle_vk_macos --camera-list
+          otool -s __TEXT __info_plist app/dxr_camera_handle_vk_macos | head -3
+          tar czf DXR-Camera-macos.tar.gz app
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DXR-Camera-macos-dev
+          path: DXR-Camera-macos.tar.gz
+          retention-days: 14

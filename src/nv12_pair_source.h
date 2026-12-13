@@ -12,7 +12,7 @@
 
 #pragma once
 
-#include "camera_stream.h"
+#include "camera_feed.h"
 #include "stereo_source.h"
 #include "vk_util.h"
 
@@ -22,7 +22,7 @@ class Nv12PairSource : public StereoPairSource
 {
 public:
 	bool
-	init(const VkCtx &ctx, CameraStream *camera, uint32_t slots);
+	init(const VkCtx &ctx, CameraFeed *camera, uint32_t slots);
 	void
 	destroy();
 
@@ -34,7 +34,7 @@ public:
 
 private:
 	VkCtx ctx_;
-	CameraStream *camera_ = nullptr;
+	CameraFeed *camera_ = nullptr;
 	static constexpr uint32_t kMaxSlots = 4;
 	uint32_t slots_ = 0;
 	VkBufferMem staging_[kMaxSlots];

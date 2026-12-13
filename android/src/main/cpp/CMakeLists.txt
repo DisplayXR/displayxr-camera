@@ -57,6 +57,8 @@ add_library(displayxr_camera SHARED
     ${REPO_ROOT}/src/camera_stream.cpp
     ${REPO_ROOT}/src/capture_geometry.cpp
     ${REPO_ROOT}/src/capture_meta.cpp
+    ${REPO_ROOT}/src/file_util.cpp
+    ${REPO_ROOT}/src/pixel_aspect.cpp
     ${REPO_ROOT}/src/capture_pass.cpp
     ${REPO_ROOT}/src/capture_sweep.cpp
     ${REPO_ROOT}/src/capture_list.cpp

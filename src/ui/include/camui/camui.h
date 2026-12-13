@@ -82,6 +82,29 @@ struct ProState {
 	uint32_t photo_full_w = 0, photo_full_h = 0, photo_fast_w = 0, photo_fast_h = 0;
 	VideoSize video_size = VideoSize::Full;
 	uint32_t video_full_w = 0, video_full_h = 0, video_smooth_w = 0, video_smooth_h = 0;
+	// Appended: a host whose camera takes no exposure compensation, or that has
+	// no originals to keep, leaves those rows out (the defaults draw the mock-up).
+	bool show_exposure = true, show_keep_originals = true;
+};
+
+// The camera picker (appended; the desktop app, where the app opens the
+// cameras itself). With `available` the camera-name chip is a button that
+// opens a panel under it: the cameras, how the two eyes lie in the frame, and
+// "Look for cameras again". Off by default: the phone app has no picker.
+struct SourceState {
+	struct Item {
+		std::string name;
+		std::string detail;        // second line ("3840 x 2160, 60 fps", "Not a camera to film with")
+		bool blocked = false;      // listed, never selectable
+	};
+	bool available = false;
+	bool open = false;
+	std::vector<Item> items;
+	int selected = -1;
+	bool show_layout = true;       // false: no layout / eye-swap rows (nothing open)
+	int layout = 0;                // 0 automatic, 1 half side by side, 2 full side by side
+	std::string layout_text;       // what is in force ("Half side by side"), beside the section title
+	bool swap_eyes = false;
 };
 
 struct ReviewState {
@@ -175,6 +198,10 @@ struct State {
 	std::string notice;
 	ProState pro;
 	ReviewState review;
+	// Appended: false hides the PHOTO / VIDEO switch (a host that cannot
+	// record); the shutter re-centres in the rail.
+	bool can_record = true;
+	SourceState source;
 };
 
 // ─── Intents (UI -> host) ──────────────────────────────────────────────────
@@ -212,6 +239,11 @@ enum class IntentKind {
 	SetPhotoSize,       // value: (int)PhotoSize
 	SetVideoSize,       // value: (int)VideoSize
 	SetPictureShape,    // value: 0 whole picture, 1 fill the screen
+	SetSourceOpen,      // value: 0 close, 1 open (the camera picker)
+	SelectSource,       // value: index into SourceState::items
+	SetSourceLayout,    // value: 0 automatic, 1 half, 2 full side by side
+	SetSwapEyes,        // value: 0 / 1
+	RescanSources,      // look for cameras again
 };
 
 // Slider gestures: Begin, Change..., then End (commit) or Cancel (the touch
@@ -353,6 +385,9 @@ private:
 	Impl *m_;
 };
 
+// The picker lists at most this many cameras.
+constexpr int kMaxSourceItems = 16;
+
 // Control ids (hit_test / control_rect), stable for tests and hosts.
 enum ControlId : int {
 	kCtlPro = 1, kCtlModePhoto, kCtlModeVideo, kCtlShutter, kCtlFlip, kCtlThumbnail,
@@ -366,7 +401,10 @@ enum ControlId : int {
 	kCtlReviewPrev, kCtlReviewNext, kCtlPlayPause, kCtlDeleteConfirm, kCtlDeleteCancel,
 	kCtlPhotoFull, kCtlPhotoFast, kCtlVideoFull, kCtlVideoSmooth,
 	kCtlShape,
-	kCtlCount
+	kCtlSource, kCtlSourceClose, kCtlSourceRescan,
+	kCtlLayoutAuto, kCtlLayoutHalf, kCtlLayoutFull, kCtlSwapEyes,
+	kCtlSourceItem0,  // ... kCtlSourceItem0 + kMaxSourceItems - 1: SourceState::items[i]
+	kCtlCount = kCtlSourceItem0 + 16
 };
 
 // ─── Value mappings shared with the host ───────────────────────────────────

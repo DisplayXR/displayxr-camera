@@ -137,6 +137,10 @@ to_camui_state(const UiInputs &in, const HostUiState &host, const PictureRect &p
 		s.pro.video_full_w = in.sizes.full.w, s.pro.video_full_h = in.sizes.full.h;
 		s.pro.video_smooth_w = in.sizes.smooth.w, s.pro.video_smooth_h = in.sizes.smooth.h;
 	}
+	s.source = host.source;
+	s.can_record = host.can_record;
+	s.pro.show_keep_originals = host.show_keep_originals;
+	s.pro.show_exposure = in.has_ev || !host.hide_exposure_without_ev;
 	// The approved Pro mock-up hides the meter and reticle while the panel is open.
 	if (host.pro_open) {
 		s.meter.visible = false;

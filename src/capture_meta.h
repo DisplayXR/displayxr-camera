@@ -76,6 +76,11 @@ struct CaptureFacts
 	WallTime time;
 	// The camera
 	bool front = false;
+	bool external = false;       //!< a camera plugged into the computer: neither front nor rear
+	//! The two pictures are known to be rectified (rows aligned, parallel). True
+	//! for everything the runtime delivers; an external camera without a
+	//! calibration claims nothing.
+	bool rectified = true;
 	std::string camera_name;     //!< the runtime's displayName
 	// The stored pixels
 	uint32_t eye_w = 0, eye_h = 0;

@@ -41,6 +41,11 @@ struct HostCommands
 	bool pause_resume = false;   //!< recording: pause or resume
 	bool open_review = false;    //!< the thumbnail was tapped (the Review screen is the next stage)
 	bool sizes_changed = false;  //!< host->sizes changed (Pro panel): save them; apply the video size
+	// The camera picker (the desktop app).
+	int select_source = -1;      //!< open this camera of host->source.items
+	int source_layout = -1;      //!< 0 automatic, 1 half, 2 full side by side
+	int swap_eyes = -1;          //!< 0 / 1
+	bool rescan_sources = false; //!< look for cameras again
 	std::vector<std::string> log; //!< one line per intent (WARN: user actions are rare)
 };
 

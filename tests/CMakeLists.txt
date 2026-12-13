@@ -37,6 +37,8 @@ add_library(dxrcam_core STATIC
     ${REPO_ROOT}/src/refinement.cpp
     ${REPO_ROOT}/src/capture_geometry.cpp
     ${REPO_ROOT}/src/capture_meta.cpp
+    ${REPO_ROOT}/src/file_util.cpp
+    ${REPO_ROOT}/src/pixel_aspect.cpp
     ${REPO_ROOT}/src/recording.cpp
     ${REPO_ROOT}/src/thumbnail.cpp
     ${REPO_ROOT}/src/jpeg_encode.cpp
@@ -66,7 +68,7 @@ foreach(t test_convergence test_near_meter test_view_math test_screen_layout tes
          test_camera_modes test_focus test_rate_limit test_pair_sync test_clip_cadence
          test_refinement test_capture_geometry test_capture_meta test_recording test_thumbnail
          test_still_logic test_capture_settings test_capture_sweep test_capture_list test_review_model test_review_media test_deferred_release
-         test_shutter_blink test_gpu_frames)
+         test_shutter_blink test_gpu_frames test_pixel_aspect test_file_util)
     add_executable(${t} ${t}.cpp)
     target_link_libraries(${t} dxrcam_core)
     add_test(NAME ${t} COMMAND ${t})

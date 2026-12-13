@@ -84,6 +84,9 @@ save_settings(const std::string &path, const CaptureSettings &s)
 		std::remove(tmp.c_str());
 		return false;
 	}
+#ifdef _WIN32
+	std::remove(path.c_str()); // rename() does not replace a file there
+#endif
 	return std::rename(tmp.c_str(), path.c_str()) == 0;
 }
 
