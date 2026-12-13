@@ -176,6 +176,6 @@ the address and undefined-behaviour sanitizers.
 | descriptor decoder, summary, refusal rule, JPEG and timing analysis, set/restore logic | unit-tested, with synthetic data |
 | macOS `list`, `describe` | run on real USB devices that are **not** cameras |
 | macOS frame and audio handling | run on generated movie files, not on a camera |
-| macOS `controls`, `set`, `listen`, live `stream` | compiled only |
-| Windows `list` | runs in CI, on a machine that may have no USB devices |
+| macOS `controls`, `set`, live `stream`, and `listen` with a camera | compiled only |
+| Windows `list` | runs in CI, but that machine has no USB devices, so the hub code is untested |
 | every other Windows command on a device | compiled only |
