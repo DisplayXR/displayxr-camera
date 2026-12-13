@@ -11,6 +11,11 @@
 #include "screen_layout.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+
 #include <openxr/XR_DXR_win32_window_binding.h>
 #define DXRCAM_BINDING_EXT XR_DXR_WIN32_WINDOW_BINDING_EXTENSION_NAME
 #elif defined(__APPLE__)
