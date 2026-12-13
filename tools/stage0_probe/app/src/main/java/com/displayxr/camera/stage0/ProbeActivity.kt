@@ -16,7 +16,10 @@ import java.io.File
  *
  *   am start -n com.displayxr.camera.stage0/.ProbeActivity --es test pair --es fmt yuv --ei w 1920 --ei h 1440 --es name ...
  *
- * Tests: chars | pair | still_reconfig | still_combo | still_jpeg | focus | encode.
+ * Tests: chars | pair | still_reconfig | still_combo | still_jpeg | focus | encode | mode.
+ * mode (ModeTests): --ei w/h (YUV per lens) --ei jw/jh (JPEG per lens, 0 = none) --ei fps --ei secs
+ *   --ei stills N --es shot session|reconfig|reconfig_jpeg --ei sfps (still request rate)
+ *   --ez torch --es vkeys "name=int,..." --ez sp (rate as a session parameter, default true).
  * Camera tests open only the rear logical camera 4 (lenses 0 + 2); see RearOnly.
  */
 class ProbeActivity : Activity() {
@@ -55,6 +58,9 @@ class ProbeActivity : Activity() {
                     "still_combo" -> ct.stillCombo(fmt, w, h, still, reps, stillTemplate = i.getIntExtra("template", 2))
                     "still_jpeg" -> ct.stillJpegOnly(reps)
                     "focus" -> ct.focus(w, h)
+                    "mode" -> ModeTests(cm, outDir, name).apply { torch = i.getBooleanExtra("torch", false); stillFps = i.getIntExtra("sfps", 0) }.run(w, h, i.getIntExtra("jw", 0), i.getIntExtra("jh", 0), i.getIntExtra("fps", 30), secs,
+                        i.getIntExtra("stills", 0), i.getStringExtra("shot") ?: "session", i.getStringExtra("vkeys") ?: "",
+                        i.getBooleanExtra("sp", true), i.getIntExtra("template", 1))
                     "encode" -> EncoderProbe().run(w, h, i.getIntExtra("bitrate", 40_000_000), i.getIntExtra("frames", 300),
                         i.getBooleanExtra("paced", true), i.getStringExtra("codec"))
                     else -> JSONObject().put("error", "unknown test $test")
