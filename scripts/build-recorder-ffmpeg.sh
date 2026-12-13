@@ -100,7 +100,8 @@ else
     if [ ! -f "$DEPS/lib/vpl.lib" ]; then
         cmake -S "$(cygpath -m "$WORK/libvpl")" -B "$(cygpath -m "$WORK/libvpl/_build")" -G "NMake Makefiles" \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$DEPS_W" -DBUILD_SHARED_LIBS=OFF \
-            -DUSE_MSVC_STATIC_RUNTIME=ON -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DINSTALL_EXAMPLES=OFF
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded -DUSE_MSVC_STATIC_RUNTIME=ON \
+            -DBUILD_TESTS=OFF -DBUILD_EXAMPLES=OFF -DINSTALL_EXAMPLES=OFF
         cmake --build "$(cygpath -m "$WORK/libvpl/_build")"
         cmake --install "$(cygpath -m "$WORK/libvpl/_build")"
         [ -f "$DEPS/lib/vpl.lib" ] || { echo "error: libvpl built no vpl.lib" >&2; ls -R "$DEPS/lib" >&2; exit 1; }
