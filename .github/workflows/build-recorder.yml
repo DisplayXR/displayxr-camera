@@ -1,0 +1,101 @@
+name: Build Recorder
+
+# The desktop clip recorder (src/desktop/recorder/) on its own, for Windows and
+# macOS: builds the encode-only LGPL FFmpeg it uses (cached), the library, and
+# runs its tests. These machines have no camera, microphone or (Windows) GPU:
+# on Windows the tests prove the way down to Media Foundation's own encoder.
+
+on:
+  pull_request:
+    paths:
+      - 'src/desktop/recorder/**'
+      - 'src/recording.*'
+      - 'src/clip_cadence.h'
+      - 'scripts/build-recorder-ffmpeg.sh'
+      - 'cmake/dxrmedia.cmake'
+      - '.github/workflows/build-recorder.yml'
+  workflow_dispatch: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: Recorder macOS
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/cache@v4
+        with:
+          path: build-recorder-ffmpeg/install
+          key: recorder-ffmpeg-macos-${{ hashFiles('scripts/build-recorder-ffmpeg.sh') }}
+      - name: FFmpeg
+        run: scripts/build-recorder-ffmpeg.sh
+      - name: Build
+        run: |
+          brew install ninja ffmpeg # ffmpeg / ffprobe: an independent reader for the tests
+          cmake -S src/desktop/recorder -B build-recorder -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-recorder
+      - name: Encoders here
+        run: ./build-recorder/dxr_record_test --probe
+      - name: Tests
+        run: ctest --test-dir build-recorder --output-on-failure -V
+
+  windows:
+    name: Recorder Windows
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: actions/cache@v4
+        with:
+          path: build-recorder-ffmpeg/install
+          key: recorder-ffmpeg-windows-${{ hashFiles('scripts/build-recorder-ffmpeg.sh') }}
+      - name: FFmpeg
+        shell: pwsh
+        run: scripts/build-recorder-ffmpeg.ps1
+      - name: The libraries start on any PC
+        shell: pwsh
+        run: |
+          # Only what Windows itself has: no C++ redistributable, no GPU maker's library.
+          $known = 'kernel32|user32|gdi32|ole32|oleaut32|advapi32|bcrypt|shell32|ws2_32|avutil-\d+|uuid'
+          foreach ($d in Get-ChildItem build-recorder-ffmpeg/install/bin/*.dll) {
+            $deps = dumpbin /nologo /dependents $d.FullName | Select-String '^\s+(\S+\.dll)\s*$' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+            "$($d.Name) ($([math]::Round($d.Length / 1MB, 1)) MB): $($deps -join ', ')"
+            $bad = $deps | Where-Object { $_ -notmatch "^(?i)($known)\.dll$" }
+            if ($bad) { throw "$($d.Name) needs $($bad -join ', ')" }
+          }
+      - name: An independent reader for the tests
+        shell: pwsh
+        run: |
+          # A test tool only; nothing of it is linked or shipped.
+          $u = 'https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-essentials_build.zip'
+          Invoke-WebRequest $u -OutFile $env:RUNNER_TEMP/ffmpeg.zip -MaximumRetryCount 4 -RetryIntervalSec 10
+          $h = (Get-FileHash $env:RUNNER_TEMP/ffmpeg.zip -Algorithm SHA256).Hash
+          if ($h -ne '04861D3339C5EBE38B56C19A15CF2C0CC97F5DE4FA8910E4D47E5E6404E4A2D4') { throw "ffmpeg.zip is not the one expected: $h" }
+          Expand-Archive $env:RUNNER_TEMP/ffmpeg.zip $env:RUNNER_TEMP/ffmpeg-tool
+          (Get-ChildItem -Recurse $env:RUNNER_TEMP/ffmpeg-tool -Filter ffprobe.exe).DirectoryName | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Build
+        shell: cmd
+        run: |
+          cmake -S src/desktop/recorder -B build-recorder -G Ninja -DCMAKE_BUILD_TYPE=Release || exit /b 1
+          cmake --build build-recorder || exit /b 1
+      - name: Encoders here
+        run: ./build-recorder/dxr_record_test.exe --probe
+      - name: Tests
+        run: ctest --test-dir build-recorder --output-on-failure -V
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: dxr_record_test-windows-x64
+          path: |
+            build-recorder/dxr_record_test.exe
+            build-recorder/*.dll
+            build-recorder/licenses
+          retention-days: 14
