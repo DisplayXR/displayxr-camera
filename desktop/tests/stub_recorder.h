@@ -12,7 +12,9 @@
 #include "camera_fake.h"
 #include "clip_recorder.h"
 #include "mono_clock.h"
+#include "nv12_rows.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <mutex>
@@ -75,12 +77,17 @@ public:
 		}
 		const ClipConfig &c = log_->config;
 		const size_t w = (size_t)c.eye_w * 2, h = c.eye_h;
-		log_->last.clear();
-		for (size_t y = 0; y < h; y++) {
-			log_->last.insert(log_->last.end(), f.y + y * f.y_pitch, f.y + y * f.y_pitch + w);
-		}
-		for (size_t y = 0; y < h / 2; y++) {
-			log_->last.insert(log_->last.end(), f.uv + y * f.uv_pitch, f.uv + y * f.uv_pitch + w);
+		log_->last.resize(w * h * 3 / 2);
+		for (size_t r = 0; r < h + h / 2; r++) {
+			const bool luma = r < h;
+			const uint8_t *const in = luma ? f.y : f.uv;
+			const size_t pitch = luma ? f.y_pitch : f.uv_pitch, row = luma ? r : r - h;
+			uint8_t *const o = &log_->last[r * w];
+			if (f.half_sbs_rows != 0) {
+				halved_row(in, pitch, luma ? f.half_sbs_rows : (f.half_sbs_rows + 1) / 2, (uint32_t)row, (uint32_t)w, o);
+			} else {
+				std::copy_n(in + row * pitch, w, o);
+			}
 		}
 		log_->times.push_back(f.timestamp_ns);
 		log_->metas.push_back(f.meta);

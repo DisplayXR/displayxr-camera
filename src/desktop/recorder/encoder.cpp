@@ -8,7 +8,6 @@
 
 #include "encoder.h"
 
-#include "color_convert.h"
 #include "recorder_test_hooks.h"
 
 #include <algorithm>
@@ -232,27 +231,26 @@ VideoEncoder::receive(EncodedFrame *out, std::string *why)
 }
 
 bool
-VideoEncoder::encode(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t uv_pitch, ColorSpace color,
-                     int64_t pts, std::vector<EncodedFrame> *done, std::string *why)
+VideoEncoder::encode(const std::shared_ptr<const ReadyPicture> &picture, int64_t pts, std::vector<EncodedFrame> *done,
+                     std::string *why)
 {
-	const auto now = [] {
-		return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-		    .count();
-	};
-	const int64_t t0 = now();
 	AVFrame *f = p_->frame;
 	av_frame_unref(f);
 	f->format = AV_PIX_FMT_NV12;
 	f->width = p_->c->width;
 	f->height = p_->c->height;
-	// libavcodec's own pool: an encoder may hold on to a frame.
-	int e = avcodec_default_get_buffer2(p_->c, f, 0);
-	if (e < 0) {
-		*why = words(e);
+	auto *const owner = new std::shared_ptr<const ReadyPicture>(picture); // released with the last reference to the buffer
+	f->buf[0] = av_buffer_create(const_cast<uint8_t *>(picture->y), picture->size, [](void *o, uint8_t *) {
+		delete (std::shared_ptr<const ReadyPicture> *)o;
+	}, owner, AV_BUFFER_FLAG_READONLY);
+	if (f->buf[0] == nullptr) {
+		delete owner;
+		*why = "out of memory";
 		return false;
 	}
-	to_bt709_limited(color, y, y_pitch, uv, uv_pitch, f->data[0], (size_t)f->linesize[0], f->data[1],
-	                 (size_t)f->linesize[1], (uint32_t)f->width, (uint32_t)f->height);
+	f->data[0] = picture->y;
+	f->data[1] = picture->uv;
+	f->linesize[0] = f->linesize[1] = (int)picture->pitch;
 	f->pts = pts;
 	f->duration = p_->step;
 	f->color_range = p_->c->color_range;
@@ -260,15 +258,13 @@ VideoEncoder::encode(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t
 	f->color_trc = p_->c->color_trc;
 	f->colorspace = p_->c->colorspace;
 	f->sample_aspect_ratio = {1, 1};
-	const int64_t t1 = now();
-	convert_ns = t1 - t0;
 	const uint32_t delay = test_hooks().encode_delay_ms + (frames_++ == 30 ? test_hooks().encode_stall_ms.load() : 0);
 	if (delay > 0) {
 		std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 	}
 	const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 	for (;;) {
-		e = avcodec_send_frame(p_->c, f);
+		const int e = avcodec_send_frame(p_->c, f);
 		EncodedFrame out;
 		Next n;
 		bool moved = false;
@@ -281,7 +277,6 @@ VideoEncoder::encode(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t
 		}
 		if (e == 0) {
 			av_frame_unref(f);
-			encode_ns = now() - t1;
 			return true;
 		}
 		if (e != AVERROR(EAGAIN)) {
@@ -336,15 +331,20 @@ try_encoder(const EncoderChoice &choice, const VideoParams &v, std::string *why)
 	if (!enc.open(choice, v, why)) {
 		return false;
 	}
-	std::vector<uint8_t> y((size_t)v.width * v.height), uv((size_t)v.width * v.height / 2, 128);
-	for (size_t i = 0; i < y.size(); i++) {
-		y[i] = (uint8_t)(16 + i % v.width * 200 / v.width);
+	const auto picture = std::make_shared<ReadyPicture>(v.width, v.height);
+	for (uint32_t r = 0; r < v.height; r++) {
+		for (uint32_t x = 0; x < v.width; x++) {
+			picture->y[r * picture->pitch + x] = (uint8_t)(16 + (uint64_t)x * 200 / v.width);
+		}
+	}
+	for (uint32_t r = 0; r < v.height / 2; r++) {
+		std::fill_n(picture->uv + r * picture->pitch, v.width, (uint8_t)128);
 	}
 	std::vector<EncodedFrame> out;
 	const int64_t step = (int64_t)std::lround(90000 / std::max(1.0, v.fps));
 	constexpr int kFrames = 5;
 	for (int i = 0; i < kFrames; i++) {
-		if (!enc.encode(y.data(), v.width, uv.data(), v.width, ColorSpace::Bt709Limited, i * step, &out, why)) {
+		if (!enc.encode(picture, i * step, &out, why)) {
 			return false;
 		}
 	}

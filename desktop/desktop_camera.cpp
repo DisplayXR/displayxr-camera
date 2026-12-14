@@ -11,6 +11,7 @@
 #include <cstdio>
 
 #include "log.h"
+#include "mono_clock.h"
 
 namespace dxrcam {
 
@@ -206,6 +207,16 @@ DesktopCamera::frame_size(uint32_t *w, uint32_t *h, float *fps) const
 	*fps = rate_;
 }
 
+double
+DesktopCamera::take_copy_ms()
+{
+	std::lock_guard<std::mutex> lk(mutex_);
+	const double ms = copy_n_ > 0 ? (double)copy_ns_ / 1e6 / (double)copy_n_ : 0;
+	copy_ns_ = 0;
+	copy_n_ = 0;
+	return ms;
+}
+
 void
 DesktopCamera::set_frame_sink(FrameSink sink)
 {
@@ -259,7 +270,8 @@ DesktopCamera::take_buffer()
 		}
 	}
 	auto f = std::make_shared<CpuStereoFrame>();
-	if (pool_.size() < 6) {
+	// The newest, the next, the preview's, and a recording's: four that wait and the one it works on.
+	if (pool_.size() < 8) {
 		pool_.push_back(f);
 	}
 	return f;
@@ -277,14 +289,18 @@ DesktopCamera::publish(const Nv12View &in, int64_t t_ns)
 		swap = swap_;
 		f = take_buffer();
 	}
+	const int64_t t0 = mono_now_ns();
 	if (!fill_sbs_frame(in, layout, swap, f.get())) {
 		return;
 	}
+	const int64_t copied_ns = mono_now_ns() - t0;
 	f->rectified = false; // as the camera delivers it: nothing is known about its alignment
 	f->external = true;
 	FrameSink sink;
 	{
 		std::lock_guard<std::mutex> lk(mutex_);
+		copy_ns_ += copied_ns;
+		copy_n_++;
 		if (layout != layout_ || swap != swap_) {
 			return; // changed while this one was copied: the next frame has the new layout
 		}

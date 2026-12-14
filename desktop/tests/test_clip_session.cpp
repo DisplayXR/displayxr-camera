@@ -215,6 +215,21 @@ main()
 		const uint64_t n = r.frames();
 		CHECK(r.until([&] { return r.frames() > n + 3; }) && r.clip->phase() == ClipPhase::Recording);
 	}
+	// Fewer pictures than the camera's rate is said, also when none was left out.
+	{
+		CHECK(clip_too_slow(887, 30, 60) && clip_too_slow(1526, 30, 60) && !clip_too_slow(1618, 30, 60)); // 85 % is 1530
+		CHECK(!clip_too_slow(1535, 30, 60) && !clip_too_slow(61, 1, 60) && !clip_too_slow(10, 0.5, 60));
+		CHECK(!clip_too_slow(0, 0, 60) && !clip_too_slow(1, 2, 60));
+		for (const float before : {60.0f, 30.0f}) {
+			Rig r;
+			r.setup.fps = 60; // and it delivers 30
+			r.setup.measured_fps = before;
+			CHECK(r.start() && r.until([&] { return r.clip->elapsed_s() > 1.1; }));
+			r.clip->stop();
+			CHECK(r.idle() && r.has("This computer could not keep up") && r.has("some pictures are missing"));
+			CHECK(r.has("too little light") == (before == 30) && r.log->config.fps == 60);
+		}
+	}
 	// After a crash: one line, and the files that cannot be repaired are named as such.
 	{
 		Rig r;

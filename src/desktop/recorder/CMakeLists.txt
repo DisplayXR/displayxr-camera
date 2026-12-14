@@ -34,6 +34,7 @@ if(NOT EXISTS "${DXRCAM_FFMPEG_ROOT}/include/libavcodec/avcodec.h")
 endif()
 
 include(${REPO_ROOT}/cmake/dxrmedia.cmake)
+include(nv12_rows.cmake)
 find_package(Threads REQUIRED)
 
 # The libraries that travel with every program that records.
@@ -54,12 +55,13 @@ if(NOT _n EQUAL 2)
 endif()
 
 add_library(dxrcam_recorder STATIC
-    audio_align.cpp color_convert.cpp complete.cpp encoder.cpp mp4_file.cpp nal.cpp rec_file.cpp recorder.cpp
+    audio_align.cpp color_convert.cpp complete.cpp encoder.cpp mp4_file.cpp nal.cpp prepare.cpp
+    rec_file.cpp recorder.cpp
     ${REPO_ROOT}/src/recording.cpp)
 target_include_directories(dxrcam_recorder
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}
     PRIVATE ${REPO_ROOT}/src ${DXRCAM_FFMPEG_ROOT}/include)
-target_link_libraries(dxrcam_recorder PUBLIC dxrmedia Threads::Threads PRIVATE ${_avcodec} ${_avutil})
+target_link_libraries(dxrcam_recorder PUBLIC dxrmedia dxrcam_nv12 Threads::Threads PRIVATE ${_avcodec} ${_avutil})
 if(WIN32)
     target_link_libraries(dxrcam_recorder PRIVATE ole32)
 endif()
@@ -68,8 +70,8 @@ if(MSVC)
     target_compile_definitions(dxrcam_recorder PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
 else()
     target_compile_options(dxrcam_recorder PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
-    # The colour conversion runs on every pixel of the clip, also in a debug build.
-    set_source_files_properties(color_convert.cpp audio_align.cpp PROPERTIES COMPILE_OPTIONS "-O3")
+    # The resampler runs on every sample of the clip, also in a debug build.
+    set_source_files_properties(audio_align.cpp PROPERTIES COMPILE_OPTIONS "-O3")
 endif()
 
 # dxrcam_recorder_deploy(<target>...): the FFmpeg libraries beside the programs, their

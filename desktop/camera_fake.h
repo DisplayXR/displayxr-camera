@@ -63,6 +63,10 @@ void
 draw_fake_scene(uint32_t w, uint32_t h, bool half, std::vector<uint8_t> *nv12);
 void
 draw_fake_motion(uint32_t w, uint32_t h, bool half, uint64_t index, double t_s, bool flash, uint8_t *nv12);
+//! Takes what draw_fake_motion() drew at @p t_s out of @p nv12 again, as far as the
+//! next call does not draw over it: the ball. @p scene: draw_fake_scene()'s picture.
+void
+clear_fake_motion(uint32_t w, uint32_t h, double t_s, const uint8_t *scene, uint8_t *nv12);
 
 class FakeCamera : public DesktopCamera
 {

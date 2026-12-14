@@ -7,16 +7,21 @@
 #include "color_convert.h"
 #include "mp4_file.h"
 #include "nal.h"
+#include "prepare.h"
 #include "rec_file.h"
 
 #include "dxrmedia/video.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <random>
+#include <thread>
 
 using namespace dxrcam::desktop;
+using dxrcam::RowPath;
 
 // ------------------------------------------------------------------- colour
 
@@ -66,6 +71,33 @@ test_color()
 	CHECK(worst <= 1.6); // the rounding of the input, then of the output
 }
 
+static const char *
+name_of(RowPath p)
+{
+	return p == RowPath::Avx2 ? "AVX2" : p == RowPath::Sse2 ? "SSE2" : "plain";
+}
+
+// to_bt709_limited(), one value at a time.
+static void
+in_plain(ColorSpace from, const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t uv_pitch, uint8_t *oy,
+         size_t oy_pitch, uint8_t *ouv, size_t ouv_pitch, uint32_t w, uint32_t h)
+{
+	const dxrcam::Nv12Matrix m = matrix_to_bt709(from);
+	const bool same = from == ColorSpace::Bt709Limited;
+	const auto clamp = [](int32_t v) { return (uint8_t)std::min(255, std::max(0, v)); };
+	for (uint32_t r = 0; r < h; r++) {
+		for (uint32_t x = 0; x < w; x++) {
+			const uint8_t *const c = uv + r / 2 * uv_pitch + x / 2 * 2;
+			const int32_t u = c[0] - 128, v = c[1] - 128, l = y[r * y_pitch + x];
+			oy[r * oy_pitch + x] = same ? (uint8_t)l : clamp((m.yy * l + m.yu * u + m.yv * v + m.luma0) >> 16);
+			if (r % 2 == 0) {
+				const int32_t s = x % 2 == 0 ? m.uu * u + m.uv * v : m.vu * u + m.vv * v;
+				ouv[r / 2 * ouv_pitch + x] = same ? c[x % 2] : clamp((s + m.chroma0) >> 16);
+			}
+		}
+	}
+}
+
 static void
 test_color_fast()
 {
@@ -82,22 +114,236 @@ test_color_fast()
 			for (uint8_t &v : uv) {
 				v = rng() % 8 == 0 ? (rng() % 2 ? 255 : 0) : (uint8_t)rng();
 			}
-			to_bt709_limited(from, y.data(), pitch, uv.data(), pitch, a.data(), pitch, c.data(), pitch, w, h);
-			to_bt709_limited_plain(from, y.data(), pitch, uv.data(), pitch, b.data(), pitch, d.data(), pitch, w, h);
-			CHECK(a == b && c == d);
+			in_plain(from, y.data(), pitch, uv.data(), pitch, b.data(), pitch, d.data(), pitch, w, h);
+			for (const RowPath path : {RowPath::Plain, RowPath::Sse2, RowPath::Avx2}) {
+				dxrcam::set_row_path(path);
+				to_bt709_limited(from, y.data(), pitch, uv.data(), pitch, a.data(), pitch, c.data(), pitch, w, h);
+				CHECK(a == b && c == d);
+				std::fill(a.begin(), a.end(), (uint8_t)9);
+				std::fill(c.begin(), c.end(), (uint8_t)9);
+			}
 		}
 	}
 	const uint32_t w = 3840, h = 1080;
 	std::vector<uint8_t> y(w * h, 100), uv(w * h / 2, 90), oy(y), ouv(uv);
-	for (const bool fast : {true, false}) {
+	for (const RowPath path : {RowPath::Plain, RowPath::Sse2, RowPath::Avx2, RowPath::Best}) {
+		const RowPath is = dxrcam::set_row_path(path);
 		const auto t0 = std::chrono::steady_clock::now();
 		for (int i = 0; i < 20; i++) {
-			(fast ? to_bt709_limited : to_bt709_limited_plain)(ColorSpace::Bt601Full, y.data(), w, uv.data(), w, oy.data(), w,
-			                                                   ouv.data(), w, w, h);
+			to_bt709_limited(ColorSpace::Bt601Full, y.data(), w, uv.data(), w, oy.data(), w, ouv.data(), w, w, h);
 		}
-		std::printf("colour, %s: %.2f ms a frame\n", fast ? "fast" : "plain",
+		std::printf("colour, %s: %.2f ms a frame\n", name_of(is),
 		            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 50);
 	}
+}
+
+// --------------------------------------------------- size, colour and copy in one
+
+struct Planes
+{
+	uint32_t rows = 0, y_pitch = 0, uv_pitch = 0; //!< rows of luma
+	std::vector<uint8_t> y, uv;
+};
+
+static Planes
+noise(uint32_t w, uint32_t rows, uint32_t seed)
+{
+	Planes p;
+	p.rows = rows;
+	p.y_pitch = w + 7;
+	p.uv_pitch = w + 18;
+	p.y.resize((size_t)p.y_pitch * rows);
+	p.uv.resize((size_t)p.uv_pitch * ((rows + 1) / 2));
+	std::mt19937 rng(seed);
+	for (std::vector<uint8_t> *v : {&p.y, &p.uv}) {
+		for (uint8_t &b : *v) {
+			const uint32_t r = rng();
+			b = r % 4 == 0 ? (r & 64 ? 255 : 0) : (uint8_t)(r >> 8); // full swings: both clamps
+		}
+	}
+	return p;
+}
+
+static VideoFrame
+frame_of(const Planes &p, bool half)
+{
+	VideoFrame f;
+	f.y = p.y.data();
+	f.y_pitch = p.y_pitch;
+	f.uv = p.uv.data();
+	f.uv_pitch = p.uv_pitch;
+	f.half_sbs_rows = half ? p.rows : 0;
+	return f;
+}
+
+// As it was before: the whole picture made smaller, the result copied, then converted.
+static void
+in_passes(const VideoFrame &f, ColorSpace from, uint32_t w, uint32_t h, std::vector<uint8_t> sized[2], std::vector<uint8_t> copied[2],
+          std::vector<uint8_t> out[2])
+{
+	const uint8_t *in[2] = {f.y, f.uv};
+	size_t pitch[2] = {f.y_pitch, f.uv_pitch};
+	for (int p = 0; p < 2; p++) {
+		const uint32_t rows = p == 0 ? h : h / 2;
+		for (std::vector<uint8_t> *v : {&sized[p], &copied[p], &out[p]}) {
+			v->resize((size_t)w * rows);
+		}
+		if (f.half_sbs_rows != 0) {
+			for (uint32_t r = 0; r < rows; r++) {
+				dxrcam::halved_row(in[p], pitch[p], p == 0 ? f.half_sbs_rows : (f.half_sbs_rows + 1) / 2, r, w,
+				                   &sized[p][(size_t)r * w]);
+			}
+			in[p] = sized[p].data();
+			pitch[p] = w;
+		}
+		for (uint32_t r = 0; r < rows; r++) {
+			std::memcpy(&copied[p][(size_t)r * w], in[p] + r * pitch[p], w);
+		}
+	}
+	to_bt709_limited(from, copied[0].data(), w, copied[1].data(), w, out[0].data(), w, out[1].data(), w, w, h);
+}
+
+static void
+test_prepare()
+{
+	uint32_t seed = 11, pictures = 0;
+	std::vector<uint8_t> sized[2], copied[2], want[2];
+	for (uint32_t threads = 1; threads <= 4; threads++) {
+		Bands bands(threads);
+		CHECK(bands.threads() == threads);
+		// Sizes around the pieces' and the 16 bytes' edges; a half picture has twice the rows, and up to three more.
+		for (const uint32_t w : {4u, 20u, 76u, 644u}) {
+			for (const uint32_t h : {2u, 22u, 62u, 64u, 66u, 130u, 246u}) {
+				for (const uint32_t more : {UINT32_MAX, 0u, 1u, 2u, 3u}) {
+					const bool half = more != UINT32_MAX;
+					const Planes p = noise(w, half ? h * 2 + more : h, seed++);
+					const VideoFrame f = frame_of(p, half);
+					CHECK(can_prepare(f, w, h));
+					const ColorSpace from = (ColorSpace)(seed % 4);
+					dxrcam::set_row_path(RowPath::Plain);
+					in_passes(f, from, w, h, sized, copied, want);
+					dxrcam::set_row_path(seed % 3 == 0 ? RowPath::Sse2 : RowPath::Best);
+					ReadyPicture got(w, h);
+					CHECK((uintptr_t)got.y % 64 == 0 && got.pitch % 64 == 0 && got.pitch >= w);
+					prepare(f, from, w, h, &bands, &got);
+					bool same = true;
+					for (uint32_t r = 0; r < h; r++) {
+						same &= std::equal(got.y + r * got.pitch, got.y + r * got.pitch + w, &want[0][(size_t)r * w]);
+					}
+					for (uint32_t r = 0; r < h / 2; r++) {
+						same &= std::equal(got.uv + r * got.pitch, got.uv + r * got.pitch + w, &want[1][(size_t)r * w]);
+					}
+					CHECK(same);
+					pictures++;
+				}
+			}
+		}
+	}
+	std::printf("prepared: %u pictures, each as in separate passes\n", pictures);
+
+	// The filter at its ends: 8 rows of black, white and what lies close to them, in every combination.
+	{
+		static const int v[4] = {0, 255, 1, 254};
+		const uint32_t w = 65536;
+		std::vector<uint8_t> in(9 * w), got(w);
+		for (uint32_t x = 0; x < w; x++) {
+			for (uint32_t r = 0; r < 8; r++) {
+				in[(r + 1) * w + x] = (uint8_t)v[(x >> (2 * r)) & 3];
+			}
+		}
+		for (const RowPath path : {RowPath::Plain, RowPath::Sse2, RowPath::Avx2}) {
+			dxrcam::set_row_path(path);
+			dxrcam::halved_row(in.data(), w, 9, 2, w - 3, got.data()); // row 2 of the result looks at rows 1 to 8
+			bool same = true;
+			for (uint32_t x = 0; x < w - 3; x++) {
+				static const int k[8] = {-3, -9, 29, 111, 111, 29, -9, -3};
+				int s = 128;
+				for (uint32_t r = 0; r < 8; r++) {
+					s += k[r] * in[(r + 1) * w + x];
+				}
+				same &= got[x] == std::min(255, std::max(0, s >> 8));
+			}
+			CHECK(same);
+		}
+	}
+	// What is no frame of this size.
+	{
+		const Planes p = noise(64, 48, 1);
+		VideoFrame f = frame_of(p, true);
+		CHECK(can_prepare(f, 64, 24) && !can_prepare(f, 64, 48) && !can_prepare(f, 64, 22) && !can_prepare(f, 72, 24));
+		f.uv = nullptr;
+		CHECK(!can_prepare(f, 64, 24));
+	}
+	// Every piece once, also when many short runs follow each other and threads come late.
+	{
+		Bands bands(4);
+		bool once = true;
+		for (uint32_t run = 0; run < 20000; run++) {
+			const uint32_t n = run % 9;
+			std::atomic<uint32_t> count[9] = {};
+			bands.run(n, [&](uint32_t i) { count[i]++; });
+			for (uint32_t i = 0; i < 9; i++) {
+				once &= count[i] == (i < n ? 1u : 0u);
+			}
+		}
+		CHECK(once);
+	}
+	// A slow thread holds up its own piece only: the others do the rest.
+	{
+		Bands bands(3);
+		const auto caller = std::this_thread::get_id();
+		std::atomic<uint32_t> by_caller{0}, by_others{0};
+		bands.run(40, [&](uint32_t) {
+			if (std::this_thread::get_id() == caller) {
+				by_caller++;
+				std::this_thread::sleep_for(std::chrono::milliseconds(150));
+			} else {
+				by_others++;
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		});
+		CHECK(by_caller + by_others == 40 && by_caller <= 3);
+	}
+
+	dxrcam::set_row_path(RowPath::Best);
+	// How long it takes for the first camera's frames, as in a live clip: other memory for every frame.
+	const uint32_t w = 3840, h = 1080, frames = 40;
+	std::vector<Planes> in;
+	for (uint32_t i = 0; i < 4; i++) {
+		in.push_back(noise(w, 2 * h, i));
+	}
+	const auto show = [&](const char *what, int64_t cpu0, std::chrono::steady_clock::time_point t0) {
+		std::printf("half side-by-side 3840x2160, %s: %.2f ms a frame, %.2f ms of processor time\n", what,
+		            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1000 / frames,
+		            (double)(process_cpu_ns() - cpu0) / 1e6 / frames);
+	};
+	{
+		std::vector<uint8_t> a[3][2], b[4][2], c[4][2];
+		for (uint32_t i = 0; i < 4; i++) { // the memory, before the clock starts
+			in_passes(frame_of(in[i], true), ColorSpace::Bt601Full, w, h, a[0], b[i], c[i]);
+		}
+		const int64_t cpu0 = process_cpu_ns();
+		const auto t0 = std::chrono::steady_clock::now();
+		for (uint32_t i = 0; i < frames; i++) {
+			in_passes(frame_of(in[i % 4], true), ColorSpace::Bt601Full, w, h, a[0], b[i % 4], c[i % 4]);
+		}
+		show("in passes ", cpu0, t0);
+	}
+	std::vector<std::unique_ptr<ReadyPicture>> out;
+	for (uint32_t threads = 1; threads <= 4; threads++) {
+		Bands bands(threads);
+		for (uint32_t i = 0; i < 4; i++) {
+			out.emplace_back(new ReadyPicture(w, h));
+			prepare(frame_of(in[i], true), ColorSpace::Bt601Full, w, h, &bands, out[i].get());
+		}
+		const int64_t cpu0 = process_cpu_ns();
+		const auto t0 = std::chrono::steady_clock::now();
+		for (uint32_t i = 0; i < frames; i++) {
+			prepare(frame_of(in[i % 4], true), ColorSpace::Bt601Full, w, h, &bands, out[i % 4].get());
+		}
+		show(("in one, " + std::to_string(threads) + " threads").c_str(), cpu0, t0);
+	}
+	std::printf("threads on this computer: %u\n", prepare_threads());
 }
 
 // -------------------------------------------------------------------- sound
@@ -432,6 +678,7 @@ main()
 {
 	test_color();
 	test_color_fast();
+	test_prepare();
 	test_sound();
 	test_nal();
 	test_cut_anywhere();

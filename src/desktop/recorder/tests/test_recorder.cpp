@@ -185,6 +185,7 @@ struct Take
 	double sound_ppm = 0;
 	std::vector<PushResult> pushed;
 	double slowest_push = 0;
+	bool half = false;   //!< the camera's frames are half side-by-side
 	bool patient = true; //!< wait for room in the queue
 	std::function<void(Recorder &, size_t)> before_picture;
 
@@ -228,7 +229,7 @@ struct Take
 		while (rec.stats().state == RecorderState::Starting) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
-		SynthPicture pic(cfg.eye_width, cfg.eye_height);
+		SynthPicture pic(cfg.eye_width, cfg.eye_height, half);
 		std::vector<int16_t> pcm(480 * 2);
 		uint64_t block = 0;
 		const double rate = 48000 * (1 + sound_ppm * 1e-6);
@@ -375,14 +376,18 @@ test_clip()
 }
 
 static void
-test_picture()
+picture_is_right(bool half)
 {
-	// The size of the real thing once, and the colours in it.
-	Take t(folder("picture") + "/DXR_1_sbs.mp4", 1, 30);
+	Take t(folder(half ? "picture half" : "picture") + "/DXR_1_sbs.mp4", 1, 30);
+	t.half = half;
+	t.cfg.prepare_threads = half ? 3 : 0;
 	t.cfg.eye_width = 1920;
 	t.cfg.eye_height = 1080;
 	const RecorderResult r = t.record();
 	good(r);
+	std::printf("  size and colour%s: %.2f ms a frame on %u threads, %.2f ms of processor time\n", half ? " of a half frame" : "",
+	            r.timings.prepare.mean_ms, r.timings.prepare_threads, r.timings.prepare_cpu_ms);
+	CHECK(r.timings.prepare.mean_ms > 0 && r.timings.prepare_threads >= (half ? 3u : 1u));
 	if (!g_ffmpeg || !r.ok) {
 		return;
 	}
@@ -398,6 +403,14 @@ test_picture()
 	at(1920 + 100, 100, 32, 240, 118);  // right eye: blue
 	at(960, 900, 16 + 219 / 2, 128, 128); // the middle of the ramp
 	at(1920 + 1900, 700, 16 + 219 * 252 / 255, 128, 128);
+}
+
+static void
+test_picture()
+{
+	// The size of the real thing, and the colours in it, from both kinds of camera.
+	picture_is_right(false);
+	picture_is_right(true);
 }
 
 static void
@@ -650,6 +663,9 @@ test_refuses()
 			VideoFrame f = pic.at(0, kEpoch + ns(t.times[4])); // the same moment again
 			CHECK(r.push_video(f) == PushResult::Skipped);
 			f.y_pitch = 100;
+			CHECK(r.push_video(f) == PushResult::Invalid);
+			f.y_pitch = 640;
+			f.half_sbs_rows = 240; // that would be 120 in the clip
 			CHECK(r.push_video(f) == PushResult::Invalid);
 			f = VideoFrame();
 			CHECK(r.push_video(f) == PushResult::Invalid);

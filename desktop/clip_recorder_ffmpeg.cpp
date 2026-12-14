@@ -8,6 +8,8 @@
 #include "clip_recorder.h"
 
 #include "log.h"
+#include "mono_clock.h"
+#include "prepare.h"
 #include "recorder.h"
 
 #include <cstdlib>
@@ -54,6 +56,9 @@ public:
 			LOGW("video: encoder \"%s\" with options \"%s\", as the environment asks", r.encoder.c_str(),
 			     r.encoder_options.c_str());
 		}
+		cpu_ns_ = desktop::process_cpu_ns();
+		start_ns_ = mono_now_ns();
+		used_cores_ = 0;
 		return rec_.start(r, why);
 	}
 	void
@@ -64,6 +69,7 @@ public:
 		v.y_pitch = f.y_pitch;
 		v.uv = f.uv;
 		v.uv_pitch = f.uv_pitch;
+		v.half_sbs_rows = f.half_sbs_rows;
 		v.timestamp_ns = f.timestamp_ns;
 		v.meta = f.meta;
 		rec_.push_video(v);
@@ -83,6 +89,11 @@ public:
 	void
 	request_stop() override
 	{
+		if (used_cores_ == 0) {
+			const int64_t cpu = desktop::process_cpu_ns() - cpu_ns_, wall = mono_now_ns() - start_ns_;
+			used_cores_ = wall > 0 ? (double)cpu / (double)wall : 0;
+			used_ms_ = (double)cpu / 1e6;
+		}
 		rec_.request_stop();
 	}
 	bool
@@ -98,11 +109,14 @@ public:
 		     r.encoder.empty() ? "no encoder" : r.encoder.c_str(), r.codec.c_str(), (unsigned long long)r.file_bytes,
 		     r.has_audio ? "yes" : "no", r.audio_start_s, r.audio_gap_s, r.audio_drift_ppm);
 		const desktop::RecorderTimings &t = r.timings;
-		LOGW("video: %llu of %llu frames left out by the recorder; ms mean/max: colour %.1f/%.1f, encoder %.1f/%.1f, "
+		LOGW("video: %llu of %llu frames left out by the recorder; ms mean/max: size and colour %.1f/%.1f, encoder %.1f/%.1f, "
 		     "to the disk thread %.1f/%.1f, disk %.0f/%.0f; longest queue %u of %u",
-		     (unsigned long long)r.frames_dropped, (unsigned long long)(r.frames + r.frames_dropped), t.convert.mean_ms,
-		     t.convert.max_ms, t.encode.mean_ms, t.encode.max_ms, t.hand_to_disk.mean_ms, t.hand_to_disk.max_ms,
+		     (unsigned long long)r.frames_dropped, (unsigned long long)(r.frames + r.frames_dropped), t.prepare.mean_ms,
+		     t.prepare.max_ms, t.encode.mean_ms, t.encode.max_ms, t.hand_to_disk.mean_ms, t.hand_to_disk.max_ms,
 		     t.disk.mean_ms, t.disk.max_ms, t.queue_longest, t.queue_limit);
+		LOGW("video: processor time a frame, ms: size and colour %.2f (on %u threads), encoder %.2f, the whole app %.1f (%.1f cores)",
+		     t.prepare_cpu_ms, t.prepare_threads, t.encode_cpu_ms, r.frames > 0 ? used_ms_ / (double)r.frames : 0.0,
+		     used_cores_);
 		return result_of(r);
 	}
 	ClipStats
@@ -124,6 +138,8 @@ public:
 
 private:
 	desktop::Recorder rec_;
+	int64_t cpu_ns_ = 0, start_ns_ = 0;
+	double used_cores_ = 0, used_ms_ = 0; //!< by the whole app, from start() to the end of the clip
 };
 
 } // namespace

@@ -10,6 +10,7 @@
 #pragma once
 
 #include "nal.h"
+#include "prepare.h"
 #include "recorder.h"
 
 #include <cstdint>
@@ -67,13 +68,12 @@ public:
 	close();
 	bool
 	open(const EncoderChoice &choice, const VideoParams &params, std::string *why);
-	//! Encodes one frame of @p color, converted to BT.709. @p pts in 1/90000 s.
-	//! Frames that are finished are added to @p done.
+	//! Encodes one picture, which is not copied: an encoder may hold on to it, and
+	//! it must not change until nobody else has it. @p pts in 1/90000 s. Frames that
+	//! are finished are added to @p done.
 	bool
-	encode(const uint8_t *y, size_t y_pitch, const uint8_t *uv, size_t uv_pitch, ColorSpace color, int64_t pts,
-	       std::vector<EncodedFrame> *done, std::string *why);
-	//! What the last encode() spent on the colour, and on the encoder.
-	int64_t convert_ns = 0, encode_ns = 0;
+	encode(const std::shared_ptr<const ReadyPicture> &picture, int64_t pts, std::vector<EncodedFrame> *done,
+	       std::string *why);
 	//! Everything still inside.
 	bool
 	flush(std::vector<EncodedFrame> *done, std::string *why);

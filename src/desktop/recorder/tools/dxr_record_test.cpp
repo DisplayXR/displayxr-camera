@@ -27,6 +27,8 @@ const char kHelp[] =
     "  --encoder=<name>        only this one, as --probe names it (hevc_nvenc, \"h264_mf (software)\")\n"
     "  --options=<a=b:c=d>     options of that encoder, on top of the recorder's own\n"
     "  --queue=<frames>        that may wait for the encoder (0 = chosen)\n"
+    "  --half                  frames as a half side-by-side camera gives them: twice as many rows\n"
+    "  --threads=<n>           that bring a frame to size and colours (0 = chosen)\n"
     "  --silent                no sound track\n"
     "  --fast                  as fast as the encoder goes, not in real time\n"
     "  --crash-after=<s>       the program dies after so many seconds, unsaved\n"
@@ -48,9 +50,11 @@ print(const RecorderResult &r)
 	            r.audio_gap_s, r.audio_drift_ppm);
 	const RecorderTimings &t = r.timings;
 	if (t.queue_limit > 0) {
-		std::printf("ms, mean / max: colour %.1f / %.1f, encoder %.1f / %.1f, to the disk thread %.1f / %.1f, disk %.0f / %.0f\n",
-		            t.convert.mean_ms, t.convert.max_ms, t.encode.mean_ms, t.encode.max_ms, t.hand_to_disk.mean_ms,
+		std::printf("ms, mean / max: size and colour %.1f / %.1f, encoder %.1f / %.1f, to the disk thread %.1f / %.1f, disk %.0f / %.0f\n",
+		            t.prepare.mean_ms, t.prepare.max_ms, t.encode.mean_ms, t.encode.max_ms, t.hand_to_disk.mean_ms,
 		            t.hand_to_disk.max_ms, t.disk.mean_ms, t.disk.max_ms);
+		std::printf("ms of processor time a frame: size and colour %.1f (on %u threads), encoder %.1f\n", t.prepare_cpu_ms,
+		            t.prepare_threads, t.encode_cpu_ms);
 		std::printf("longest queue: %u of %u frames\n", t.queue_longest, t.queue_limit);
 	}
 	std::printf("fast start: %s\nsize: %llu bytes\n", r.fast_start ? "yes" : "no", (unsigned long long)r.file_bytes);
@@ -65,7 +69,7 @@ int
 main(int argc, char **argv)
 {
 	double seconds = 5, crash = -1;
-	bool probe = false, silent = false, fast = false;
+	bool probe = false, silent = false, fast = false, half = false;
 	std::string folder;
 	RecorderConfig c;
 	c.eye_width = 1920;
@@ -92,6 +96,10 @@ main(int argc, char **argv)
 		} else if (key == "--help" || key == "-h") {
 			std::printf("%s", kHelp);
 			return 0;
+		} else if (key == "--half") {
+			half = true;
+		} else if (key == "--threads") {
+			c.prepare_threads = (uint32_t)std::atoi(v.c_str());
 		} else if (key == "--silent") {
 			silent = true;
 		} else if (key == "--fast") {
@@ -150,7 +158,7 @@ main(int argc, char **argv)
 	}
 	std::printf("the encoder was ready after %.2f s\n",
 	            std::chrono::duration<double>(std::chrono::steady_clock::now() - pressed).count());
-	SynthPicture picture(c.eye_width, c.eye_height);
+	SynthPicture picture(c.eye_width, c.eye_height, half);
 	const auto t0 = std::chrono::steady_clock::now();
 	const int64_t epoch = 1000000000000LL; // any clock
 	std::vector<float> pcm(480);

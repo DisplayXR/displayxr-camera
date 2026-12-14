@@ -149,7 +149,8 @@ add_library(dxrcam_desktop STATIC
     camera_fake.cpp camera_select.cpp clip_frame.cpp clip_session.cpp desktop_camera.cpp desktop_settings.cpp
     microphone.cpp sbs_frame.cpp)
 target_include_directories(dxrcam_desktop PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(dxrcam_desktop PUBLIC dxrcam_shared)
+include(${REPO_ROOT}/src/desktop/recorder/nv12_rows.cmake)
+target_link_libraries(dxrcam_desktop PUBLIC dxrcam_shared dxrcam_nv12)
 
 if(DXRCAM_STUB_RECORDER)
     set(RECORDER tests/clip_recorder_stub.cpp)

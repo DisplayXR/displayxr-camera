@@ -106,17 +106,28 @@ struct Eye
 		p[0] = cb;
 		p[1] = cr;
 	}
+	//! The pixels of the picture rect x0 y0 .. x1 y1 at disparity @p d.
+	struct Box
+	{
+		int ax, ay, bx, by;
+	};
+	Box
+	box(float x0, float y0, float x1, float y1, float d) const
+	{
+		const float s = shift(d);
+		return {std::max(0, (int)std::floor(px(x0 + s))), std::max(0, (int)std::floor(y0 * (float)h)),
+		        std::min((int)half_w, (int)std::ceil(px(x1 + s))), std::min((int)h, (int)std::ceil(y1 * (float)h))};
+	}
 	//! Paint the picture rect x0 y0 .. x1 y1 with @p f(x, y, &rgb) -> covered.
 	template <typename F>
 	void
 	paint(float x0, float y0, float x1, float y1, float d, F f) const
 	{
 		const float s = shift(d);
-		const int ax = std::max(0, (int)std::floor(px(x0 + s))), bx = std::min((int)half_w, (int)std::ceil(px(x1 + s)));
-		const int ay = std::max(0, (int)std::floor(y0 * (float)h)), by = std::min((int)h, (int)std::ceil(y1 * (float)h));
-		for (int y = ay; y < by; y++) {
+		const Box b = box(x0, y0, x1, y1, d);
+		for (int y = b.ay; y < b.by; y++) {
 			const float py = ((float)y + 0.5f) / (float)h;
-			for (int x = ax; x < bx; x++) {
+			for (int x = b.ax; x < b.bx; x++) {
 				Rgb c;
 				if (!f(((float)x + 0.5f) / (float)half_w * kAspect - s, py, &c)) {
 					continue;
@@ -131,6 +142,15 @@ struct Eye
 		}
 	}
 };
+
+//! The ball: where it is at a time, in picture units.
+constexpr float kBallR = 0.075f;
+void
+ball_at(double t_s, float *x, float *y)
+{
+	*x = kAspect * (0.5f + 0.36f * (float)std::sin(t_s * 1.1));
+	*y = 0.72f + 0.06f * (float)std::sin(t_s * 2.3);
+}
 
 // Seven segments, bits a..g (top, top right, bottom right, bottom, bottom left, top left, middle).
 const uint8_t kDigits[10] = {0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F};
@@ -301,8 +321,9 @@ void
 draw_fake_motion(uint32_t w, uint32_t h, bool half, uint64_t index, double t_s, bool flash, uint8_t *nv12)
 {
 	(void)half;
-	const float bx = kAspect * (0.5f + 0.36f * (float)std::sin(t_s * 1.1)), by = 0.72f + 0.06f * (float)std::sin(t_s * 2.3);
-	const float br = 0.075f;
+	const float br = kBallR;
+	float bx, by;
+	ball_at(t_s, &bx, &by);
 	for (uint32_t e = 0; e < 2; e++) {
 		const Eye eye{nv12, w, h, w / 2, e};
 		eye.paint(kFakeFlashX, kFakeFlashY, kFakeFlashX + kFakeFlashSize, kFakeFlashY + kFakeFlashSize, 0.0f,
@@ -334,6 +355,28 @@ draw_fake_motion(uint32_t w, uint32_t h, bool half, uint64_t index, double t_s, 
 			*c = {40 + 60 * t, 190 + 50 * t, 90 + 60 * t};
 			return r <= br;
 		});
+	}
+}
+
+void
+clear_fake_motion(uint32_t w, uint32_t h, double t_s, const uint8_t *scene, uint8_t *nv12)
+{
+	float x, y;
+	ball_at(t_s, &x, &y);
+	for (uint32_t e = 0; e < 2; e++) {
+		const Eye eye{nv12, w, h, w / 2, e};
+		const Eye::Box b = eye.box(x - kBallR, y - kBallR, x + kBallR, y + kBallR, kFakeNear);
+		if (b.ax >= b.bx) {
+			continue;
+		}
+		const size_t from = e * (size_t)(w / 2) + (size_t)(b.ax & ~1), n = (size_t)((b.bx + 1) & ~1) - (size_t)(b.ax & ~1);
+		for (int r = b.ay; r < b.by; r++) {
+			const size_t luma = (size_t)r * w + from, chroma = (size_t)w * h + (size_t)(r / 2) * w + from;
+			std::memcpy(nv12 + luma, scene + luma, n);
+			if ((r & 1) == 0) {
+				std::memcpy(nv12 + chroma, scene + chroma, n);
+			}
+		}
 	}
 }
 
@@ -382,7 +425,11 @@ FakeCamera::stop()
 void
 FakeCamera::run()
 {
-	std::vector<uint8_t> buf;
+	// The scene once; then only what moves, so that a test on a slow computer
+	// measures the app and not this picture.
+	std::vector<uint8_t> buf(base_);
+	CpuStereoFrame swapped;
+	double drawn = -1; //!< the time of the ball in buf
 	const int64_t start = mono_now_ns();
 	const int64_t t0 = start / kFakeFlashPeriodNs * kFakeFlashPeriodNs; // a frame on every flash
 	const double period = 1e9 / (double)std::max(1.0f, opt_.fps);
@@ -409,19 +456,19 @@ FakeCamera::run()
 		v.h = opt_.h;
 		v.y_pitch = v.uv_pitch = opt_.w;
 		v.y = base_.data();
-		std::vector<uint8_t> swapped;
 		if (opt_.file.empty()) {
-			buf = base_;
+			if (drawn >= 0) {
+				clear_fake_motion(opt_.w, opt_.h, drawn, base_.data(), buf.data());
+			}
+			drawn = t;
 			draw_fake_motion(opt_.w, opt_.h, opt_.h == 2160, n, t, due % kFakeFlashPeriodNs < kFakeFlashNs, buf.data());
 			v.y = buf.data();
 		}
 		if (opt_.swapped) {
 			// The camera that has its eyes the wrong way round.
-			CpuStereoFrame f;
 			v.uv = v.y + (size_t)opt_.w * opt_.h;
-			fill_sbs_frame(v, EyeLayout::Full, true, &f);
-			swapped.assign(f.data.data(), f.data.data() + f.data.size());
-			v.y = swapped.data();
+			fill_sbs_frame(v, EyeLayout::Full, true, &swapped);
+			v.y = swapped.data.data();
 		}
 		v.uv = v.y + (size_t)opt_.w * opt_.h;
 		publish(v, due);

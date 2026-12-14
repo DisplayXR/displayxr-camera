@@ -14,7 +14,7 @@
  *
  * Threads, as in the library: push_video() and push_audio() may each come from
  * their own thread, copy what they are given and never wait for the encoder or
- * the disk. start(), request_stop(), finished(), stop() and stats() may be
+ * the disk; push_video() does the size and the colour too, which takes a while. start(), request_stop(), finished(), stop() and stats() may be
  * called from any thread. Both timestamps are of one clock (mono_now_ns()).
  */
 
@@ -47,6 +47,9 @@ struct ClipFrame
 	size_t y_pitch = 0;
 	const uint8_t *uv = nullptr;
 	size_t uv_pitch = 0;
+	//! 0: the planes have the clip's size. Else the rows of a half side-by-side
+	//! frame, which the recorder makes half as high.
+	uint32_t half_sbs_rows = 0;
 	int64_t timestamp_ns = 0; //!< its capture
 	dxrmedia::FrameMeta meta; //!< the convergence the preview suggests at that moment
 };

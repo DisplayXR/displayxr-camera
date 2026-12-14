@@ -23,7 +23,10 @@
  *
  * Threads. push_video() and push_audio() may each be called from their own
  * thread. They copy what they are given and never wait for the encoder or the
- * disk: when the queue is full the frame is dropped and counted. start(),
+ * disk: when the queue is full the frame is dropped and counted. push_video()
+ * brings the frame to the file's size and colours while it copies it, on the
+ * caller's thread and a few of the recorder's own (some milliseconds for a 4K
+ * frame): call it from a thread that has that time, not from the camera's. start(),
  * request_stop(), stop() and stats() may be called from any thread; do not
  * destroy the Recorder while another thread is still pushing.
  *
@@ -96,6 +99,9 @@ struct RecorderConfig
 	//! Frames that may wait for the encoder before new ones are dropped. 0 = three
 	//! quarters of a second, in at most 320 MB. Memory is taken as they come.
 	uint32_t queue_frames = 0;
+	//! Threads that share the work of push_video(), the caller's among them, up to
+	//! 8. 0 = 2 to 4, by the computer.
+	uint32_t prepare_threads = 0;
 	//! Use only this encoder (FFmpeg name, e.g. "hevc_nvenc"); empty = best that opens.
 	std::string encoder;
 	//! For comparing: options of that encoder on top of the recorder's own,
@@ -112,6 +118,11 @@ struct VideoFrame
 	size_t y_pitch = 0;
 	const uint8_t *uv = nullptr; //!< interleaved Cb Cr, half width and height
 	size_t uv_pitch = 0;
+	//! 0: the planes have the clip's size. Else they have this many rows (chroma:
+	//! half, rounded up) of a half side-by-side picture, whose pixels are twice as
+	//! wide as high: they are made half as high with a filter. Half of it, cut to an
+	//! even number, must be eye_height.
+	uint32_t half_sbs_rows = 0;
 	int64_t timestamp_ns = 0;
 	//! The frame's metadata sample (FORMAT.md 3.3). At least `convergence` +
 	//! `convergenceValid` (and `convergenceSource`) when a suggestion is known.
@@ -136,7 +147,7 @@ enum class PushResult
 	Dropped,      //!< the queue is full: the encoder or the disk is behind
 	NotRecording, //!< idle, still starting, stopping, or the clip ended by itself
 	Skipped,      //!< not wanted: limit_to_fps, or a timestamp that is not after the last one
-	Invalid,      //!< null planes or a pitch that is too small
+	Invalid,      //!< null planes, a pitch that is too small, half_sbs_rows of another size
 };
 
 enum class RecorderState
@@ -154,11 +165,15 @@ struct StepTime
 	double mean_ms = 0, max_ms = 0;
 };
 
-//! Where the time goes when a computer cannot keep up. The first three are of the
-//! encoding thread and one frame each; together they have to stay below 1/fps.
+//! Where the time goes when a computer cannot keep up, for one frame each. prepare
+//! has to stay below 1/fps on the caller's thread, the next two together on the
+//! encoding thread. The *_cpu_ms are means of processor time, all threads added up.
 struct RecorderTimings
 {
-	StepTime convert;         //!< to BT.709
+	StepTime prepare;         //!< push_video(): size, colour and copy in one pass
+	double prepare_cpu_ms = 0;
+	uint32_t prepare_threads = 0;
+	double encode_cpu_ms = 0;
 	StepTime encode;          //!< the encoder takes a frame and gives finished ones
 	StepTime hand_to_disk;    //!< a fragment given to the disk thread: waits only when that is far behind
 	StepTime disk;            //!< the disk thread: one fragment written and flushed

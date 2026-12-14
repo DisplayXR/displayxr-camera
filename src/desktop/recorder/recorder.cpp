@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 /*!
  * @file
- * @brief  The recorder, see recorder.h. Two threads a clip: the worker (colour,
- *         encoders, sound, fragments) and the disk (writes and flushes one
+ * @brief  The recorder, see recorder.h. push_video() makes the encoder's picture
+ *         (prepare.h) on the caller's thread and a few more. Two threads a clip: the
+ *         worker (encoders, sound, fragments) and the disk (writes and flushes one
  *         fragment a second), so that a slow disk holds up neither the caller
  *         nor, for some seconds, the encoder.
  */
@@ -15,6 +16,7 @@
 #include "complete.h"
 #include "encoder.h"
 #include "mp4_file.h"
+#include "prepare.h"
 #include "recorder_test_hooks.h"
 #include "recording.h"
 
@@ -90,6 +92,29 @@ set_urgent(bool on)
 	(void)on; // macOS: the GPU's frameworks set it
 #endif
 }
+
+//! The caller's thread while it prepares a frame: as urgent as those that help it.
+struct UrgentScope
+{
+#ifdef _WIN32
+	const int before = GetThreadPriority(GetCurrentThread());
+	const bool raise = before == THREAD_PRIORITY_NORMAL || before == THREAD_PRIORITY_BELOW_NORMAL;
+	UrgentScope()
+	{
+		if (raise) {
+			set_urgent(true);
+		}
+	}
+	~UrgentScope()
+	{
+		if (raise) {
+			SetThreadPriority(GetCurrentThread(), before);
+		}
+	}
+#else
+	~UrgentScope() {}
+#endif
+};
 
 //! Media Foundation wants COM on the threads that use it.
 struct ComScope
@@ -261,7 +286,7 @@ private:
 
 struct Picture
 {
-	std::unique_ptr<uint8_t[]> y, uv; //!< tight
+	std::shared_ptr<ReadyPicture> picture;
 	int64_t t = 0;
 	dxrmedia::FrameMeta meta;
 };
@@ -299,8 +324,10 @@ struct Recorder::Impl
 	RecorderState state = RecorderState::Idle;
 	RecorderStats st;
 	bool stopping = false, taking_sound = false;
-	std::deque<std::unique_ptr<Picture>> pictures;
-	std::vector<std::unique_ptr<Picture>> spare;
+	std::deque<Picture> pictures;
+	std::vector<std::shared_ptr<ReadyPicture>> pool; //!< those in use too: here, in the queue, in the encoder
+	Step prepare;
+	int64_t prepare_cpu = 0;
 	std::deque<Sound> sounds;
 	size_t sound_waiting = 0;
 	RecorderTimings timings;
@@ -309,6 +336,9 @@ struct Recorder::Impl
 	RecorderResult result;
 	std::thread thread;
 
+	std::mutex pushing; //!< push_video(), one at a time: what prepares the frames
+	std::unique_ptr<Bands> bands;
+
 	// The worker's.
 	std::string recording;
 	RecFile file;
@@ -316,6 +346,10 @@ struct Recorder::Impl
 	AudioEncoder audio;
 	EncoderChoice choice{};
 
+	std::shared_ptr<ReadyPicture>
+	take_picture(); //!< under m; null: none is free
+	void
+	trim_pool(); //!< under m
 	void
 	run();
 	void
@@ -335,6 +369,27 @@ struct Recorder::Impl
 		return stopping;
 	}
 };
+
+std::shared_ptr<ReadyPicture>
+Recorder::Impl::take_picture()
+{
+	for (const std::shared_ptr<ReadyPicture> &p : pool) {
+		if (p.use_count() == 1) {
+			std::atomic_thread_fence(std::memory_order_acquire); // the encoder's last look came before
+			return p;
+		}
+	}
+	return nullptr;
+}
+
+void
+Recorder::Impl::trim_pool()
+{
+	size_t free = 0;
+	pool.erase(std::remove_if(pool.begin(), pool.end(),
+	                          [&](const std::shared_ptr<ReadyPicture> &p) { return p.use_count() == 1 && ++free > kSpare; }),
+	           pool.end());
+}
 
 bool
 Recorder::Impl::open_encoder(std::string *problem)
@@ -416,7 +471,8 @@ Recorder::Impl::work(std::string *problem, AudioAlign *align)
 	uint64_t sound_fed = 0;
 	std::vector<std::vector<uint8_t>> blocks;
 	std::vector<float> pcm;
-	Step convert, encode, hand;
+	Step encode, hand;
+	int64_t encode_cpu = 0;
 
 	const auto take_blocks = [&] {
 		for (std::vector<uint8_t> &b : blocks) {
@@ -517,7 +573,7 @@ Recorder::Impl::work(std::string *problem, AudioAlign *align)
 	std::vector<EncodedFrame> frames;
 	bool first = true;
 	while (!broken && problem->empty()) {
-		std::unique_ptr<Picture> p;
+		Picture p;
 		std::deque<Sound> in;
 		{
 			std::unique_lock<std::mutex> lk(m);
@@ -532,25 +588,24 @@ Recorder::Impl::work(std::string *problem, AudioAlign *align)
 			}
 		}
 		take_sounds(&in);
-		if (p) {
+		if (p.picture) {
 			if (first) {
-				align->begin(p->t);
+				align->begin(p.t);
 				first = false;
 			}
-			const int64_t pts = ticks(p->t - first_t);
-			metas.push(pts, p->meta);
-			const size_t w = cfg.eye_width * 2;
-			if (!video.encode(p->y.get(), w, p->uv.get(), w, cfg.color, pts, &frames, &why)) {
+			const int64_t pts = ticks(p.t - first_t);
+			metas.push(pts, p.meta);
+			const int64_t t0 = now_ns(), c0 = thread_cpu_ns();
+			if (!video.encode(p.picture, pts, &frames, &why)) {
 				*problem = "the video encoder failed: " + why;
 			}
-			convert.add(video.convert_ns);
-			encode.add(video.encode_ns);
+			encode.add(now_ns() - t0);
+			encode_cpu += thread_cpu_ns() - c0;
 			fed_pts = pts;
 			take_frames(&frames);
 			std::lock_guard<std::mutex> lk(m);
-			if (spare.size() < kSpare) {
-				spare.push_back(std::move(p));
-			}
+			p.picture.reset();
+			trim_pool();
 		}
 		if (cfg.audio && !first) {
 			encode_sound((uint64_t)fed_pts * 48000 / 90000); // never past the picture: that is where the clip may end
@@ -608,8 +663,10 @@ Recorder::Impl::work(std::string *problem, AudioAlign *align)
 	std::lock_guard<std::mutex> lk(m);
 	taking_sound = false;
 	st.bytes_written = disk.written();
-	timings.convert = convert.time();
+	timings.prepare = prepare.time();
+	timings.prepare_cpu_ms = prepare.n > 0 ? (double)prepare_cpu / 1e6 / (double)prepare.n : 0;
 	timings.encode = encode.time();
+	timings.encode_cpu_ms = encode.n > 0 ? (double)encode_cpu / 1e6 / (double)encode.n : 0;
 	timings.hand_to_disk = hand.time();
 	timings.disk = disk.time();
 }
@@ -629,7 +686,7 @@ Recorder::Impl::run()
 		st.problem = problem;
 		taking_sound = false;
 		pictures.clear();
-		spare.clear();
+		pool.clear();
 		sounds.clear();
 	}
 	video.close();
@@ -728,6 +785,13 @@ Recorder::start(const RecorderConfig &config, std::string *why)
 		w = "the folder cannot be written to";
 		return false;
 	}
+	const uint32_t threads = std::min(8u, config.prepare_threads != 0 ? config.prepare_threads : prepare_threads());
+	{
+		std::lock_guard<std::mutex> one(d.pushing);
+		if (!d.bands || d.bands->threads() != threads) { // they stay for the next clip
+			d.bands.reset(new Bands(threads));
+		}
+	}
 	std::lock_guard<std::mutex> lk(d.m);
 	d.cfg = config;
 	if (config.queue_frames == 0) {
@@ -736,6 +800,9 @@ Recorder::start(const RecorderConfig &config, std::string *why)
 	}
 	d.timings = RecorderTimings();
 	d.timings.queue_limit = d.cfg.queue_frames;
+	d.timings.prepare_threads = threads;
+	d.prepare = Step();
+	d.prepare_cpu = 0;
 	d.st = RecorderStats();
 	d.result = RecorderResult();
 	d.stopping = false;
@@ -752,8 +819,10 @@ PushResult
 Recorder::push_video(const VideoFrame &f)
 {
 	Impl &d = *impl_;
-	std::unique_ptr<Picture> p;
-	size_t w, h;
+	std::lock_guard<std::mutex> one(d.pushing);
+	Picture p;
+	uint32_t w, h;
+	ColorSpace color;
 	{
 		std::lock_guard<std::mutex> lk(d.m);
 		if (d.state != RecorderState::Recording || d.stopping) {
@@ -761,7 +830,8 @@ Recorder::push_video(const VideoFrame &f)
 		}
 		w = d.cfg.eye_width * 2;
 		h = d.cfg.eye_height;
-		if (f.y == nullptr || f.uv == nullptr || f.y_pitch < w || f.uv_pitch < w) {
+		color = d.cfg.color;
+		if (!can_prepare(f, w, h)) {
 			return PushResult::Invalid;
 		}
 		// 1/90000 s is the file's clock: two frames need two times on it.
@@ -774,24 +844,20 @@ Recorder::push_video(const VideoFrame &f)
 			d.st.frames_skipped++;
 			return PushResult::Skipped;
 		}
-		if (!d.spare.empty()) {
-			p = std::move(d.spare.back());
-			d.spare.pop_back();
+		p.picture = d.take_picture();
+		if (!p.picture) {
+			p.picture = std::make_shared<ReadyPicture>(w, h);
+			d.pool.push_back(p.picture);
 		}
 	}
-	if (!p) {
-		p.reset(new Picture);
-		p->y.reset(new uint8_t[w * h]);
-		p->uv.reset(new uint8_t[w * h / 2]);
+	const int64_t t0 = now_ns();
+	{
+		const UrgentScope urgent;
+		prepare(f, color, w, h, d.bands.get(), p.picture.get());
 	}
-	for (size_t r = 0; r < h; r++) {
-		std::memcpy(&p->y[r * w], f.y + r * f.y_pitch, w);
-	}
-	for (size_t r = 0; r < h / 2; r++) {
-		std::memcpy(&p->uv[r * w], f.uv + r * f.uv_pitch, w);
-	}
-	p->t = f.timestamp_ns;
-	p->meta = f.meta;
+	const int64_t took = now_ns() - t0, cpu = d.bands->take_cpu_ns();
+	p.t = f.timestamp_ns;
+	p.meta = f.meta;
 	{
 		std::lock_guard<std::mutex> lk(d.m);
 		if (d.state != RecorderState::Recording || d.stopping) {
@@ -802,6 +868,8 @@ Recorder::push_video(const VideoFrame &f)
 		}
 		d.last_t = f.timestamp_ns;
 		d.st.duration_s = (double)(d.last_t - d.first_t) * 1e-9;
+		d.prepare.add(took);
+		d.prepare_cpu += cpu;
 		d.pictures.push_back(std::move(p));
 		d.timings.queue_longest = std::max(d.timings.queue_longest, (uint32_t)d.pictures.size());
 	}
