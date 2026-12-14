@@ -103,6 +103,9 @@ public:
 	//! The camera's own frame, pixels (0: none yet), and its nominal rate.
 	void
 	frame_size(uint32_t *w, uint32_t *h, float *fps) const;
+	//! Mean time publish() took to copy a frame since the last call, ms (0: no frame).
+	double
+	take_copy_ms();
 	//! Called on the capture thread with every published frame (the recorder).
 	void
 	set_frame_sink(FrameSink sink);
@@ -138,6 +141,8 @@ private:
 	uint32_t fps_n_ = 0;
 	float fps_ = 0;
 	FrameSink sink_;
+	int64_t copy_ns_ = 0;
+	uint32_t copy_n_ = 0;
 };
 
 } // namespace dxrcam

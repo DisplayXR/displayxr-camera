@@ -10,6 +10,7 @@
 #include "clip_frame.h"
 #include "file_util.h"
 #include "log.h"
+#include "mono_clock.h"
 
 #include <vector>
 
@@ -21,6 +22,9 @@ namespace {
 //! the encoder; this one only has to outlast a late wake-up.
 constexpr size_t kQueue = 4;
 
+//! Frames a second under which a clip is said to have holes, of the camera's own rate.
+constexpr double kTooSlow = 0.85;
+
 std::string
 file_part(const std::string &path)
 {
@@ -29,6 +33,13 @@ file_part(const std::string &path)
 }
 
 } // namespace
+
+bool
+clip_too_slow(uint64_t frames, double duration_s, double camera_fps)
+{
+	// From the first frame to the last: one fewer than there are. In less than a second one late frame says nothing.
+	return frames > 1 && duration_s >= 1 && (double)(frames - 1) / duration_s < kTooSlow * camera_fps;
+}
 
 ClipSession::ClipSession(std::unique_ptr<ClipRecorder> recorder, std::unique_ptr<Microphone> microphone)
     : rec_(std::move(recorder)), mic_(std::move(microphone))
@@ -243,11 +254,17 @@ ClipSession::complete()
 	if (worker_.joinable()) {
 		worker_.join();
 	}
+	const double seconds = rec_->stats().duration_s;
 	const ClipResult r = rec_->stop();
+	const bool slow = clip_too_slow(r.frames, seconds, setup_.fps);
 	phase_ = ClipPhase::Idle;
 	LOGW("video: %s %s; %llu frames, %llu + %llu left out%s%s", r.ok ? "saved" : "FAILED", r.path.c_str(),
 	     (unsigned long long)r.frames, (unsigned long long)dropped_, (unsigned long long)r.frames_dropped,
 	     r.error.empty() ? "" : "; ", r.error.c_str());
+	if (r.frames > 1 && seconds > 0) {
+		LOGW("video: %.1f frames a second of the camera's %.0f%s", (double)(r.frames - 1) / seconds, setup_.fps,
+		     slow ? ": too few" : "");
+	}
 	if (!r.ok) {
 		std::string t = "The video could not be saved: " + (r.error.empty() ? "unknown error" : r.error);
 		if (!r.path.empty()) {
@@ -262,7 +279,11 @@ ClipSession::complete()
 		t += ". " + r.warning;
 	} else if (want_sound_ && !sound_) {
 		t += ", without sound";
-	} else if ((dropped_ + r.frames_dropped) * 20 > taken_ + dropped_) {
+	}
+	if (slow && setup_.measured_fps > 0 && setup_.measured_fps < kTooSlow * setup_.fps) {
+		// Already so before the clip: a webcam takes longer pictures in the dark, or it is this computer.
+		t += ". This computer could not keep up, or the camera has too little light: some pictures are missing";
+	} else if (slow || (dropped_ + r.frames_dropped) * 20 > taken_ + dropped_) {
 		t += ". This computer could not keep up: some pictures are missing";
 	}
 	say(t, t.size() > 20 ? 6 : 2);
@@ -311,7 +332,8 @@ ClipSession::push(const std::shared_ptr<const CpuStereoFrame> &f, const Converge
 void
 ClipSession::worker()
 {
-	std::vector<uint8_t> buffer;
+	int64_t spent_ns = 0;
+	uint64_t n = 0;
 	for (;;) {
 		Item it;
 		{
@@ -323,18 +345,24 @@ ClipSession::worker()
 			it = std::move(queue_.front());
 			queue_.pop_front();
 		}
-		Nv12Planes p;
-		if (!clip_planes(*it.frame, &buffer, &p)) {
-			continue;
-		}
+		const int64_t t0 = mono_now_ns();
+		const CpuStereoFrame &f = *it.frame;
 		ClipFrame v;
-		v.y = p.y;
-		v.y_pitch = p.y_pitch;
-		v.uv = p.uv;
-		v.uv_pitch = p.uv_pitch;
+		v.y = f.data.data();
+		v.y_pitch = f.y_pitch;
+		v.uv = f.data.data() + f.uv_offset;
+		v.uv_pitch = f.uv_pitch;
+		v.half_sbs_rows = f.pixel_aspect > 1.5f ? f.height : 0; // clip_eye_size() took it: 1 or 2
 		v.timestamp_ns = it.frame->time.left_ns;
 		v.meta = frame_meta_of(it.conv, it.frame->result, 0, Pinhole(), 0);
 		rec_->push_video(v);
+		spent_ns += mono_now_ns() - t0;
+		n++;
+	}
+	if (n > 0) {
+		// Where the time goes when a computer cannot keep up.
+		LOGW("video: %llu frames given to the recorder, %.2f ms each with size, colour and copy", (unsigned long long)n,
+		     (double)spent_ns / 1e6 / (double)n);
 	}
 	rec_->request_stop();
 	drained_ = true;

@@ -82,6 +82,37 @@ main()
 		std::printf("disc: %u x %u\n", wide, tall);
 		CHECK(wide == 216 && tall == 216); // 2 * 0.3 * 360
 	}
+	// Every value is the filter's own sum, whatever the CPU path: noise with
+	// full swings (both clamps), a width that is no multiple of 16, odd pitch.
+	{
+		CpuStereoFrame f = frame(76, 46, 2, 5);
+		uint32_t seed = 1;
+		for (size_t i = 0; i < f.data.size(); i++) {
+			seed = seed * 1664525u + 1013904223u;
+			f.data.data()[i] = (seed >> 30) == 0 ? 0 : (seed >> 30) == 1 ? 255 : (uint8_t)(seed >> 16);
+		}
+		CHECK(clip_planes(f, &buf, &p));
+		static const int k[8] = {-3, -9, 29, 111, 111, 29, -9, -3};
+		int wrong = 0, low = 0, high = 0;
+		for (int plane = 0; plane < 2; plane++) {
+			const uint8_t *in = plane == 0 ? f.data.data() : f.data.data() + f.uv_offset;
+			const uint8_t *got = plane == 0 ? p.y : p.uv;
+			const int rows_in = plane == 0 ? 46 : 23, rows_out = plane == 0 ? 22 : 11;
+			for (int o = 0; o < rows_out; o++) {
+				for (int x = 0; x < 76; x++) {
+					int v = 128;
+					for (int t = 0; t < 8; t++) {
+						const int row = std::min(std::max(o * 2 - 3 + t, 0), rows_in - 1);
+						v += k[t] * in[(size_t)row * f.y_pitch + x];
+					}
+					low += v < 0;
+					high += (v >> 8) > 255;
+					wrong += got[(size_t)o * p.y_pitch + x] != std::min(255, std::max(0, v >> 8));
+				}
+			}
+		}
+		CHECK(wrong == 0 && low > 0 && high > 0);
+	}
 	// Colour: flat areas keep their values, in every row and up to the seam; the
 	// eyes do not mix.
 	{

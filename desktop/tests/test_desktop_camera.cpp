@@ -72,6 +72,28 @@ main()
 		CHECK(std::fabs(s.far_d - kFakeFar) < 0.012f);
 	}
 
+	// Only what moves is drawn again: the same picture as when all of it is, over a
+	// run of the ball, the counter and the flash.
+	for (const uint32_t w : {1280u, 644u}) {
+		const uint32_t h = w == 1280 ? 720 : 362;
+		std::vector<uint8_t> scene, kept;
+		draw_fake_scene(w, h, true, &scene);
+		kept = scene;
+		bool same = true, moved = false;
+		for (int i = 0; i < 90; i++) {
+			const double t = i * 0.07;
+			std::vector<uint8_t> whole = scene;
+			draw_fake_motion(w, h, true, (uint64_t)i * 7, t, i % 30 == 0, whole.data());
+			if (i > 0) {
+				clear_fake_motion(w, h, (i - 1) * 0.07, scene.data(), kept.data());
+			}
+			moved |= whole != kept;
+			draw_fake_motion(w, h, true, (uint64_t)i * 7, t, i % 30 == 0, kept.data());
+			same &= whole == kept;
+		}
+		CHECK(same && moved);
+	}
+
 	// A feed: a stream with increasing frames; a layout change starts another.
 	{
 		FakeOptions f;

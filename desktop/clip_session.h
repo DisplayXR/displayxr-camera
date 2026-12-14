@@ -34,9 +34,15 @@ struct ClipSetup
 	std::string folder;
 	std::string camera;   //!< its name
 	std::string software; //!< this app
-	float fps = 30;
+	float fps = 30;          //!< the camera format's
+	float measured_fps = 0;  //!< what it delivered just before; 0 = not known
 	MicChoice mic;
 };
+
+//! A clip of @p frames from the first to the last in @p duration_s has clearly
+//! fewer than the camera's rate: under 85 %. Not said of less than a second.
+bool
+clip_too_slow(uint64_t frames, double duration_s, double camera_fps);
 
 enum class ClipPhase : uint32_t
 {

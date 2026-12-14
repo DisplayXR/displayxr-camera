@@ -939,7 +939,9 @@ App::toggle_recording()
 	uint32_t w, h;
 	float fps = 0;
 	camera_->frame_size(&w, &h, &fps);
-	c.fps = shown_rate(fps, camera_->stats().fps);
+	const float measured = camera_->stats().fps;
+	c.fps = fps > 0 ? fps : measured; // the format's: frames keep their own times, and fewer than these are said
+	c.measured_fps = measured;
 	const std::shared_ptr<const CpuStereoFrame> f = camera_->latest();
 	std::string why;
 	if (!f) {
@@ -948,6 +950,7 @@ App::toggle_recording()
 		notice("Not recording: " + why, 4);
 	} else {
 		clip_frame_ = f;
+		camera_->take_copy_ms();
 	}
 }
 
@@ -1030,6 +1033,7 @@ App::update_capture_ui()
 		host_ui_.clip_target_s = kGalleryClipSeconds;
 		std::string path;
 		if (clip_->take_saved(&path)) {
+			LOGW("video: the camera's frame copied in %.2f ms", camera_->take_copy_ms());
 			show_clip(path);
 		}
 		ClipNotice n;
