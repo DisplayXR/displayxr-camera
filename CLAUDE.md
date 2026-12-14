@@ -80,9 +80,9 @@ unattended checks add `-DDXRCAM_DEBUG_TRIGGERS=ON` and `--commands=<file>`
 off, run with `DXR_TRACKING_PROVIDERS=0 DXR_INPUT_PROVIDERS=0`**: an installed
 webcam eye- or hand-tracking provider opens it as soon as any app asks the
 runtime for the viewer. Video: the app owns the microphone (48 kHz stereo, open
-only while recording) and brings frames to the clip's size
-(`desktop/clip_session.h`); the encoder is behind `desktop/clip_recorder.h`:
-the library in `src/desktop/recorder/` (its own build, tests and
+only while recording, `desktop/clip_session.h`); the size, the colours and the
+encoder are behind `desktop/clip_recorder.h`: the library in
+`src/desktop/recorder/` (its own build, tests and
 `dxr_record_test`: see its `CMakeLists.txt`; CI `build-recorder.yml`). It needs
 an encode-only LGPL FFmpeg, built once by `scripts/build-recorder-ffmpeg.sh`
 (Windows: `.ps1`, needs MSYS2) into `build-recorder-ffmpeg/install`.

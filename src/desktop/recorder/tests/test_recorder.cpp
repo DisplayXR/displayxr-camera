@@ -411,6 +411,26 @@ test_picture()
 	// The size of the real thing, and the colours in it, from both kinds of camera.
 	picture_is_right(false);
 	picture_is_right(true);
+
+	// Pictures that wait for the encoder stay as they were while newer ones are made:
+	// the bar that moves is in each where it was at that time.
+	Take t(folder("picture waits") + "/DXR_1_sbs.mp4", 2, 30);
+	t.cfg.queue_frames = 10;
+	test_hooks().encode_delay_ms = 15;
+	const RecorderResult r = t.record();
+	test_hooks().encode_delay_ms = 0;
+	good(r);
+	CHECK(r.frames == 60 && r.timings.queue_longest >= 5);
+	for (const size_t i : {3u, 17u, 31u, 45u}) {
+		if (!g_ffmpeg || !r.ok) {
+			break;
+		}
+		const std::vector<uint8_t> p = picture_of(r.path, t.times[i] - 0.01, 640 * 240 * 3 / 2);
+		const uint8_t *const row = &p[(size_t)135 * 640]; // through the bar's band
+		const size_t at = (size_t)(std::max_element(row, row + 320) - row);
+		const size_t want = (size_t)(t.times[i] * 200) % (320 - 8);
+		CHECK(row[at] > 180 && at + 2 >= want && at <= want + 9);
+	}
 }
 
 static void
