@@ -16,12 +16,6 @@
 
 namespace dxrcam {
 
-//! The system's answer for this app (microphone_permission.*).
-MicPermission
-system_mic_permission();
-void
-ask_system_mic_permission();
-
 class SdlMicrophone : public Microphone
 {
 public:
@@ -59,6 +53,13 @@ private:
 	Sink sink_;
 	MicClock clock_;
 	std::vector<float> block_;
+	// What came since open(): sound is lost when the thread that fetches it is held up.
+	struct Flow
+	{
+		int64_t first = 0, last = 0, longest = 0, sink = 0; //!< ns
+		uint64_t blocks = 0, frames = 0, late = 0;          //!< late: over 25 ms after the one before
+	};
+	Flow flow_; //!< the audio thread's, while the stream is open
 	std::atomic<uint32_t> removed_{0};  //!< a recording device that was unplugged meanwhile
 	std::atomic<int64_t> removed_ns_{0};
 };

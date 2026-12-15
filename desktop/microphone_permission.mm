@@ -7,7 +7,7 @@
  *         The question shows NSMicrophoneUsageDescription (macos/Info.plist).
  */
 
-#include "microphone_sdl.h"
+#include "microphone.h"
 
 #import <AVFoundation/AVFoundation.h>
 

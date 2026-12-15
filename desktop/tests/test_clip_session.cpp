@@ -91,6 +91,22 @@ struct Rig
 	}
 };
 
+//! How far the nearest pair of a flash and a click is from the flash coming @p early_ms
+//! before the click, ms. The nearest: a busy computer leaves frames out, now and then the
+//! one a flash begins with, and a wrong offset is wrong for every pair.
+double
+off_by(StubLog &log, double early_ms)
+{
+	std::lock_guard<std::mutex> lk(log.m);
+	double best = 1e9;
+	for (const int64_t f : log.flashes) {
+		for (const int64_t c : log.clicks) {
+			best = std::min(best, std::fabs((double)(c - f) / 1e6 - early_ms));
+		}
+	}
+	return best;
+}
+
 } // namespace
 
 int
@@ -102,17 +118,15 @@ main()
 		Rig r;
 		CHECK(r.start() && r.clip->phase() == ClipPhase::Recording);
 		CHECK(!r.start()); // one at a time
-		CHECK(r.until([&] {
-			std::lock_guard<std::mutex> lk(r.log->m);
-			return r.log->flashes.size() >= 2 && r.log->clicks.size() >= 2;
-		}));
+		CHECK(r.until([&] { return r.clip->elapsed_s() > 1.1 && off_by(*r.log, 0) < 1.0; }));
 		CHECK(r.clip->elapsed_s() > 1.0);
 		r.log->finish_ns = 200000000LL;
 		r.clip->stop();
 		CHECK(r.clip->phase() == ClipPhase::Saving);
 		CHECK(!r.start());
 		CHECK(r.idle() && r.log->stops == 1 && r.log->late_pushes == 0);
-		CHECK(r.has("Video saved|") && r.saved == r.log->config.path);
+		// Or "Video saved. This computer could not keep up ...", on a busy one.
+		CHECK(r.has("Video saved") && r.saved == r.log->config.path);
 		const ClipConfig &c = r.log->config;
 		CHECK(c.eye_w == 320 && c.eye_h == 180 && c.audio && c.fps == 30);
 		CHECK(c.path.size() > 8 && c.path.compare(c.path.size() - 8, 8, "_sbs.mp4") == 0);
@@ -125,10 +139,14 @@ main()
 			rising &= r.log->times[i] > r.log->times[i - 1];
 		}
 		CHECK(rising);
-		// The last of each lie together: a flash or click at the very start may be cut.
-		const double apart = (double)(r.log->flashes.back() - r.log->clicks.back()) / 1e6;
-		std::printf("flash %.3f ms after the click\n", apart);
-		CHECK(std::fabs(std::remainder(apart, 2000.0)) < 1.0);
+		std::printf("flash and click %.3f ms apart\n", off_by(*r.log, 0));
+		{ // A camera whose pictures arrive late: they get the time they were seen.
+			Rig e;
+			e.setup.camera = "SpatialLabs Eyes";
+			CHECK(e.start() && e.until([&] { return off_by(*e.log, 120) < 1.0; }));
+			e.clip->stop();
+			CHECK(e.idle());
+		}
 		// And again, with the same recorder and another name or second.
 		CHECK(r.start() && r.until([&] { return r.frames() > 3; }));
 		r.clip->stop();

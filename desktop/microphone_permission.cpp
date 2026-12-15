@@ -11,7 +11,7 @@
  * first gives the reason instead of "could not be opened".
  */
 
-#include "microphone_sdl.h"
+#include "microphone.h"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN

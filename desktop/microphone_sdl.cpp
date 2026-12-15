@@ -10,6 +10,8 @@
 #include "log.h"
 #include "mono_clock.h"
 
+#include <algorithm>
+
 namespace dxrcam {
 
 SdlMicrophone::~SdlMicrophone()
@@ -64,6 +66,7 @@ SdlMicrophone::open(int index, Sink sink, std::string *why)
 	}
 	sink_ = std::move(sink);
 	clock_ = MicClock();
+	flow_ = Flow();
 	removed_ = 0;
 	// The default follows the system when the user changes it, or unplugs the one in use.
 	const SDL_AudioDeviceID id =
@@ -97,6 +100,13 @@ SdlMicrophone::close()
 		SDL_RemoveEventWatch(&SdlMicrophone::on_event, this);
 		SDL_DestroyAudioStream(stream_); // closes the device with it, and waits for its thread
 		stream_ = nullptr;
+		const Flow &f = flow_;
+		if (f.blocks > 1) {
+			LOGW("microphone: %llu blocks, %.3f s of sound in %.3f s; longest wait for one %.1f ms, %llu over 25 ms; "
+			     "longest hand-over %.1f ms",
+			     (unsigned long long)f.blocks, (double)f.frames / kMicRate, (double)(f.last - f.first) / 1e9,
+			     (double)f.longest / 1e6, (unsigned long long)f.late, (double)f.sink / 1e6);
+		}
 	}
 }
 
@@ -120,6 +130,17 @@ SdlMicrophone::on_data(void *self, SDL_AudioStream *stream, int, int)
 	c.frames = (size_t)got / (2 * sizeof(float));
 	c.timestamp_ns = m->clock_.stamp(now, c.frames);
 	m->sink_(c);
+	Flow &f = m->flow_;
+	if (f.blocks == 0) {
+		f.first = now;
+	} else {
+		f.longest = std::max(f.longest, now - f.last);
+		f.late += now - f.last > 25000000LL ? 1 : 0;
+	}
+	f.last = now;
+	f.blocks++;
+	f.frames += c.frames;
+	f.sink = std::max(f.sink, mono_now_ns() - now);
 }
 
 bool SDLCALL

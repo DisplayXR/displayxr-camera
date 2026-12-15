@@ -80,7 +80,8 @@ unattended checks add `-DDXRCAM_DEBUG_TRIGGERS=ON` and `--commands=<file>`
 off, run with `DXR_TRACKING_PROVIDERS=0 DXR_INPUT_PROVIDERS=0`**: an installed
 webcam eye- or hand-tracking provider opens it as soon as any app asks the
 runtime for the viewer. Video: the app owns the microphone (48 kHz stereo, open
-only while recording, `desktop/clip_session.h`); the size, the colours and the
+only while recording, `desktop/clip_session.h`; WASAPI on Windows, because SDL's
+capture buffer there is too small for a busy computer, SDL on macOS); the size, the colours and the
 encoder are behind `desktop/clip_recorder.h`: the library in
 `src/desktop/recorder/` (its own build, tests and
 `dxr_record_test`: see its `CMakeLists.txt`; CI `build-recorder.yml`). It needs

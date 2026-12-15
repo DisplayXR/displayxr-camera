@@ -428,7 +428,11 @@ allowed(AVMediaType media, const char *what)
 	if (output == self.audioOutput) {
 		uvcprobe::handleAudio(sb, *self.audio);
 	} else {
-		uvcprobe::handleVideo(sb, *self.recorder);
+		// With sound in the session, macOS gives the first pictures times near 0, not on the host's clock.
+		double t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb));
+		if (fabs(CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) - t) < 10) {
+			uvcprobe::handleVideo(sb, *self.recorder);
+		}
 	}
 }
 - (void)captureOutput:(AVCaptureOutput *)output

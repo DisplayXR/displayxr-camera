@@ -161,7 +161,8 @@ elseif(DXRCAM_RECORDER AND (APPLE OR WIN32))
 else()
     set(RECORDER clip_recorder_none.cpp)
 endif()
-add_executable(${APP} main.cpp app.cpp xr_app.cpp camera_usb.cpp microphone_sdl.cpp ${RECORDER}
+add_executable(${APP} main.cpp app.cpp xr_app.cpp camera_usb.cpp
+    microphone_$<IF:$<BOOL:${WIN32}>,wasapi,sdl>.cpp ${RECORDER}
     microphone_permission.$<IF:$<BOOL:${APPLE}>,mm,cpp>)
 target_link_libraries(${APP} PRIVATE dxrcam_desktop SDL3::SDL3)
 if(TARGET dxrcam_recorder)
@@ -187,6 +188,7 @@ endif()
 if(WIN32)
     set_target_properties(${APP} PROPERTIES WIN32_EXECUTABLE TRUE)
     target_sources(${APP} PRIVATE windows/resource.rc windows/utf8.manifest)
+    target_link_libraries(${APP} PRIVATE ole32 avrt)
     if(MSVC)
         # vulkan-1.dll comes with the graphics driver. Loaded at first use, so that
         # --camera-list, --help and the error messages work on a PC without one.

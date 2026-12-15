@@ -7,11 +7,13 @@
 
 #include "clip_session.h"
 
+#include "camera_select.h"
 #include "clip_frame.h"
 #include "file_util.h"
 #include "log.h"
 #include "mono_clock.h"
 
+#include <cstdlib>
 #include <vector>
 
 namespace dxrcam {
@@ -105,6 +107,7 @@ ClipSession::start(const ClipSetup &setup, const std::shared_ptr<const CpuStereo
 		return false;
 	}
 	setup_ = setup;
+	picture_delay_ns_ = picture_delay_ns(setup.camera, std::getenv("DXRCAM_PICTURE_DELAY_MS"));
 	first_ = now;
 	want_sound_ = setup.mic.kind != MicChoice::Kind::Off;
 	if (want_sound_ && mic_->permission() == MicPermission::NotAsked) {
@@ -353,7 +356,7 @@ ClipSession::worker()
 		v.uv = f.data.data() + f.uv_offset;
 		v.uv_pitch = f.uv_pitch;
 		v.half_sbs_rows = f.pixel_aspect > 1.5f ? f.height : 0; // clip_eye_size() took it: 1 or 2
-		v.timestamp_ns = it.frame->time.left_ns;
+		v.timestamp_ns = it.frame->time.left_ns - picture_delay_ns_; // when it was seen, as the sound is when it was heard
 		v.meta = frame_meta_of(it.conv, it.frame->result, 0, Pinhole(), 0);
 		rec_->push_video(v);
 		spent_ns += mono_now_ns() - t0;

@@ -72,6 +72,18 @@ select_camera(const std::vector<CameraDevice> &devs, const std::string &selector
 bool
 choose_format(const CameraDevice &d, int want_fps, CameraFormat *out);
 
+/*!
+ * How old a picture of this camera is when SDL hands it over, ns: its exposure,
+ * the camera's own processing, USB, the system's decoder. Nothing reports the
+ * part inside the camera (the system's timestamp starts after it), and SDL's
+ * timestamp counts from the arrival of the first picture, so it is measured
+ * once per camera model: hands clapping, the picture against the sound. 0 for
+ * a camera nobody has measured. DXRCAM_PICTURE_DELAY_MS (@p override_ms)
+ * replaces it, 0 to 1000.
+ */
+int64_t
+picture_delay_ns(const std::string &name, const char *override_ms);
+
 //! Why SDL could not open a camera, from its error text (best effort: the text
 //! is the system's own, and its codes appear in it only sometimes).
 enum class OpenFailure : uint32_t

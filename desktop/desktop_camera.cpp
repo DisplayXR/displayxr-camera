@@ -80,23 +80,25 @@ desktop_card(DesktopCameraState s, const std::string &camera)
 		break;
 	case DesktopCameraState::NoCamera:
 		c.phase = CameraPhase::NoSource;
-		c.message = "No 3D camera found. Plug in a USB stereo camera, then look again.";
+		c.message = "No 3D camera found. Plug in a USB stereo camera (select webcam mode if it asks), then look again.";
 		c.button = "Look again";
 		c.action = DesktopCardAction::Rescan;
 		break;
 	case DesktopCameraState::NotChosen:
 		c.phase = CameraPhase::NoSource;
-		c.message = "No 3D camera found. Plug in a USB stereo camera, or choose one of the cameras of this computer.";
+		c.message = "No 3D camera found. Plug in a USB stereo camera (select webcam mode if it asks), "
+		            "or choose one of the cameras of this computer.";
 		c.button = "Choose a camera";
 		c.action = DesktopCardAction::Choose;
 		break;
 	case DesktopCameraState::Stalled:
-		c.message = name + " is open but sends no picture. Another app, or webcam eye or hand tracking, may be using it.";
+		c.message = name + " is open but sends no picture. Another app, or webcam eye or hand tracking, may be using it. If the "
+		                   "camera went to sleep, plug it in again and select webcam mode on it.";
 		c.button = "Try again";
 		c.action = DesktopCardAction::Retry;
 		break;
 	case DesktopCameraState::Lost:
-		c.message = name + " was unplugged. Plug it in again.";
+		c.message = name + " was unplugged. Plug it in again, in webcam mode if it asks.";
 		c.button = "Look again";
 		c.action = DesktopCardAction::Rescan;
 		break;
