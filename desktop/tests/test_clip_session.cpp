@@ -125,7 +125,8 @@ main()
 		CHECK(r.clip->phase() == ClipPhase::Saving);
 		CHECK(!r.start());
 		CHECK(r.idle() && r.log->stops == 1 && r.log->late_pushes == 0);
-		CHECK(r.has("Video saved|") && r.saved == r.log->config.path);
+		// Or "Video saved. This computer could not keep up ...", on a busy one.
+		CHECK(r.has("Video saved") && r.saved == r.log->config.path);
 		const ClipConfig &c = r.log->config;
 		CHECK(c.eye_w == 320 && c.eye_h == 180 && c.audio && c.fps == 30);
 		CHECK(c.path.size() > 8 && c.path.compare(c.path.size() - 8, 8, "_sbs.mp4") == 0);
