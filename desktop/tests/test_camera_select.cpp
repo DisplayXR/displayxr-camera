@@ -60,6 +60,22 @@ main()
 	CHECK(picture_delay_ns("SpatialLabs Eyes", "0") == 0 && picture_delay_ns("HD WebCam", "87.5") == 87500000LL);
 	CHECK(picture_delay_ns("SpatialLabs Eyes", "-1") == 120000000LL && picture_delay_ns("HD WebCam", "9x") == 0);
 
+	// When a picture was taken: steady although it arrives late, whatever the system's clock starts at.
+	{
+		const int64_t ms = 1000000;
+		FrameClock k;
+		k.stamp(0, 900000 * ms); // a first frame without a real time
+		int64_t last = 0;
+		for (int i = 0; i < 100; i++) {
+			const int64_t taken = (1000000 + i * 33) * ms;
+			const int64_t late = i == 3 ? 0 : (i * 37 % 200) * ms; // the fastest is the fourth
+			const int64_t t = k.stamp(taken - 777777 * ms, taken + 38 * ms + late);
+			CHECK(t > last);
+			CHECK(i < 3 || t == taken + 38 * ms);
+			last = t;
+		}
+	}
+
 	// The deny list.
 	for (const char *n : {"SpatialLabs Tracking Camera", "SPATIALLABS TRACKING CAMERA", "spatiallabs tracking camera",
 	                      "Integrated IR Camera", "HD IR-Webcam", "Camera IR", "Infrared Sensor", "Intel RealSense Depth"}) {

@@ -84,6 +84,26 @@ choose_format(const CameraDevice &d, int want_fps, CameraFormat *out);
 int64_t
 picture_delay_ns(const std::string &name, const char *override_ms);
 
+/*!
+ * When a picture was taken, as far as the system says: its own time of a frame
+ * is steady, but SDL moves it to an unknown start, while the time it is handed
+ * over is on our clock but comes later on a busy computer. No picture arrives
+ * before it was made, so the fastest so far ties the two together. What is left
+ * is the shortest way from the system's time to the app, the same for every
+ * frame: part of picture_delay_ns().
+ */
+class FrameClock
+{
+public:
+	//! @p system_ns: SDL's time of the frame; @p now_ns: mono_now_ns(), just after it was handed over.
+	int64_t
+	stamp(int64_t system_ns, int64_t now_ns);
+
+private:
+	bool started_ = false;
+	int64_t least_ = 0, last_ = 0;
+};
+
 //! Why SDL could not open a camera, from its error text (best effort: the text
 //! is the system's own, and its codes appear in it only sometimes).
 enum class OpenFailure : uint32_t

@@ -7,6 +7,7 @@
 
 #include "camera_select.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 
@@ -97,6 +98,25 @@ looks_stereo(const CameraDevice &d)
 		}
 	}
 	return false;
+}
+
+int64_t
+FrameClock::stamp(int64_t system_ns, int64_t now_ns)
+{
+	constexpr int64_t kLostNs = 1000000000LL;
+	const int64_t way = now_ns - system_ns;
+	// A frame a second off the others has another clock (macOS numbers the first from 0): start over.
+	if (!started_ || way < least_ - kLostNs || way > least_ + kLostNs) {
+		started_ = true;
+		least_ = way;
+	}
+	least_ = std::min(least_, way);
+	int64_t t = system_ns + least_;
+	if (t <= last_ && last_ - t < kLostNs) {
+		t = last_ + 1; // the clock was just set back a little: the order stays
+	}
+	last_ = t;
+	return t;
 }
 
 int64_t
