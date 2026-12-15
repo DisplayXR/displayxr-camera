@@ -127,6 +127,7 @@ private:
 	std::unique_ptr<Microphone> mic_;
 	ClipPhase phase_ = ClipPhase::Idle;
 	ClipSetup setup_;
+	int64_t picture_delay_ns_ = 0; //!< of setup_.camera: a frame's time is when it arrived
 	std::shared_ptr<const CpuStereoFrame> first_; //!< the frame start() was given
 	std::string because_; //!< why the clip ended, when the user did not end it
 	bool want_sound_ = false, sound_ = false, mic_lost_ = false;

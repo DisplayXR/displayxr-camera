@@ -99,6 +99,20 @@ looks_stereo(const CameraDevice &d)
 	return false;
 }
 
+int64_t
+picture_delay_ns(const std::string &name, const char *override_ms)
+{
+	if (override_ms != nullptr && *override_ms != '\0') {
+		char *end = nullptr;
+		const double ms = std::strtod(override_ms, &end);
+		if (*end == '\0' && ms >= 0 && ms <= 1000) {
+			return (int64_t)(ms * 1e6);
+		}
+	}
+	// macOS, 3840x2160 at 30: 120 ms, of which 36 are USB and the decoder.
+	return has(lower(name), "spatiallabs eyes") ? 120000000LL : 0;
+}
+
 int
 default_camera(const std::vector<CameraDevice> &devs, const std::string &remembered)
 {

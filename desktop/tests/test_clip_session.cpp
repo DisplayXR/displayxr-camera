@@ -129,6 +129,18 @@ main()
 		const double apart = (double)(r.log->flashes.back() - r.log->clicks.back()) / 1e6;
 		std::printf("flash %.3f ms after the click\n", apart);
 		CHECK(std::fabs(std::remainder(apart, 2000.0)) < 1.0);
+		{ // A camera whose pictures arrive late: they get the time they were seen.
+			Rig e;
+			e.setup.camera = "SpatialLabs Eyes";
+			CHECK(e.start() && e.until([&] {
+				std::lock_guard<std::mutex> lk(e.log->m);
+				return e.log->flashes.size() >= 1 && e.log->clicks.size() >= 1 && e.log->frames > 30;
+			}));
+			e.clip->stop();
+			CHECK(e.idle());
+			const double late = (double)(e.log->clicks.back() - e.log->flashes.back()) / 1e6;
+			CHECK(std::fabs(std::remainder(late - 120.0, 2000.0)) < 1.0);
+		}
 		// And again, with the same recorder and another name or second.
 		CHECK(r.start() && r.until([&] { return r.frames() > 3; }));
 		r.clip->stop();

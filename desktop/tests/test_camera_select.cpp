@@ -54,6 +54,12 @@ laptop()
 int
 main()
 {
+	// The age of a picture on arrival.
+	CHECK(picture_delay_ns("SpatialLabs Eyes", nullptr) == 120000000LL);
+	CHECK(picture_delay_ns("HD WebCam", nullptr) == 0 && picture_delay_ns("", "") == 0);
+	CHECK(picture_delay_ns("SpatialLabs Eyes", "0") == 0 && picture_delay_ns("HD WebCam", "87.5") == 87500000LL);
+	CHECK(picture_delay_ns("SpatialLabs Eyes", "-1") == 120000000LL && picture_delay_ns("HD WebCam", "9x") == 0);
+
 	// The deny list.
 	for (const char *n : {"SpatialLabs Tracking Camera", "SPATIALLABS TRACKING CAMERA", "spatiallabs tracking camera",
 	                      "Integrated IR Camera", "HD IR-Webcam", "Camera IR", "Infrared Sensor", "Intel RealSense Depth"}) {
