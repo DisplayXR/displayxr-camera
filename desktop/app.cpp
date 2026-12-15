@@ -10,7 +10,11 @@
 #include "capture_settings.h"
 #include "clip_frame.h"
 #include "log.h"
+#ifdef _WIN32
+#include "microphone_wasapi.h"
+#else
 #include "microphone_sdl.h"
+#endif
 #include "mode_keys.h"
 #include "mono_clock.h"
 #include "thumbnail.h"
@@ -218,7 +222,11 @@ App::init(const AppOptions &options)
 		if (is_fake) {
 			mic = std::make_unique<FakeMicrophone>(fake.mic);
 		} else {
+#ifdef _WIN32
+			mic = std::make_unique<WasapiMicrophone>();
+#else
 			mic = std::make_unique<SdlMicrophone>();
+#endif
 		}
 		clip_ = std::make_unique<ClipSession>(std::move(recorder), std::move(mic));
 		clip_->repair_interrupted(host_.dir);

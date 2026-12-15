@@ -16,12 +16,6 @@
 
 namespace dxrcam {
 
-//! The system's answer for this app (microphone_permission.*).
-MicPermission
-system_mic_permission();
-void
-ask_system_mic_permission();
-
 class SdlMicrophone : public Microphone
 {
 public:
