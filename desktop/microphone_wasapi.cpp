@@ -222,7 +222,18 @@ WasapiMicrophone::run(std::wstring id)
 		step = "its client";
 		hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **)&client.p);
 	}
+	bool raw = false;
 	if (SUCCEEDED(hr)) {
+		// Without the effects for calls that a computer puts on every microphone: they cut quiet
+		// sound to nothing and make the two channels one. A device that cannot: as it comes.
+		Com<IAudioClient2> client2;
+		if (SUCCEEDED(client->QueryInterface(__uuidof(IAudioClient2), (void **)&client2.p))) {
+			AudioClientProperties props = {};
+			props.cbSize = sizeof(props);
+			props.eCategory = AudioCategory_Other;
+			props.Options = AUDCLNT_STREAMOPTIONS_RAW;
+			raw = SUCCEEDED(client2->SetClientProperties(&props));
+		}
 		step = "its format";
 		hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED,
 		                        AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
@@ -251,8 +262,8 @@ WasapiMicrophone::run(std::wstring id)
 		}
 		return;
 	}
-	LOGW("microphone: %s%s: a buffer of %u ms", name_of(device.p).c_str(), id.empty() ? " (the system's default)" : "",
-	     (unsigned)(buffer * 1000ULL / kMicRate));
+	LOGW("microphone: %s%s: %s, a buffer of %u ms", name_of(device.p).c_str(), id.empty() ? " (the system's default)" : "",
+	     raw ? "unprocessed" : "with the system's effects", (unsigned)(buffer * 1000ULL / kMicRate));
 	opened(true);
 
 	DWORD task = 0;
