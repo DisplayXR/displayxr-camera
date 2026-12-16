@@ -3,6 +3,7 @@
 // Recording with a recorder that writes nothing (clip_session.h): what it is
 // given, and every way a clip ends. The synthetic camera and microphone only.
 #include "../../tests/check.h"
+#include "camera_select.h"
 #include "clip_session.h"
 #include "stub_recorder.h"
 
@@ -143,7 +144,7 @@ main()
 		{ // A camera whose pictures arrive late: they get the time they were seen.
 			Rig e;
 			e.setup.camera = "SpatialLabs Eyes";
-			CHECK(e.start() && e.until([&] { return off_by(*e.log, 120) < 1.0; }));
+			CHECK(e.start() && e.until([&] { return off_by(*e.log, (double)picture_delay_ns("SpatialLabs Eyes", nullptr) / 1e6) < 1.0; }));
 			e.clip->stop();
 			CHECK(e.idle());
 		}
