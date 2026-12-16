@@ -12,6 +12,7 @@
 #include "prepare.h"
 #include "recorder.h"
 
+#include <atomic>
 #include <cstdlib>
 
 namespace dxrcam {
@@ -59,6 +60,7 @@ public:
 		cpu_ns_ = desktop::process_cpu_ns();
 		start_ns_ = mono_now_ns();
 		used_cores_ = 0;
+		early_ = 0;
 		return rec_.start(r, why);
 	}
 	void
@@ -72,7 +74,9 @@ public:
 		v.half_sbs_rows = f.half_sbs_rows;
 		v.timestamp_ns = f.timestamp_ns;
 		v.meta = f.meta;
-		rec_.push_video(v);
+		if (rec_.push_video(v) == desktop::PushResult::NotRecording) {
+			early_++; // the encoder is still starting: the clip begins after these
+		}
 	}
 	void
 	push_audio(const ClipSound &s) override
@@ -108,6 +112,8 @@ public:
 		LOGW("video: %s (%s), %llu bytes; sound %s, %.3f s late, %.3f s of gaps, clock %+.0f ppm",
 		     r.encoder.empty() ? "no encoder" : r.encoder.c_str(), r.codec.c_str(), (unsigned long long)r.file_bytes,
 		     r.has_audio ? "yes" : "no", r.audio_start_s, r.audio_gap_s, r.audio_drift_ppm);
+		LOGW("video: %llu frames came before the encoder was ready, %llu had no later time than the one before",
+		     (unsigned long long)early_.load(), (unsigned long long)r.frames_skipped);
 		const desktop::RecorderTimings &t = r.timings;
 		LOGW("video: %llu of %llu frames left out by the recorder; ms mean/max: size and colour %.1f/%.1f, encoder %.1f/%.1f, "
 		     "to the disk thread %.1f/%.1f, disk %.0f/%.0f; longest queue %u of %u",
@@ -139,6 +145,7 @@ public:
 private:
 	desktop::Recorder rec_;
 	int64_t cpu_ns_ = 0, start_ns_ = 0;
+	std::atomic<uint64_t> early_{0}; //!< given while the encoder was starting
 	double used_cores_ = 0, used_ms_ = 0; //!< by the whole app, from start() to the end of the clip
 };
 

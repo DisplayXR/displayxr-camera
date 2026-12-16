@@ -129,8 +129,12 @@ picture_delay_ns(const std::string &name, const char *override_ms)
 			return (int64_t)(ms * 1e6);
 		}
 	}
-	// macOS, 3840x2160 at 30: 120 ms, of which 36 are USB and the decoder.
-	return has(lower(name), "spatiallabs eyes") ? 120000000LL : 0;
+#if defined(_WIN32)
+	constexpr int64_t kEyesNs = 90000000LL; // 3840x2160 at 60; at 30 it is 210 ms
+#else
+	constexpr int64_t kEyesNs = 120000000LL; // macOS, 3840x2160 at 30, of which 36 ms are USB and the decoder
+#endif
+	return has(lower(name), "spatiallabs eyes") ? kEyesNs : 0;
 }
 
 int

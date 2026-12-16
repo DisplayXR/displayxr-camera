@@ -55,10 +55,15 @@ int
 main()
 {
 	// The age of a picture on arrival.
-	CHECK(picture_delay_ns("SpatialLabs Eyes", nullptr) == 120000000LL);
+#if defined(_WIN32)
+	constexpr int64_t kEyes = 90000000LL;
+#else
+	constexpr int64_t kEyes = 120000000LL;
+#endif
+	CHECK(picture_delay_ns("SpatialLabs Eyes", nullptr) == kEyes);
 	CHECK(picture_delay_ns("HD WebCam", nullptr) == 0 && picture_delay_ns("", "") == 0);
 	CHECK(picture_delay_ns("SpatialLabs Eyes", "0") == 0 && picture_delay_ns("HD WebCam", "87.5") == 87500000LL);
-	CHECK(picture_delay_ns("SpatialLabs Eyes", "-1") == 120000000LL && picture_delay_ns("HD WebCam", "9x") == 0);
+	CHECK(picture_delay_ns("SpatialLabs Eyes", "-1") == kEyes && picture_delay_ns("HD WebCam", "9x") == 0);
 
 	// When a picture was taken: steady although it arrives late, whatever the system's clock starts at.
 	{
