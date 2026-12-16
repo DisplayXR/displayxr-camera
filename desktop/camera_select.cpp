@@ -7,6 +7,7 @@
 
 #include "camera_select.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 
@@ -100,6 +101,25 @@ looks_stereo(const CameraDevice &d)
 }
 
 int64_t
+FrameClock::stamp(int64_t system_ns, int64_t now_ns)
+{
+	constexpr int64_t kLostNs = 1000000000LL;
+	const int64_t way = now_ns - system_ns;
+	// A frame a second off the others has another clock (macOS numbers the first from 0): start over.
+	if (!started_ || way < least_ - kLostNs || way > least_ + kLostNs) {
+		started_ = true;
+		least_ = way;
+	}
+	least_ = std::min(least_, way);
+	int64_t t = system_ns + least_;
+	if (t <= last_ && last_ - t < kLostNs) {
+		t = last_ + 1; // the clock was just set back a little: the order stays
+	}
+	last_ = t;
+	return t;
+}
+
+int64_t
 picture_delay_ns(const std::string &name, const char *override_ms)
 {
 	if (override_ms != nullptr && *override_ms != '\0') {
@@ -109,8 +129,12 @@ picture_delay_ns(const std::string &name, const char *override_ms)
 			return (int64_t)(ms * 1e6);
 		}
 	}
-	// macOS, 3840x2160 at 30: 120 ms, of which 36 are USB and the decoder.
-	return has(lower(name), "spatiallabs eyes") ? 120000000LL : 0;
+#if defined(_WIN32)
+	constexpr int64_t kEyesNs = 90000000LL; // 3840x2160 at 60; at 30 it is 210 ms
+#else
+	constexpr int64_t kEyesNs = 120000000LL; // macOS, 3840x2160 at 30, of which 36 ms are USB and the decoder
+#endif
+	return has(lower(name), "spatiallabs eyes") ? kEyesNs : 0;
 }
 
 int

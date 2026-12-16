@@ -55,10 +55,46 @@ int
 main()
 {
 	// The age of a picture on arrival.
-	CHECK(picture_delay_ns("SpatialLabs Eyes", nullptr) == 120000000LL);
+#if defined(_WIN32)
+	constexpr int64_t kEyes = 90000000LL;
+#else
+	constexpr int64_t kEyes = 120000000LL;
+#endif
+	CHECK(picture_delay_ns("SpatialLabs Eyes", nullptr) == kEyes);
 	CHECK(picture_delay_ns("HD WebCam", nullptr) == 0 && picture_delay_ns("", "") == 0);
 	CHECK(picture_delay_ns("SpatialLabs Eyes", "0") == 0 && picture_delay_ns("HD WebCam", "87.5") == 87500000LL);
-	CHECK(picture_delay_ns("SpatialLabs Eyes", "-1") == 120000000LL && picture_delay_ns("HD WebCam", "9x") == 0);
+	CHECK(picture_delay_ns("SpatialLabs Eyes", "-1") == kEyes && picture_delay_ns("HD WebCam", "9x") == 0);
+
+	// When a picture was taken: steady although it arrives late, whatever the system's clock starts at.
+	{
+		const int64_t ms = 1000000;
+		FrameClock k;
+		k.stamp(0, 900000 * ms); // a first frame without a real time
+		int64_t last = 0;
+		for (int i = 0; i < 100; i++) {
+			const int64_t taken = (1000000 + i * 33) * ms;
+			const int64_t late = i == 3 ? 0 : (i * 37 % 200) * ms; // the fastest is the fourth
+			const int64_t t = k.stamp(taken - 777777 * ms, taken + 38 * ms + late);
+			CHECK(t > last);
+			CHECK(i < 3 || t == taken + 38 * ms);
+			last = t;
+		}
+	}
+
+	// The newest picture keeps its own time, though the ask that finds none sets the time to 0 (SDL does).
+	for (int waiting = 0; waiting <= 3; waiting++) {
+		int pictures[3] = {}, next = 0, given_back = 0;
+		uint64_t t = 99;
+		const int *f = newest_frame<int>(
+		    [&](uint64_t *time) -> int * {
+			    *time = next < waiting ? (uint64_t)(1000 + next) : 0;
+			    return next < waiting ? &pictures[next++] : nullptr;
+		    },
+		    [&](int *) { given_back++; }, &t);
+		CHECK(f == (waiting == 0 ? nullptr : &pictures[waiting - 1]));
+		CHECK(t == (waiting == 0 ? 0u : (uint64_t)(999 + waiting)));
+		CHECK(given_back == (waiting == 0 ? 0 : waiting - 1));
+	}
 
 	// The deny list.
 	for (const char *n : {"SpatialLabs Tracking Camera", "SPATIALLABS TRACKING CAMERA", "spatiallabs tracking camera",
