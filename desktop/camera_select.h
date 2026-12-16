@@ -104,6 +104,31 @@ private:
 	int64_t least_ = 0, last_ = 0;
 };
 
+/*!
+ * The newest picture waiting, with its own time; older ones are given back.
+ * @p acquire(uint64_t *time) returns a picture or nullptr, as SDL_AcquireCameraFrame:
+ * with none waiting it also sets the time to 0, so each ask has a time of its own.
+ */
+template <class Frame, class Acquire, class Release>
+Frame *
+newest_frame(Acquire acquire, Release release, uint64_t *out_time)
+{
+	uint64_t t = 0;
+	Frame *f = acquire(&t);
+	while (f != nullptr) {
+		uint64_t newer_t = 0;
+		Frame *newer = acquire(&newer_t);
+		if (newer == nullptr) {
+			break;
+		}
+		release(f);
+		f = newer;
+		t = newer_t;
+	}
+	*out_time = t;
+	return f;
+}
+
 //! Why SDL could not open a camera, from its error text (best effort: the text
 //! is the system's own, and its codes appear in it only sometimes).
 enum class OpenFailure : uint32_t

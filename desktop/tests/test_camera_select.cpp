@@ -76,6 +76,21 @@ main()
 		}
 	}
 
+	// The newest picture keeps its own time, though the ask that finds none sets the time to 0 (SDL does).
+	for (int waiting = 0; waiting <= 3; waiting++) {
+		int pictures[3] = {}, next = 0, given_back = 0;
+		uint64_t t = 99;
+		const int *f = newest_frame<int>(
+		    [&](uint64_t *time) -> int * {
+			    *time = next < waiting ? (uint64_t)(1000 + next) : 0;
+			    return next < waiting ? &pictures[next++] : nullptr;
+		    },
+		    [&](int *) { given_back++; }, &t);
+		CHECK(f == (waiting == 0 ? nullptr : &pictures[waiting - 1]));
+		CHECK(t == (waiting == 0 ? 0u : (uint64_t)(999 + waiting)));
+		CHECK(given_back == (waiting == 0 ? 0 : waiting - 1));
+	}
+
 	// The deny list.
 	for (const char *n : {"SpatialLabs Tracking Camera", "SPATIALLABS TRACKING CAMERA", "spatiallabs tracking camera",
 	                      "Integrated IR Camera", "HD IR-Webcam", "Camera IR", "Infrared Sensor", "Intel RealSense Depth"}) {

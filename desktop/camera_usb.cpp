@@ -240,16 +240,15 @@ UsbCamera::run(uint32_t id, CameraFormat f)
 			break; // the same camera plugged in again is another device to SDL
 		}
 		// The newest picture: an older one in the queue would only add delay.
-		Uint64 ts = 0;
-		SDL_Surface *s = SDL_AcquireCameraFrame(cam, &ts);
-		while (s != nullptr) {
-			SDL_Surface *newer = SDL_AcquireCameraFrame(cam, &ts);
-			if (newer == nullptr) {
-				break;
-			}
-			SDL_ReleaseCameraFrame(cam, s);
-			s = newer;
-		}
+		uint64_t ts = 0;
+		SDL_Surface *s = newest_frame<SDL_Surface>(
+		    [cam](uint64_t *t) {
+			    Uint64 sdl_t = 0;
+			    SDL_Surface *f = SDL_AcquireCameraFrame(cam, &sdl_t);
+			    *t = (uint64_t)sdl_t;
+			    return f;
+		    },
+		    [cam](SDL_Surface *f) { SDL_ReleaseCameraFrame(cam, f); }, &ts);
 		const int64_t now_ns = mono_now_ns();
 		const double now = (double)now_ns / 1e9;
 		if (s == nullptr) {
