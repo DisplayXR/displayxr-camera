@@ -118,7 +118,7 @@ android {
         // Post to Gallery (docs/DESIGN.md "Gallery post"): the gallery's origin is a build setting.
         // -PdxrcamGalleryOrigin=https://... overrides it at build time; a debug build can
         // also be pointed elsewhere at run time (adb shell setprop debug.dxrcam.gallery_origin ...).
-        buildConfigField 'String', 'GALLERY_ORIGIN', "\"${project.findProperty('dxrcamGalleryOrigin') ?: 'https://displayxr-gallery.vercel.app'}\""
+        buildConfigField 'String', 'GALLERY_ORIGIN', "\"${project.findProperty('dxrcamGalleryOrigin') ?: 'https://gallery.displayxr.org'}\""
 
         externalNativeBuild {
             cmake {
