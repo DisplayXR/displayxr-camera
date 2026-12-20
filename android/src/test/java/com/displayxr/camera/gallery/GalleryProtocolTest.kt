@@ -18,7 +18,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GalleryProtocolTest {
-    private val origin = "https://displayxr-gallery.vercel.app"
+    private val origin = "https://gallery.displayxr.org"
     private val sha = "a".repeat(64)
 
     @Test fun gatesKindsAndLimits() {

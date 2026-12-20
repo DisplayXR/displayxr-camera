@@ -16,7 +16,7 @@ import java.util.TimeZone
 
 object GalleryProtocol {
     /** Production origin; a debug build may override it at run time (GalleryPoster). */
-    const val DEFAULT_ORIGIN = "https://displayxr-gallery.vercel.app"
+    const val DEFAULT_ORIGIN = "https://gallery.displayxr.org"
 
     // Limits of the contract, binary (the server is the authority: its 413 is
     // handled the same way). Clips get 415 while the gallery's video upload is off.

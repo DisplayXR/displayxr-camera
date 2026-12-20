@@ -271,7 +271,7 @@ draft); the camera side is `android/.../gallery/` (`GalleryProtocol` pure,
    next resume. The claim URL and tokens are never logged.
 
 Origin: a build setting (`BuildConfig.GALLERY_ORIGIN`, default
-`https://displayxr-gallery.vercel.app`, `-PdxrcamGalleryOrigin=`); a debug build
+`https://gallery.displayxr.org`, `-PdxrcamGalleryOrigin=`); a debug build
 also reads `debug.dxrcam.gallery_origin` (e.g. `http://localhost:3000` through
 `adb reverse`, `tools/device_post_check.sh`). HTTPS only; cleartext to localhost in
 debug builds only (network security config). Limits: still 40 MiB (41,943,040 B),
